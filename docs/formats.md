@@ -848,6 +848,7 @@ is persisted only under `CAP_PERIODIC_AGE`; unknown (`None`) is never eligible.
 | `parts.rs::relocate_part` (tier move/copy) | unchanged — the meta is cloned, the stamp rides along |
 | `DB::attach_part` / `attach_part_by_ref` | left `None`, and therefore never eligible |
 | the `CAP_PERIODIC_AGE` enable transition | `None` → the enable time, for local non-mounted tables, **in the same manifest write** that persists the capability |
+| the install of a flush, ingestion or compaction output built before the enable (`DbInner::stamp_for_install`) | `None` → the injectable clock's reading at the install, decided under `manifest_mu` |
 
 The **range summary** is the catalog's view of a table's aux range section: how
 many fragments it holds, the lowest and highest sequence in any stack, and the

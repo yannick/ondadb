@@ -1404,6 +1404,21 @@ impl DbInner {
         publish: impl FnOnce(&Publish),
         rollback: impl FnOnce(&Publish),
     ) -> Result<()> {
+        self.catalog_txn_for_built(cf, || edit, publish, rollback)
+    }
+
+    /// [`catalog_txn_for_with_rollback`](Self::catalog_txn_for_with_rollback)
+    /// with the edit built by `edit` under `manifest_mu`, once `cf` is known
+    /// to be live. For an edit that adds tables this database just wrote:
+    /// their age is decided there ([`stamp_for_install`](Self::stamp_for_install)).
+    /// `edit` is not called for a family that is no longer registered.
+    pub(crate) fn catalog_txn_for_built(
+        &self,
+        cf: &Arc<ColumnFamily>,
+        edit: impl FnOnce() -> VersionEdit,
+        publish: impl FnOnce(&Publish),
+        rollback: impl FnOnce(&Publish),
+    ) -> Result<()> {
         self.catalog_txn_built(
             || {
                 let live = self
@@ -1412,7 +1427,7 @@ impl DbInner {
                     .get(cf.name())
                     .is_some_and(|current| Arc::ptr_eq(current, cf));
                 if live {
-                    Ok(edit)
+                    Ok(edit())
                 } else {
                     Err(OndaError::NotFound)
                 }
@@ -1727,6 +1742,15 @@ impl DbInner {
         if active & bits == bits {
             return Ok(());
         }
+        // The whole transition is one `manifest_mu` critical section: staging,
+        // the snapshot write and the switch of `caps`. A catalog transaction
+        // therefore runs entirely before it — and what it published is staged
+        // with the rest — or entirely after it, when it sees the capability
+        // on. Without that, a flush or compaction that published between the
+        // staging and the switch slipped past both: under `CAP_PERIODIC_AGE`
+        // its table kept no age and was never eligible for the periodic
+        // trigger (`stamp_for_install` is the other half).
+        let _manifest = self.manifest_mu.lock();
         let previous = self.caps_durable.load(Ordering::SeqCst);
         self.caps_durable.store(previous | bits, Ordering::SeqCst);
         // Prepare hook: a capability whose enable transition carries a one-time
@@ -1734,13 +1758,48 @@ impl DbInner {
         // authorizes it reach disk in the same manifest write. Two writes would
         // leave a crash window in which one exists without the other.
         let undo = self.prepare_capability(bits);
-        if let Err(e) = self.persist_manifest() {
+        let written = {
+            let mut edits = self.edit_log.lock();
+            self.write_snapshot(&mut edits)
+        };
+        if let Err(e) = written {
             self.caps_durable.store(previous, Ordering::SeqCst);
             undo_capability_prepare(undo);
             return Err(e);
         }
         self.caps.store(active | bits, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// The handle to publish for a table this database has just written — a
+    /// flush, an ingestion or a compaction output — given the one it was built
+    /// with. **Call it under `manifest_mu`**, from the transaction's edit
+    /// closure, and build the `AddTable` from what it returns.
+    ///
+    /// A writer decides its table's periodic age when it is created
+    /// (`ColumnFamily::stamp_l0_meta`, `compaction::OutputWriter`), and
+    /// `CAP_PERIODIC_AGE` may be enabled before that table is published. The
+    /// enable stamps every table already in the level set and nothing later,
+    /// so such a table would carry no age and, by the picker's "unknown,
+    /// therefore ineligible" rule, never be rewritten by the periodic trigger.
+    /// Deciding again here, in the critical section the enable also holds
+    /// from end to end, leaves no table between the two.
+    ///
+    /// Only for tables this database wrote: a part attached from another
+    /// database keeps `None` on purpose (`parts.rs`).
+    pub(crate) fn stamp_for_install(
+        &self,
+        cf: &Arc<ColumnFamily>,
+        handle: Arc<SstHandle>,
+    ) -> Arc<SstHandle> {
+        if handle.meta.last_compaction_time.is_some()
+            || self.caps.load(Ordering::SeqCst) & crate::format::CAP_PERIODIC_AGE == 0
+        {
+            return handle;
+        }
+        let mut meta = handle.meta.clone();
+        meta.last_compaction_time = Some(self.now());
+        cf.handle_for(meta)
     }
 
     /// Stage the in-memory catalog changes `bits` implies, returning what the
@@ -4392,16 +4451,29 @@ fn flush_per_cf_claimed(db: &Arc<DbInner>, cf: &Arc<ColumnFamily>, imm: Arc<ImmM
             // — AGENTS.md invariant 1. Note what the gate is *not*: a snapshot
             // write. Snapshot compaction is a space optimization and must never
             // be a durability precondition.
-            let mut edit = VersionEdit::default();
-            if let Some(handle) = &out.table {
-                edit.push(crate::manifest_edit::Op::AddTable {
-                    cf: cf.name().to_string(),
-                    meta: handle.meta.clone(),
-                });
-            }
-            let table = out.table.clone();
+            //
+            // The edit is built under `manifest_mu` because the table's
+            // periodic age is decided there (`stamp_for_install`).
+            let table = std::cell::RefCell::new(out.table.clone());
             if db
-                .catalog_txn_for(cf, edit, |p| cf.publish_flush(&imm, table, p))
+                .catalog_txn_for_built(
+                    cf,
+                    || {
+                        let mut edit = VersionEdit::default();
+                        let mut table = table.borrow_mut();
+                        if let Some(handle) = table.take() {
+                            let handle = db.stamp_for_install(cf, handle);
+                            edit.push(crate::manifest_edit::Op::AddTable {
+                                cf: cf.name().to_string(),
+                                meta: handle.meta.clone(),
+                            });
+                            *table = Some(handle);
+                        }
+                        edit
+                    },
+                    |p| cf.publish_flush(&imm, table.borrow_mut().take(), p),
+                    |_| {},
+                )
                 .is_ok()
             {
                 for path in out.wal_paths {
@@ -4431,7 +4503,6 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
     // Every CF slice is written and fsynced first; ONE edit then publishes them
     // all, so a shared WAL is never released against a partially recorded flush.
     let mut all_slices_flushed = true;
-    let mut edit = VersionEdit::default();
     let mut staged: Vec<(Arc<ColumnFamily>, Arc<SstHandle>)> = Vec::new();
     // Families whose flush claim this job holds, released only after the edit:
     // a drop waits for them instead of removing a directory a slice is being
@@ -4466,13 +4537,7 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
             .map(|(_, f)| std::mem::take(f))
             .unwrap_or_default();
         match cf.ingest_l0(entries, frags, db.next_file_id()) {
-            Ok(Some(handle)) => {
-                edit.push(crate::manifest_edit::Op::AddTable {
-                    cf: cf.name().to_string(),
-                    meta: handle.meta.clone(),
-                });
-                staged.push((cf.clone(), handle));
-            }
+            Ok(Some(handle)) => staged.push((cf.clone(), handle)),
             Ok(None) => {}
             Err(error) => {
                 db.fail_stop(format!("unified flush failed: {error}"));
@@ -4493,15 +4558,23 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
             .is_none_or(|u| u.await_flush_turn(&imm, || db.poison.is_poisoned()));
     if my_turn {
         let published: Vec<Arc<ColumnFamily>> = staged.iter().map(|(cf, _)| cf.clone()).collect();
-        let install = staged;
+        let install = std::cell::RefCell::new(staged);
         // The replay floor rides in the same edit as the tables, computed under
         // `manifest_mu` (the edit closure) so the values the log holds increase
-        // strictly whatever order concurrent flushes commit in.
+        // strictly whatever order concurrent flushes commit in. Each table's
+        // periodic age is decided there too (`stamp_for_install`).
         let raised = std::cell::Cell::new(None);
         if db
             .catalog_txn_built(
                 || {
-                    let mut edit = edit;
+                    let mut edit = VersionEdit::default();
+                    for (cf, handle) in install.borrow_mut().iter_mut() {
+                        *handle = db.stamp_for_install(cf, handle.clone());
+                        edit.push(crate::manifest_edit::Op::AddTable {
+                            cf: cf.name().to_string(),
+                            meta: handle.meta.clone(),
+                        });
+                    }
                     if let Some(floor) = db.next_wal_floor(&imm) {
                         edit.push(crate::manifest_edit::Op::SetWalFloor(floor));
                         raised.set(Some(floor));
@@ -4509,7 +4582,7 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
                     Ok(edit)
                 },
                 |p| {
-                    for (cf, handle) in install {
+                    for (cf, handle) in install.take() {
                         cf.install_handles_l0(vec![handle], p);
                     }
                     if let Some(floor) = raised.get() {

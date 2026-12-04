@@ -1598,6 +1598,64 @@ fn periodic_enable_crash() {
     db.close().unwrap();
 }
 
+/// A compaction whose output was written before `CAP_PERIODIC_AGE` was enabled
+/// and installed after it. The enable stamps the tables in the level set, which
+/// that output is not in yet, and its writer saw the capability off: it used
+/// to be published with no age, and a table with no age is never eligible for
+/// the periodic trigger. Its age is now decided at the install, in the
+/// critical section the enable holds from end to end.
+#[cfg(debug_assertions)]
+#[test]
+fn a_table_installed_across_the_periodic_enable_is_stamped() {
+    use ondadb::db::cf_park::{self, Point};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", periodic_cfg()).unwrap();
+    let clock = fake_clock(&db);
+
+    // Two L0 tables reach `l1_file_count_trigger`, so the second flush starts
+    // a background L0 -> L1 job, which parks with its output written.
+    let (entered, release) = cf_park::arm(&cf, Point::CompactionBeforeInstall);
+    for _ in 0..2 {
+        fill(&db, &cf, 32);
+        db.flush_memtable(&cf).unwrap();
+    }
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the compaction never reached its park point");
+    assert_eq!(
+        persisted_stamps(dir.path()),
+        vec![None, None],
+        "two unstamped L0 tables, the parked job's inputs"
+    );
+
+    db.enable_format_capabilities(CAP_PERIODIC_AGE).unwrap();
+    assert_eq!(
+        persisted_stamps(dir.path()),
+        vec![Some(T0), Some(T0)],
+        "the enable stamps what the level set holds"
+    );
+
+    // The install happens later than the enable, and its stamp says so.
+    clock.store(T0 + 7, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(30), || persisted_stamps(dir.path()).len() == 1),
+        "the parked compaction never installed: {:?}",
+        persisted_stamps(dir.path())
+    );
+    cf_park::disarm(&cf);
+    assert_eq!(
+        persisted_stamps(dir.path()),
+        vec![Some(T0 + 7)],
+        "the output takes its age at the install"
+    );
+
+    drop(cf);
+    db.close().unwrap();
+}
+
 /// Failure matrix, row 2: stamps are durable. A database restarted more often
 /// than its interval still becomes eligible, because the clock the trigger
 /// reads is on disk rather than in the process.

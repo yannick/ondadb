@@ -147,17 +147,26 @@ impl Ingestion {
             self.done.push(self.cf.finish_writer_to_handle(w, file_id)?);
         }
         if !self.done.is_empty() {
-            let handles = std::mem::take(&mut self.done);
-            let mut edit = crate::manifest_edit::VersionEdit::default();
-            for handle in &handles {
-                edit.push(crate::manifest_edit::Op::AddTable {
-                    cf: self.cf.name().to_string(),
-                    meta: handle.meta.clone(),
-                });
-            }
-            let cf = Arc::clone(&self.cf);
-            self.db
-                .catalog_txn_for(&self.cf, edit, move |p| cf.install_handles_l0(handles, p))?;
+            // The edit is built under `manifest_mu`, where each table's
+            // periodic age is decided (`DbInner::stamp_for_install`).
+            let handles = std::cell::RefCell::new(std::mem::take(&mut self.done));
+            let (db, cf) = (&self.db, &self.cf);
+            db.catalog_txn_for_built(
+                cf,
+                || {
+                    let mut edit = crate::manifest_edit::VersionEdit::default();
+                    for handle in handles.borrow_mut().iter_mut() {
+                        *handle = db.stamp_for_install(cf, handle.clone());
+                        edit.push(crate::manifest_edit::Op::AddTable {
+                            cf: cf.name().to_string(),
+                            meta: handle.meta.clone(),
+                        });
+                    }
+                    edit
+                },
+                |p| cf.install_handles_l0(handles.take(), p),
+                |_| {},
+            )?;
             self.finished = true;
             // Bulk ingest must arm compaction, exactly as a memtable flush
             // does. It did not, and the consequence was not subtle: a

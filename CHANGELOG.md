@@ -46,6 +46,20 @@
   `UnsupportedFormat` and only an older release can convert it. `UPGRADE.md`
   § Deprecated has the details.
 
+### Fixes
+
+- **A table published across the enabling of `CAP_PERIODIC_AGE` had no age.**
+  Enabling the capability stamps every table in the level set. A flush, an
+  ingestion or a compaction that was writing at that moment had built its
+  table with the capability off and published it afterwards, so the table
+  carried no age, and a table with no age is never eligible for periodic
+  compaction: it stayed out of the trigger's reach until some other
+  compaction rewrote it. Nothing was lost and no read was wrong. The age of a
+  new table is now decided when it is installed, under the lock the enable
+  holds from its staging to the switch of the capability
+  (`DbInner::stamp_for_install`). Found by a CI run on Linux
+  (`periodic_enable_stamps_local_tables_once`).
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

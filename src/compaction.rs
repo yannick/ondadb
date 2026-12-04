@@ -2767,26 +2767,35 @@ fn compact_inputs_inner(
         .iter()
         .map(|meta| cf.handle_for(meta.clone()))
         .collect();
-    let mut edit = crate::manifest_edit::VersionEdit::default();
-    edit.push(crate::manifest_edit::Op::RemoveTables {
-        cf: cf.name().to_string(),
-        ids: inputs.iter().map(|table| table.meta.id).collect(),
-    });
-    for meta in &outputs {
-        edit.push(crate::manifest_edit::Op::AddTable {
-            cf: cf.name().to_string(),
-            meta: meta.clone(),
-        });
-    }
-    let publish_handles = new_handles.clone();
-    let rollback_handles = new_handles;
+    //
+    // The edit is built under `manifest_mu`: an output written before
+    // `CAP_PERIODIC_AGE` was enabled and installed after it takes its age
+    // there (`DbInner::stamp_for_install`), and the handles published are the
+    // ones the edit describes.
+    let new_handles = std::cell::RefCell::new(new_handles);
     #[cfg(debug_assertions)]
     crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::CompactionBeforeInstall);
-    if let Err(error) = db.catalog_txn_for_with_rollback(
+    if let Err(error) = db.catalog_txn_for_built(
         cf,
-        edit,
-        |p| install_compaction_outputs(cf, &cmp, level, target, &inputs, &publish_handles, p),
-        |p| rollback_compaction_outputs(cf, &cmp, &inputs, &rollback_handles, p),
+        || {
+            let mut edit = crate::manifest_edit::VersionEdit::default();
+            edit.push(crate::manifest_edit::Op::RemoveTables {
+                cf: cf.name().to_string(),
+                ids: inputs.iter().map(|table| table.meta.id).collect(),
+            });
+            for handle in new_handles.borrow_mut().iter_mut() {
+                *handle = db.stamp_for_install(cf, handle.clone());
+                edit.push(crate::manifest_edit::Op::AddTable {
+                    cf: cf.name().to_string(),
+                    meta: handle.meta.clone(),
+                });
+            }
+            edit
+        },
+        |p| {
+            install_compaction_outputs(cf, &cmp, level, target, &inputs, &new_handles.borrow(), p)
+        },
+        |p| rollback_compaction_outputs(cf, &cmp, &inputs, &new_handles.borrow(), p),
     ) {
         // Nothing durable references the outputs: either the append failed and
         // they were never published, or the pre-capability snapshot failed and
