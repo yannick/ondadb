@@ -32,6 +32,20 @@
   how many tables were synced. See `docs/concurrency-and-safety.md` § Unsynced
   tables.
 
+### Deprecated
+
+- **The 0.9 readers are deprecated and will be removed in 0.28.0.** That is
+  `src/legacy_onda/` (the default-on feature `legacy-onda`): the decoders for
+  an ondaDB 0.9.x directory, `legacy_onda::open_read_only`,
+  `Options::format_upgrade` and the automatic upgrade at `DB::open`, and
+  `yolodb upgrade`. The window is five minor versions, the same one wavesdb
+  gives its legacy containers. Until then nothing changes except one line on
+  stderr when a 0.9 directory is opened read-only. Before 0.28.0, open every
+  0.9 database once read-write with a release from 0.10 to 0.27, or run
+  `yolodb upgrade <path>`; from 0.28.0 on a 0.9 directory is refused as
+  `UnsupportedFormat` and only an older release can convert it. `UPGRADE.md`
+  § Deprecated has the details.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

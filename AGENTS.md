@@ -196,6 +196,11 @@ then swapped in under a journal that the next open resolves after a crash;
 `yolodb upgrade <path>` runs it offline. Never add a 0.9 *encoder* outside a
 `#[cfg(test)]` fixture builder.
 
+**The 0.9 readers are deprecated** (announced in 0.23.0, removed in 0.28.0, a
+window of five minor versions; `UPGRADE.md`). Until 0.28.0 they are maintained
+like the rest: keep `legacy_onda` decode-only and green, and do not remove any
+of it early. wavesdb retires its legacy containers on the same schedule.
+
 A **wavesdb** directory is an epoch-1 container with wavesdb 0.8 bodies
 (`CAP_WAVES08_BODIES`, plan C step 2c). `Manifest::decode` refuses it as
 `UnsupportedFormat` naming wavesdb before checking any other bit: ondaDB never

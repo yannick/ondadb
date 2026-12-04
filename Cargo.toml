@@ -26,6 +26,8 @@ default = ["legacy-onda", "waves08"]
 # what opens a pre-epoch-1 directory read-only, and what the epoch-1 auto-upgrade
 # reads its source through. Default-on; building without it makes a 0.9
 # directory a hard `UnsupportedFormat` refusal.
+# Deprecated in 0.23.0, removed in 0.28.0 (UPGRADE.md): upgrade every 0.9
+# directory before then.
 legacy-onda = ["dep:crc32fast"]
 # Read-only decoders for wavesdb directories (`src/waves08/`): its epoch-1
 # containers with 0.8 bodies (plan C step 2c). Default-on; building without it
