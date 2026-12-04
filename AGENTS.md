@@ -37,8 +37,11 @@ cargo build --features s3                      # the S3 tier compiles
 compile different code: `memtable_arena.rs` and the mmap paths exist only under
 `unsafe-fastpath`, and `src/legacy_onda/` (read-only 0.9.x decoders, default-on
 feature `legacy-onda`) and `src/waves08/` (read-only wavesdb decoders, default-on
-feature `waves08`) exist only with default features. CI-equivalent = the
-seven commands above.
+feature `waves08`) exist only with default features. CI
+(`.github/workflows/ci.yml`, GitHub only) runs the same seven commands
+through `scripts/gate.sh`, spread over parallel jobs with `GATE_ONLY` and on a
+pinned toolchain; raise the pin together with the fixes a newer clippy asks
+for.
 
 When scripting the gate, check each test binary for the *presence of*
 `test result: ok`, not the *absence of* `FAILED`, and never pipe `cargo test`
