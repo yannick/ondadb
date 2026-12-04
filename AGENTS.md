@@ -174,7 +174,10 @@ family's scan, for wavesdb's read-only open of an ondaDB directory;
 `docs/format-registry.md` mirrors the registry, whose canonical copy is
 `spec/registry.md` in `yolodb-format`. Fail closed: malformed bytes are
 `Corruption`; an unknown version, flag, capability bit, codec, kind or config
-enum value is `UnsupportedFormat`.
+enum value is `UnsupportedFormat`. One capability bit is the exception: a
+table whose footer declares the other body profile than its catalog
+(`CAP_WAVES08_BODIES` set or missing) is `Corruption`, because no writer
+produces a directory of both bodies and no binary could read one.
 
 A 0.9.x directory is **not** readable by the epoch-1 engine. The frozen 0.9
 decoders live in `src/legacy_onda/` (default-on feature `legacy-onda`,

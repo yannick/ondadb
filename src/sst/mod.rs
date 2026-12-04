@@ -174,17 +174,28 @@ const ONDA09_FOOTER_MAGIC: u64 = 0x5741_5645_5353_5431;
 /// `WAVESST1` magic is `UnsupportedFormat` naming the upgrade path); a format
 /// version other than 1 is `UnsupportedFormat` — its CRC position is not ours
 /// to know; then the CRC32-C over bytes 0..80, the reserved word, the flag
-/// mask (`UnsupportedFormat`), the capability word (unknown bit:
-/// `UnsupportedFormat`; a database-level or dependency-violating bit:
-/// `Corruption`) and every handle's bounds (`Corruption`).
+/// mask (`UnsupportedFormat`), the capability word (wavesdb's bodies:
+/// `Corruption`; any other unknown bit: `UnsupportedFormat`; a database-level
+/// or dependency-violating bit: `Corruption`) and every handle's bounds
+/// (`Corruption`).
 pub(crate) fn decode_footer(tail: &[u8], file_len: u64) -> Result<TableFooter> {
     decode_footer_with(tail, file_len, check_table_caps)
 }
 
-/// An epoch-1 table's capability word: only bits this binary implements,
-/// only table-level ones, and every record capability over the kind-bearing
-/// entry.
+/// An epoch-1 table's capability word: ondaDB's bodies, only bits this binary
+/// implements, only table-level ones, and every record capability over the
+/// kind-bearing entry.
+///
+/// A table declaring wavesdb's bodies is checked first and is `Corruption`,
+/// not `UnsupportedFormat`: the catalog naming this table declares ondaDB's
+/// bodies, no writer produces a directory of both, and no binary could read
+/// one (spec § Body profile).
 fn check_table_caps(caps: u64) -> Result<()> {
+    if caps & crate::format::wavesdb_reserved::CAP_WAVES08_BODIES != 0 {
+        return Err(OndaError::Corruption(format!(
+            "sst footer: capability word {caps:#x} declares wavesdb bodies in a database of ondaDB bodies"
+        )));
+    }
     crate::format::check_caps(caps)?;
     if caps & !sst_footer::TABLE_CAPS != 0 {
         return Err(OndaError::Corruption(
@@ -205,15 +216,15 @@ fn check_table_caps(caps: u64) -> Result<()> {
 
 /// Decode a wavesdb table's footer: the same 96 bytes as epoch 1, held to
 /// wavesdb's capability rules — and it must declare the wavesdb body
-/// profile. A table without it in a wavesdb catalog names a body this binary
-/// was never told how to read.
+/// profile. A table without it is one of ondaDB's bodies in a wavesdb
+/// catalog: `Corruption`, as the mirror case is (spec § Body profile).
 #[cfg(feature = "waves08")]
 pub(crate) fn decode_waves08_footer(tail: &[u8], file_len: u64) -> Result<TableFooter> {
     decode_footer_with(tail, file_len, |caps| {
         crate::waves08::check_table_caps(caps)?;
         if caps & crate::format::wavesdb_reserved::CAP_WAVES08_BODIES == 0 {
-            return Err(OndaError::UnsupportedFormat(format!(
-                "wavesdb table capability word {caps:#x} lacks CAP_WAVES08_BODIES"
+            return Err(OndaError::Corruption(format!(
+                "sst footer: capability word {caps:#x} declares ondaDB bodies in a database of wavesdb bodies"
             )));
         }
         Ok(())

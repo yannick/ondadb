@@ -64,7 +64,7 @@ refuse to read would turn a caller's mistake into an unopenable database.
 
 | Error | Meaning | Examples |
 |---|---|---|
-| `Corruption` (code `-5`) | the bytes contradict a format this binary *does* implement | unknown entry-flag bit, `SINGLE_DELETE` without `TOMBSTONE`, a manifest section a writer cannot produce, a record that fails to decode inside a CRC-valid WAL frame, any checksum mismatch outside a torn tail |
+| `Corruption` (code `-5`) | the bytes contradict a format this binary *does* implement | unknown entry-flag bit, `SINGLE_DELETE` without `TOMBSTONE`, a manifest section a writer cannot produce, a record that fails to decode inside a CRC-valid WAL frame, a table whose footer declares the other body profile than its catalog, any checksum mismatch outside a torn tail |
 | `UnsupportedFormat` (code `-16`) | the bytes are well-formed but name a feature this binary does not implement | an unknown artifact version, a footer flag outside `0x03`, a capability bit outside `KNOWN_CAPS`, an unknown manifest section flag, a burned or unimplemented codec id, an assigned-but-unimplemented record kind (`< 64`), an unknown WAL envelope schema or segment layout, an unknown SST aux-section tag, an unknown config enum value, and any 0.9 artifact (read through `legacy_onda`) |
 
 A record kind **≥ 64 is `Corruption`, not `UnsupportedFormat`**: that range is
@@ -644,10 +644,23 @@ offset  field
 | CRC32-C over bytes 0..80 | `Corruption` |
 | reserved word non-zero | `Corruption` |
 | a flag outside `0x03` | `UnsupportedFormat` |
+| `CAP_WAVES08_BODIES` disagreeing with the catalog's word (the table has the other engine's bodies) | `Corruption`: checked before the unknown-bit rule, see below |
 | a capability bit outside `KNOWN_CAPS` | `UnsupportedFormat` |
 | a database-level bit (`CAP_MANIFEST_EDITS`, `CAP_PERIODIC_AGE`, `CAP_TXN_DECISIONS`), or a table bit without `CAP_EXTENDED_RECORDS` | `Corruption` |
 | any handle past the footer, `FLAG_BLOOM` disagreeing with the bloom handle, an empty aux handle with an offset | `Corruption` |
 | `CAP_RANGE_DELETES` disagreeing with the aux block's range section (checked at open) | `Corruption` |
+
+**Body profile.** A directory has one body profile, the one its catalog
+declares (`CAP_WAVES08_BODIES` present or absent, registry § bit 10), and
+every table in it declares the same in its footer. A table that declares the
+other is `Corruption` in both directions, in a read-only open too. It is not
+`UnsupportedFormat`, although the bit is outside the reader's known mask in
+one of the two directions: that class tells the caller a binary implementing
+more could read the directory, and none can, because no writer produces a
+directory of both bodies and decoders are chosen for the whole directory.
+The file itself is intact and would decode by the profile it names, so this
+check is the only thing between a swapped-in table and a silent misread
+(a block without restarts read as one with them loses entries).
 
 The flags carry no format meaning (plan C §1.1.3): restarts became
 unconditional, one vlog frame format remains, and the extended/prefix-delta/
