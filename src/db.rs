@@ -2384,6 +2384,9 @@ fn build_db_inner(
         poison: poison.clone(),
         wal_syncs: wal_syncs.clone(),
         wal_write_buffer_size: opts.wal_write_buffer_size,
+        sst_sync_follows_wal: opts.sst_sync_follows_wal,
+        unified_sync_mode: opts.unified_memtable_sync_mode,
+        table_syncs: Arc::default(),
         block_reads: Arc::new(crate::util::Semaphore::new(opts.max_concurrent_block_reads)),
         caps: caps.clone(),
         clock: clock.clone(),
@@ -3225,6 +3228,15 @@ impl DB {
     /// is exactly what a durability test should assert on.
     pub fn wal_sync_count(&self) -> u64 {
         self.inner.wal_syncs.load(Ordering::Relaxed)
+    }
+
+    /// Tables a flush or compaction of this DB has synced (klog, vlog and
+    /// directory, counted once per table). It advances with every table
+    /// unless [`Options::sst_sync_follows_wal`](crate::Options::sst_sync_follows_wal)
+    /// is set and the family's WAL runs under `SyncMode::None` — which is
+    /// what a durability test of that option should assert on.
+    pub fn table_sync_count(&self) -> u64 {
+        self.inner.ctx.table_syncs.load(Ordering::Relaxed)
     }
 
     /// List column family names.

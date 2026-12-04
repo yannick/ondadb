@@ -13,6 +13,25 @@
   as wavesdb does. Before, both were `UnsupportedFormat`. Nothing on disk
   changes.
 
+### Added
+
+- **`Options::sst_sync_follows_wal`: unsynced tables for an unsynced WAL.**
+  Off by default. When it is set, a memtable flush or a compaction of a family
+  whose WAL runs `SyncMode::None` writes its tables without the `fsync` of the
+  klog, the vlog and the family directory. Such a family already gives up its
+  recent writes at a power failure; this lets it give up the cost of syncing
+  the tables too, which is most of a flush on a slow disk. What it costs: after
+  a power failure the catalog can name a table whose bytes never reached the
+  disk, and the open then fails with `Corruption` instead of replaying the WAL,
+  because the WAL segment the table replaced is already gone. Use it only where
+  losing the whole database to a power failure is acceptable (caches, test
+  fixtures, rebuildable indexes). A process crash loses nothing: the page cache
+  survives it. Ingestion, checkpoints and backups, the format upgrade and
+  every family with a synced WAL always sync, and the catalog edit is always
+  fsynced. Not persisted and no format change. `DB::table_sync_count` reports
+  how many tables were synced. See `docs/concurrency-and-safety.md` § Unsynced
+  tables.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

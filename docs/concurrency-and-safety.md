@@ -850,6 +850,29 @@ First reader of a block verifies its CRC (`block_payload`), sets the bit with
 `AcqRel`; later readers use `block_payload_preverified`. Immutability of the
 file makes this sound; the bit is only set after a successful verify.
 
+## Unsynced tables (`Options::sst_sync_follows_wal`)
+
+Off by default, and then invariant 1 holds without exception: every table is
+synced (klog, vlog, directory) inside `Writer::finish`, before its catalog edit.
+
+Opted in, a **flush or compaction** of a family whose WAL runs under
+`SyncMode::None` skips those three fsyncs (`ColumnFamily::sync_tables`; the WAL
+is the family's own in the per-family layout and the shared one in the unified
+layout). Everything else is unchanged: the catalog edit is still appended and
+fsynced, the WAL is still removed only after it, and `Full` and `Interval`
+families, bulk ingestion, checkpoints, backups, part moves and the format
+upgrade sync as always (they build their writer through
+`ColumnFamily::new_writer`, which never follows the option).
+
+What that trades away is the ordering the invariant exists for. After a power
+failure or an OS crash the durable catalog can name a table whose bytes never
+reached the disk, and the WAL that held the same data is gone: the open fails
+(`Corruption` or an I/O error) instead of coming up without the last commits,
+and `DB::sync_wal` is no longer a durability point for such a family. A process
+crash loses nothing, since the page cache outlives the process. It is for data
+that can be rebuilt. `DB::table_sync_count` counts the tables that were synced;
+`tests/sst_sync.rs` pins who follows the option and who does not.
+
 ## WAL concurrency
 
 Non-Full modes: each committing thread encodes its frame locally and appends

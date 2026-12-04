@@ -124,6 +124,11 @@ pub struct Writer {
     /// Background-IO admission, or `None` when unlimited. Every byte this
     /// writer puts on the device is charged before the write is issued.
     limiter: Option<Arc<dyn crate::ioctrl::IoLimiter>>,
+    /// Whether `finish` syncs the files and their directory. Always true
+    /// unless the owner opted out ([`with_sync`](Self::with_sync)).
+    sync: bool,
+    /// Counts the tables `finish` synced, when the owner keeps such a count.
+    synced_tables: Option<Arc<std::sync::atomic::AtomicU64>>,
 
     /// One hash per key written, or `None` when the filter is disabled.
     ///
@@ -180,6 +185,20 @@ impl Writer {
     /// and every existing `WriterOptions` literal describes only the latter.
     pub fn with_limiter(mut self, limiter: Option<Arc<dyn crate::ioctrl::IoLimiter>>) -> Writer {
         self.limiter = limiter;
+        self
+    }
+
+    /// Whether [`finish`](Self::finish) makes the table durable: `sync_all`
+    /// on the klog and vlog and an fsync of their directory. `counter`, when
+    /// given, is incremented once per table that was synced.
+    ///
+    /// A writer syncs unless told otherwise, and only a flush or compaction
+    /// of a family under `Options::sst_sync_follows_wal` is told otherwise:
+    /// the catalog edit naming this table is durable either way, so an
+    /// unsynced table is one a power failure can leave named but torn.
+    pub fn with_sync(mut self, sync: bool, counter: Option<Arc<std::sync::atomic::AtomicU64>>) -> Writer {
+        self.sync = sync;
+        self.synced_tables = counter;
         self
     }
 
@@ -260,6 +279,8 @@ impl Writer {
             klog_off: 0,
             vlog_off: 0,
             limiter: None,
+            sync: true,
+            synced_tables: None,
             bloom_hashes,
             num_entries: 0,
             num_tombstones: 0,
@@ -703,14 +724,18 @@ impl Writer {
         klog.write_all(&footer)?;
         klog.flush()?;
         let mut klog = klog.into_inner().map_err(|e| e.into_error())?;
-        klog.sync_all()?;
+        if self.sync {
+            klog.sync_all()?;
+        }
         let klog_size = klog.seek(SeekFrom::End(0))?;
 
         let mut vlog_size = 0u64;
         if let Some(vlog) = self.vlog.take() {
             let mut vlog = vlog.into_inner().map_err(|e| e.into_error())?;
             vlog.flush()?;
-            vlog.sync_all()?;
+            if self.sync {
+                vlog.sync_all()?;
+            }
             vlog_size = vlog.seek(SeekFrom::End(0))?;
         }
 
@@ -718,7 +743,12 @@ impl Writer {
         // are durable. Without this a crash can leave the manifest referencing files
         // whose directory entry never reached disk. `sync_all` above only persists
         // file *contents*, not the link in the parent directory.
-        crate::util::sync_parent_dir(Path::new(&self.klog_path))?;
+        if self.sync {
+            crate::util::sync_parent_dir(Path::new(&self.klog_path))?;
+            if let Some(counter) = &self.synced_tables {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         self.finished = true;
         let range = crate::range_tombstone::summarize(&self.range_fragments);

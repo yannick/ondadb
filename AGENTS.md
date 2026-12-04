@@ -76,6 +76,12 @@ ratios between engines, not absolute numbers across sessions. See
    `CAP_MANIFEST_EDITS` there is no log and `catalog_txn` falls back to the
    pre-2.2 full rewrite (`DbInner::persist_manifest`), which is then the gate;
    the ordering is otherwise identical.
+   The one opt-out is `Options::sst_sync_follows_wal` (default off): a flush
+   or compaction of a `SyncMode::None` family then skips the table fsyncs,
+   and only those — the edit is still fsynced before the WAL goes. It gives
+   up exactly this invariant against power loss and is documented as such
+   (`docs/concurrency-and-safety.md` § Unsynced tables); never widen it to a
+   synced family, to ingestion, checkpoints, part moves or the upgrade.
    Every catalog mutation goes through `catalog_txn`, which publishes **after**
    the durable edit and hands the publish closure a `db::Publish` token. The six
    level-set primitives (`install_handles_l0`, `update_levels`, `install_levels`,
