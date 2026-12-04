@@ -450,6 +450,10 @@ pub(crate) fn refresh_compaction_debt(db: &DbInner, cf: &Arc<ColumnFamily>) {
 /// an option: it changes only scheduling order, never what a job does.
 pub(crate) const PERIODIC_BURST: u32 = 4;
 
+/// How often [`build_job`] chooses an L0 window again after finding its
+/// choice stale under the range lock (see [`lock_job`]).
+const STALE_PICK_RETRIES: u32 = 4;
+
 #[cfg(test)]
 fn pick_compaction(
     db: &Arc<DbInner>,
@@ -735,7 +739,7 @@ fn build_table_job(
         let cmp = cf.cmp();
         let (min_key, max_key) = key_span(std::slice::from_ref(&pick), &cmp);
         let inputs = gather_target(db, cf, level + 1, &min_key, &max_key, vec![pick])?;
-        return lock_job(cf, level, level + 1, inputs, reason);
+        return lock_job(cf, level, level + 1, inputs, reason).job();
     }
 
     let inputs = if level == 0 {
@@ -764,7 +768,7 @@ fn build_table_job(
     if inputs.is_empty() {
         return None;
     }
-    lock_job(cf, level, level, inputs, reason)
+    lock_job(cf, level, level, inputs, reason).job()
 }
 
 /// Assemble a job for `level`, or `None` if every candidate there is blocked
@@ -791,24 +795,35 @@ fn build_job(
         // then paid for that whole merge inside `close()`, which is how an
         // otherwise ~200 ms close occasionally became 18 s.
         let take = cf.opts.l1_file_count_trigger.max(1) as usize;
-        let inputs: Vec<Arc<SstHandle>> = cf.with_levels(|levels| {
-            let Some(l0) = levels.first() else {
-                return Vec::new();
-            };
-            let live: Vec<Arc<SstHandle>> = l0
-                .iter()
-                .filter(|t| !is_foreign_mount(db, &t.meta))
-                .cloned()
-                .collect();
-            // Oldest-first, then the oldest `take` of them.
-            live.into_iter().rev().take(take).collect()
-        });
-        if inputs.is_empty() {
-            return None;
+        // A stale choice means another job on this window finished between
+        // the choice and the lock, so the level set it left behind is the one
+        // to choose from. Bounded, so a family whose L0 window keeps being
+        // taken by other workers yields to them instead of spinning.
+        for _ in 0..STALE_PICK_RETRIES {
+            let inputs: Vec<Arc<SstHandle>> = cf.with_levels(|levels| {
+                let Some(l0) = levels.first() else {
+                    return Vec::new();
+                };
+                let live: Vec<Arc<SstHandle>> = l0
+                    .iter()
+                    .filter(|t| !is_foreign_mount(db, &t.meta))
+                    .cloned()
+                    .collect();
+                // Oldest-first, then the oldest `take` of them.
+                live.into_iter().rev().take(take).collect()
+            });
+            if inputs.is_empty() {
+                return None;
+            }
+            let (min_key, max_key) = key_span(&inputs, &cmp);
+            let with_target = gather_target(db, cf, target, &min_key, &max_key, inputs)?;
+            match lock_job(cf, level, target, with_target, reason) {
+                Locked::Job(job, guard) => return Some((job, guard)),
+                Locked::Busy => return None,
+                Locked::Stale => continue,
+            }
         }
-        let (min_key, max_key) = key_span(&inputs, &cmp);
-        let with_target = gather_target(db, cf, target, &min_key, &max_key, inputs)?;
-        return lock_job(cf, level, target, with_target, reason);
+        return None;
     }
 
     // Levels >= 1 are sorted by key and disjoint, so one file can be taken on
@@ -854,7 +869,9 @@ fn build_job(
         else {
             continue; // a foreign mount overlaps: try the next file
         };
-        if let Some(job) = lock_job(cf, level, target, inputs, reason) {
+        // A stale candidate is skipped like a busy one: the sweep goes on to
+        // the next file, and the next pass reads the level set afresh.
+        if let Some(job) = lock_job(cf, level, target, inputs, reason).job() {
             // Next job starts after this file.
             cf.compact_cursor
                 .lock()
@@ -1005,22 +1022,69 @@ fn rank_candidates(
     order
 }
 
-/// Take the range lock covering every input, or `None` if it is already held.
+/// What [`lock_job`] made of a candidate input set.
+enum Locked {
+    /// The range is locked and the inputs are still what the level set holds.
+    Job(CompactionJob, crate::range_lock::RangeGuard),
+    /// Another job or a parts operation holds an overlapping range.
+    Busy,
+    /// The range was free, but the level set moved after the inputs were
+    /// chosen. Nothing is held; choosing again will see the new level set.
+    Stale,
+}
+
+impl Locked {
+    /// The job, for a caller that treats a busy range and a stale choice alike.
+    fn job(self) -> Option<(CompactionJob, crate::range_lock::RangeGuard)> {
+        match self {
+            Locked::Job(job, guard) => Some((job, guard)),
+            Locked::Busy | Locked::Stale => None,
+        }
+    }
+}
+
+/// Take the range lock covering every input, then check the inputs against
+/// the level set **under that lock**.
+///
+/// The inputs were chosen from a level set read before the lock was taken, and
+/// the lock is what keeps other jobs off them, so between the two another job
+/// on the same range can run to completion: pick, merge, publish, unlink its
+/// inputs, release. A second picker that read the level set before that
+/// publish and reaches `try_acquire` after the release finds the range free
+/// and holds a job over tables that are no longer in the catalog. Run, it
+/// either fails opening an unlinked file (seen as `DB::compact` returning
+/// `NotFound` when its triggered rounds raced a background worker), or, when
+/// the files are still open, merges them a second time and installs the result
+/// beside the first job's output: two overlapping tables in a level whose
+/// tables must be disjoint.
+///
+/// Once the lock is held nothing can retire a table in the range or add one
+/// to the target level inside it (every job that does holds an overlapping
+/// range), so one look at the level set here settles it. A flush adds to L0
+/// without a range lock, which is fine: a job never has to hold *all* of L0,
+/// only an oldest-first window, and a newer file does not change that.
 fn lock_job(
     cf: &Arc<ColumnFamily>,
     level: usize,
     target: usize,
     inputs: Vec<Arc<SstHandle>>,
     reason: CompactionReason,
-) -> Option<(CompactionJob, crate::range_lock::RangeGuard)> {
+) -> Locked {
     let cmp = cf.cmp();
     let spans: Vec<(&[u8], &[u8])> = inputs
         .iter()
         .map(|t| (t.meta.min_key.as_slice(), t.meta.max_key.as_slice()))
         .collect();
-    let range = crate::range_lock::KeyRange::union(spans, &cmp)?;
-    let guard = cf.range_locks.try_acquire(range)?;
-    Some((
+    let Some(range) = crate::range_lock::KeyRange::union(spans, &cmp) else {
+        return Locked::Busy;
+    };
+    let Some(guard) = cf.range_locks.try_acquire(range) else {
+        return Locked::Busy;
+    };
+    if !cf.with_levels(|levels| job_is_current(levels, &cmp, level, target, &inputs)) {
+        return Locked::Stale;
+    }
+    Locked::Job(
         CompactionJob {
             level,
             target,
@@ -1028,7 +1092,56 @@ fn lock_job(
             reason,
         },
         guard,
-    ))
+    )
+}
+
+/// Whether `inputs`, chosen earlier for a `level -> target` job, are still a
+/// complete input set for it in `levels`:
+///
+/// - every input is still in the level it was taken from, and
+/// - for a push-down, the target level holds no table overlapping the source
+///   inputs' span that is not itself an input (the closure `gather_target`
+///   computed). A table that arrived there since — another job's output, or a
+///   foreign mount — would be left overlapping this job's output.
+fn job_is_current(
+    levels: &[Vec<Arc<SstHandle>>],
+    cmp: &ComparatorRef,
+    level: usize,
+    target: usize,
+    inputs: &[Arc<SstHandle>],
+) -> bool {
+    let in_level = |index: usize, table: &Arc<SstHandle>| {
+        levels
+            .get(index)
+            .is_some_and(|tables| tables.iter().any(|live| Arc::ptr_eq(live, table)))
+    };
+    let mut source: Vec<Arc<SstHandle>> = Vec::new();
+    for table in inputs {
+        if in_level(level, table) {
+            source.push(table.clone());
+        } else if target == level || !in_level(target, table) {
+            return false;
+        }
+    }
+    if target == level {
+        return true;
+    }
+    if source.is_empty() {
+        return false;
+    }
+    let Some(below) = levels.get(target) else {
+        return true;
+    };
+    let (min_key, max_key) = key_span(&source, cmp);
+    below.iter().all(|table| {
+        !ranges_overlap(
+            cmp,
+            table.meta.span_min(cmp),
+            table.meta.span_max(cmp),
+            &min_key,
+            &max_key,
+        ) || inputs.iter().any(|input| Arc::ptr_eq(input, table))
+    })
 }
 
 /// FIFO "compaction": never merges — evicts the oldest L0 tables past the
@@ -2828,9 +2941,9 @@ mod tests {
     use std::ops::Bound;
 
     use super::{
-        build_job, gather_target, key_span, oldest_eligible_table, overlap_bytes,
+        build_job, gather_target, key_span, lock_job, oldest_eligible_table, overlap_bytes,
         periodic_candidate, plan_spans, rank_candidates, target_is_bottom, CompactionReason,
-        FrozenJob, Retention, VersionRetention, COMPACTION_OUTPUT_BYTES, FIRST_FIT_ORDER,
+        FrozenJob, Locked, Retention, VersionRetention, COMPACTION_OUTPUT_BYTES, FIRST_FIT_ORDER,
     };
     use crate::comparator::{default_comparator, CaseInsensitive, ComparatorRef};
 
@@ -3128,6 +3241,85 @@ mod tests {
             tombstone_density_min_entries: min_entries,
             ..crate::config::ColumnFamilyConfig::default()
         }
+    }
+
+    /// A job's inputs are chosen before its range lock is taken, so another
+    /// job on the same range can finish in between. `lock_job` must then
+    /// refuse: the tables it was handed are no longer in the catalog. Taking
+    /// the job anyway is what made `DB::compact` fail with `NotFound` on
+    /// Linux CI (its triggered rounds raced a background worker), and with the
+    /// files still open it would have merged retired tables a second time.
+    #[test]
+    fn a_job_whose_inputs_were_retired_before_the_lock_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, cf) = picker_db(&dir, crate::config::ColumnFamilyConfig::default());
+        let (a, b) = (
+            handle(&cf, 1, 0, b"a", b"m", 16, 0),
+            handle(&cf, 2, 0, b"c", b"z", 16, 0),
+        );
+        let below = handle(&cf, 3, 1, b"a", b"z", 16, 0);
+        cf.replace_levels(vec![vec![b.clone(), a.clone()], vec![below.clone()]]);
+        let chosen = vec![a.clone(), b.clone(), below.clone()];
+
+        // Unchanged level set: the job is taken, and a second taker is busy.
+        let Locked::Job(job, guard) =
+            lock_job(&cf, 0, 1, chosen.clone(), CompactionReason::Capacity)
+        else {
+            panic!("an unchanged level set must yield the job");
+        };
+        assert_eq!(job.inputs.len(), 3);
+        assert!(matches!(
+            lock_job(&cf, 0, 1, chosen.clone(), CompactionReason::Capacity),
+            Locked::Busy
+        ));
+        drop(guard);
+
+        // Another job merged the same window and released its lock.
+        cf.replace_levels(vec![Vec::new(), vec![handle(&cf, 4, 1, b"a", b"z", 32, 0)]]);
+        assert!(matches!(
+            lock_job(&cf, 0, 1, chosen, CompactionReason::Capacity),
+            Locked::Stale
+        ));
+        // A stale answer holds nothing: the range is free for the next taker.
+        let fresh = cf.with_levels(|levels| levels[1].clone());
+        assert!(matches!(
+            lock_job(&cf, 1, 1, fresh, CompactionReason::Capacity),
+            Locked::Job(..)
+        ));
+    }
+
+    /// The other half of the same window: the inputs are all still live, but
+    /// the target level gained a table inside their span after the overlap was
+    /// gathered. Pushing down without it would leave two overlapping tables in
+    /// a level that must be disjoint.
+    #[test]
+    fn a_job_whose_target_gained_an_overlapping_table_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, cf) = picker_db(&dir, crate::config::ColumnFamilyConfig::default());
+        let source = handle(&cf, 1, 0, b"d", b"k", 16, 0);
+        cf.replace_levels(vec![vec![source.clone()], Vec::new()]);
+        let chosen = vec![source.clone()];
+
+        // Outside the span: still current.
+        cf.replace_levels(vec![
+            vec![source.clone()],
+            vec![handle(&cf, 2, 1, b"p", b"t", 16, 0)],
+        ]);
+        let Locked::Job(_, guard) = lock_job(&cf, 0, 1, chosen.clone(), CompactionReason::Capacity)
+        else {
+            panic!("a target table outside the span does not concern the job");
+        };
+        drop(guard);
+
+        // Inside it: stale.
+        cf.replace_levels(vec![
+            vec![source.clone()],
+            vec![handle(&cf, 3, 1, b"a", b"f", 16, 0)],
+        ]);
+        assert!(matches!(
+            lock_job(&cf, 0, 1, chosen, CompactionReason::Capacity),
+            Locked::Stale
+        ));
     }
 
     /// Density work ranks below capacity work and above age work, and a dense

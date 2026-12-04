@@ -19,6 +19,20 @@ changes, and 0.20.0 and 0.20.1 open each other's directories.
 
 ### Fixes
 
+- **A compaction could run on tables another compaction had already
+  retired.** A job chose its input tables first and took its range lock
+  second, and never looked again. Two pickers on one family (two compaction
+  workers, or `DB::compact`'s triggered rounds beside a background worker)
+  could choose the same L0 window; when the first finished and released the
+  lock before the second asked for it, the second held a job over tables no
+  longer in the catalog. It then failed with `NotFound` on an unlinked file
+  (how it was found: `DB::compact` on Linux CI), or, with the files still
+  open, merged them again and installed the result beside the first job's
+  output, leaving two overlapping tables in a level that must be disjoint.
+  The same window let a job push down past a table that had just arrived in
+  its target level. A job now checks its inputs and its target overlap
+  under the lock and is dropped when either moved
+  (`compaction::lock_job`).
 - **A fixed snapshot could miss its own thread's last commit.** `begin` at
   `RepeatableRead`, `Snapshot` or `Serializable` waits for publication to reach
   the calling thread's last commit before it pins, but gave up after one

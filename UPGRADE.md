@@ -195,6 +195,15 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
   the order their memtables were sealed. A key already resurrected by 0.20.0
   or earlier stays visible: the tombstone is gone from disk, so delete it
   again if you know which keys were affected.
+- **A compaction could run on tables another compaction had already
+  retired.** With more than one compaction worker, or `DB::compact` called
+  while background compaction ran, two jobs could choose the same input
+  tables. The second then either failed (`DB::compact` returned an I/O
+  `NotFound`, or the family's compaction-failure counter rose) or merged the
+  same tables twice and left two overlapping tables in one level. The
+  duplicate holds the same versions as the first output, so no committed
+  write was lost by it; a later compaction over that key range merges the
+  two again. Nothing needs doing after the upgrade.
 - **A fixed snapshot could miss its own thread's last commit.** While another
   thread's commit was stalled on a flush for more than a second, a
   `RepeatableRead`, `Snapshot` or `Serializable` transaction begun right after

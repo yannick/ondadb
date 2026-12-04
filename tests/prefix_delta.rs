@@ -819,9 +819,16 @@ fn klog_footer_flags(dir: &std::path::Path) -> Vec<(String, u64)> {
             if p.is_dir() {
                 stack.push(p);
             } else if p.extension().is_some_and(|e| e == "klog") {
-                let bytes = std::fs::read(&p).unwrap();
-                // A background compaction may be part-way through a new table;
-                // an unfinished file has no footer to read yet.
+                // A background compaction may retire a table between the
+                // listing and the read; a file that is gone is not a table
+                // any more, so it has no flags to report.
+                let bytes = match std::fs::read(&p) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("read {}: {e}", p.display()),
+                };
+                // It may equally be part-way through a new table; an
+                // unfinished file has no footer to read yet.
                 if bytes.len() < FOOTER_SIZE || bytes[bytes.len() - 8..] != *b"YOLOST01" {
                     continue;
                 }
