@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **A table of the other body profile is `Corruption`, not `UnsupportedFormat`.**
+  A table whose footer declares wavesdb bodies inside a database of ondaDB
+  bodies, or the reverse in a wavesdb directory opened read-only, is a file
+  that does not belong to its catalog: the catalog's capability word decides
+  the body profile for the whole database. Both directions now report
+  `Corruption`, as `yolodb-format` `spec/epoch1.md` § Body profile requires and
+  as wavesdb does. Before, both were `UnsupportedFormat`. Nothing on disk
+  changes.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

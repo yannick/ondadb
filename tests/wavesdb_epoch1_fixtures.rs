@@ -257,3 +257,40 @@ fn waves_open_refuses_other_directories() {
     };
     assert!(matches!(err, ondadb::OndaError::InvalidArgs(_)), "{err:?}");
 }
+
+/// A table of ondaDB's bodies swapped into a wavesdb directory is
+/// `Corruption`: the mirror of `a_wavesdb_table_in_an_ondadb_directory_is_corruption`
+/// (`tests/ondadb_dir_fixtures.rs`), and the class wavesdb gives both
+/// directions. It used to be `UnsupportedFormat`, which told the caller a
+/// newer binary might read the directory; none can (spec § Body profile).
+#[cfg(feature = "waves08")]
+#[test]
+fn an_ondadb_table_in_a_wavesdb_directory_is_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    copy_dir(&fixture_root().join("percf-caps").join("db"), &dir);
+    let foreign =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ondadb-dirs/percf-caps/db/cf-plain/5.klog");
+    std::fs::copy(foreign, dir.join("cf_plain").join("12.klog")).unwrap();
+
+    // The refusal may come from the open or from the first read of the table;
+    // either way it is the first error, and its class is what is pinned.
+    let is_refusal = |e: &ondadb::OndaError| {
+        assert!(
+            matches!(e, ondadb::OndaError::Corruption(m) if m.contains("in a database of wavesdb bodies")),
+            "{e:?}"
+        );
+    };
+    let db = match open_read_only(&dir) {
+        Ok(db) => db,
+        Err(e) => return is_refusal(&e),
+    };
+    let snap = db.snapshot();
+    let cf = db.get_column_family("plain").unwrap();
+    let mut it = snap.new_iterator(&cf);
+    it.seek_to_first();
+    while it.valid() {
+        it.next();
+    }
+    is_refusal(it.err().expect("an ondaDB table read as one of wavesdb's"));
+}
