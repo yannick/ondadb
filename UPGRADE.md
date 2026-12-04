@@ -195,6 +195,14 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
   the order their memtables were sealed. A key already resurrected by 0.20.0
   or earlier stays visible: the tombstone is gone from disk, so delete it
   again if you know which keys were affected.
+- **A fixed snapshot could miss its own thread's last commit.** While another
+  thread's commit was stalled on a flush for more than a second, a
+  `RepeatableRead`, `Snapshot` or `Serializable` transaction begun right after
+  your own commit or `Ingestion::finish` could be pinned below it: a read-back
+  came up short, or a serial rewriter got a conflict with itself. The data was
+  never missing and a retry saw it. The wait now lasts as long as the stall
+  (up to 30 seconds, logged on expiry), so `begin` can block for the length of
+  a write stall where it used to return after one second.
 - **Named and S3 tiers no longer leak retired tables.** Compaction inputs,
   FIFO evictions and the tables of a dropped or cleared family on a named
   tier used to be deleted at their default-tier path, which missed. On S3 the

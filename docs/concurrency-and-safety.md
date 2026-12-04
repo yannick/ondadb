@@ -81,6 +81,27 @@ flush that fails because its CF was dropped/cleared mid-flight does not poison
   gap-free watermark on purpose — the floor may sit inside a publication gap,
   which is acceptable for read-committed but not for repeatable reads.
 
+### The own-floor wait
+
+A fixed snapshot (`RepeatableRead`, `Snapshot`, `Serializable`, a
+`SnapshotHandle`) cannot use the floor: it would sit inside a publication gap.
+It waits instead, in `DbInner::wait_visible_at_own_floor`, until the watermark
+has reached its thread's own last commit, and only then pins. Without the wait
+a transaction conflicts with its own earlier serial write, and a scan begun
+right after `Ingestion::finish` misses the rows it just ingested.
+
+The gap closes when the commit holding the cursor down publishes, and that
+commit may be **stalled on a flush**: `ColumnFamily::apply_commit_with_ranges`
+waits for the sealed-memtable queue inside the apply, after the range was
+reserved. So the wait is as long as a write stall, not as long as a WAL append.
+Until 0.20.0 it gave up after one second and pinned the plain watermark, which
+a flush on a slow disk outlasts (seen as 2 short read-backs in 147 on Linux CI,
+`tests/snapshot_self_conflict.rs`). The bound is now `OWN_FLOOR_WAIT`, 30
+seconds: it guards only a range that is never published and a closing
+database, and an expiry is logged. The wait spins for 2 ms and then sleeps in
+200 µs steps, so a `begin` behind a stalled writer costs no CPU. The grant of
+a pessimistic lock uses the same wait (`Txn::refresh_snapshot`).
+
 ### Known defect: the floor does not fully hold under `unsafe-fastpath`
 
 `tests/read_your_writes.rs::get_sees_own_put_under_concurrent_writes` fails
@@ -218,7 +239,8 @@ is what turns RV-M3 from a deferred theoretical item into one with a price.
 across an fsync, inside a reserved-but-unpublished window, so `visible_seq`
 cannot advance past the reserved block until the fsync returns — and every
 concurrent fixed-isolation `begin`/`reset` meanwhile spins in
-`wait_visible_at_own_floor` (`yield_now` in a loop, bounded at one second). This
+`wait_visible_at_own_floor` (a short spin, then 200 µs sleeps, bounded at 30
+seconds; see § The own-floor wait). This
 makes RV-M3 worse, deliberately. The fix, if the numbers demand one, is RV-M3
 itself (write intents, or a second publication protocol), not a weakening of the
 ordering: the validation-to-apply exclusion `commit_mu` provides is exactly what
@@ -375,8 +397,8 @@ transaction's snapshot, in this order:
    stamps nothing. A stamped entry outlives its owner's release while
    publication has not reached it, because the *next* holder of that key needs
    it whether or not it was queued at the time.
-2. On grant the new owner waits (bounded, `yield_now`, one second — the shape of
-   `wait_visible_at_own_floor`) for `visible_seq() >= last_commit_seq`.
+2. On grant the new owner waits (bounded, the same `DbInner::wait_visible_at`
+   that `wait_visible_at_own_floor` uses) for `visible_seq() >= last_commit_seq`.
    Publication is gap-free (invariant 5), so this is transient by construction
    and the bound only guards a torn process.
 3. The new snapshot is pinned (`acquire_visible_snapshot`) **before**

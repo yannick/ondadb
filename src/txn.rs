@@ -847,8 +847,8 @@ impl Txn {
     ///
     /// 1. Wait (bounded) for publication to reach `stamp`. Publication is
     ///    gap-free (invariant 5), so the wait is transient by construction and
-    ///    the bound only guards a torn process — the same shape as
-    ///    `wait_visible_at_own_floor`.
+    ///    the bound only guards a torn process — the same wait as
+    ///    `wait_visible_at_own_floor` (`DbInner::wait_visible_at`).
     /// 2. Pin the candidate snapshot, `acquire_visible_snapshot()` — atomic
     ///    with reading the watermark — while the old one is still held, so
     ///    `oldest_snapshot()` never transiently jumps forward and lets
@@ -873,12 +873,7 @@ impl Txn {
         ) {
             return Ok(());
         }
-        if self.db.visible_seq() < stamp {
-            let start = std::time::Instant::now();
-            while self.db.visible_seq() < stamp && start.elapsed() < Duration::from_secs(1) {
-                std::thread::yield_now();
-            }
-        }
+        self.db.wait_visible_at(stamp);
         // Pin the candidate snapshot *before* validating: every write at or
         // below `new_seq` is then already in the store, where the validation
         // against the old `read_seq` sees it, and every later write lands above
@@ -2599,6 +2594,42 @@ mod tests {
             txn.read_seq >= reserved,
             "reset pinned {} below this thread's own commit floor {reserved}",
             txn.read_seq
+        );
+        helper.join().unwrap();
+        txn.rollback().unwrap();
+        db.close().unwrap();
+    }
+
+    /// The gap a fixed snapshot waits out is as long as the commit holding
+    /// it open, and that commit may be stalled on a flush. The wait used to
+    /// give up after one second and pin below the caller's own commit; a
+    /// read-back of rows the thread had just ingested then came up short
+    /// (seen on a slow CI disk in `tests/snapshot_self_conflict.rs`).
+    #[test]
+    fn a_fixed_snapshot_outwaits_a_commit_stalled_for_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        // Another thread's commit: reserved, and published only after 1.5 s.
+        let stalled = db.inner.reserve_seq(1);
+        // This thread's own commit, reserved after it and already complete.
+        let own = db.inner.reserve_seq(1);
+        db.inner.publish_range(own, own + 1);
+        db.inner.note_thread_commit(own);
+        assert!(db.inner.visible_seq() < own, "the gap must be open");
+
+        let inner = db.inner.clone();
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            inner.publish_range(stalled, stalled + 1);
+        });
+
+        let begun = std::time::Instant::now();
+        let mut txn = db.begin_with_isolation(IsolationLevel::Snapshot);
+        assert!(
+            txn.read_seq >= own,
+            "pinned {} below this thread's own commit {own} after {:?}",
+            txn.read_seq,
+            begun.elapsed()
         );
         helper.join().unwrap();
         txn.rollback().unwrap();

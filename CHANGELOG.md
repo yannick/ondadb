@@ -19,6 +19,18 @@ changes, and 0.20.0 and 0.20.1 open each other's directories.
 
 ### Fixes
 
+- **A fixed snapshot could miss its own thread's last commit.** `begin` at
+  `RepeatableRead`, `Snapshot` or `Serializable` waits for publication to reach
+  the calling thread's last commit before it pins, but gave up after one
+  second. A commit on another thread that was stalled on a flush for longer
+  (it holds its reserved sequences through the stall) made the wait expire,
+  and the snapshot was pinned below the caller's own write: a scan right after
+  `Ingestion::finish` came up short, and a serial rewriter could conflict with
+  itself. The same wait guards the snapshot refresh on a pessimistic lock
+  grant. The bound is now 30 seconds, an expiry is logged, and the wait sleeps
+  instead of spinning once it has lasted 2 ms
+  (`docs/concurrency-and-safety.md` § The own-floor wait). Found by the first
+  CI runs on Linux.
 - **A deleted key could come back.** Flush workers published their tables in
   the order they finished writing, not the order the memtables were sealed. A
   newer table holding a delete could be published first and compacted to the
