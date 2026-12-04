@@ -171,6 +171,9 @@ pub fn is_legacy_dir(dir: impl AsRef<std::path::Path>) -> Result<bool> {
 /// writer.
 ///
 /// Refuses a directory that is not a 0.9 database with `InvalidArgs`.
+///
+/// Deprecated in 0.23.0 and removed in 0.28.0 with the rest of this module
+/// (`UPGRADE.md`); it says so in one line on stderr.
 pub fn open_read_only(opts: crate::Options) -> Result<crate::DB> {
     open_read_only_locked(opts, None)
 }
@@ -194,6 +197,16 @@ pub(crate) fn open_read_only_locked(
     // The layout comes from the recovered catalog, not the bare snapshot: an
     // edit-log `SetWalLayout` may have flipped it since the last snapshot.
     let catalog = recover_catalog(&dir)?;
+    if lock.is_none() {
+        // A caller's own read-only open, not the upgrade reading its source
+        // (which holds the lock and is the remedy, so it stays quiet).
+        crate::util::log_warn(&format!(
+            "{}: an ondaDB 0.9 directory, read through decoders that are deprecated \
+             and removed in 0.28.0; upgrade it with a read-write open or `yolodb upgrade` \
+             (UPGRADE.md)",
+            dir.display()
+        ));
+    }
     opts.read_only = true;
     opts.migrate_to_unified = false;
     opts.unified_memtable = catalog.wal_layout == crate::manifest::WalLayout::Unified;

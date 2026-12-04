@@ -100,6 +100,25 @@ you build with `default-features = false`, a 0.9 directory is a hard
 `UnsupportedFormat`, with no upgrade and no read-only open. Keep the feature on
 until every database has been upgraded.
 
+### Deprecated: the 0.9 readers are removed in 0.28.0
+
+The 0.9 decoders are deprecated as of **0.23.0** and will be removed in
+**0.28.0**, five minor versions later. With them go everything that reads a
+0.9 directory: the automatic upgrade on open, `yolodb upgrade`,
+`FormatUpgrade::ReadOnlyLegacy`, `legacy_onda::open_read_only` and the
+`legacy-onda` feature itself. From 0.28.0 a 0.9 directory is
+`UnsupportedFormat` in every build.
+
+What to do before then: open each 0.9 database once read-write with any
+release from 0.10.0 to 0.27.x, or run `yolodb upgrade <path>` on it. That is
+the whole migration; an upgraded directory needs nothing further, and a
+database you only read through `ReadOnlyLegacy` has to be upgraded too. A
+read-only open of a 0.9 directory prints one line to stderr saying so.
+
+wavesdb retires its legacy 0.8 containers on the same schedule (the two
+engines share the minor version), so 0.28.0 reads and writes epoch 1 only in
+both.
+
 ## 2. API changes
 
 All of these are compile errors or `Result`s the compiler makes you handle.

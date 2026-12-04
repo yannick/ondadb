@@ -73,7 +73,8 @@ Full release history is in [`CHANGELOG.md`](CHANGELOG.md); upgrading from 0.9.x 
   [`docs/formats.md`](docs/formats.md) with every number registered in
   [`docs/format-registry.md`](docs/format-registry.md). ondaDB 0.9.x
   directories open read-only through `legacy_onda` (default-on `legacy-onda`
-  feature).
+  feature). That reader and the 0.9 auto-upgrade are deprecated in 0.23.0 and
+  removed in 0.28.0; see [`UPGRADE.md`](UPGRADE.md).
 
 ### Write path & durability
 

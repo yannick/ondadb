@@ -193,6 +193,9 @@ pub enum IsolationLevel {
 
 /// What [`DB::open`](crate::DB::open) does with an ondaDB **0.9.x** directory
 /// (plan C §1.3). A directory already in yoloDB format epoch 1 is unaffected.
+/// The 0.9 readers behind all three are deprecated in 0.23.0 and removed in
+/// 0.28.0 (`UPGRADE.md`): from then on a 0.9 directory is `UnsupportedFormat`
+/// whatever this says.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FormatUpgrade {
     /// Rebuild the 0.9 directory into epoch 1 in a sibling directory, verify
