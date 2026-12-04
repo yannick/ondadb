@@ -46,6 +46,36 @@ fn sstables_since_reports_tables_holding_newer_writes() {
     db.close().unwrap();
 }
 
+/// A range delete is a write. A table whose only record newer than `seq1` is a
+/// range tombstone used to report its point maximum and was left out, so an
+/// incremental backup shipped the keys and not the delete over them.
+#[test]
+fn sstables_since_reports_a_table_holding_only_a_newer_range_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db
+        .create_column_family("default", ColumnFamilyConfig::default())
+        .unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_RANGE_DELETES)
+        .unwrap();
+
+    put_n(&db, &cf, "a", 50);
+    db.flush_memtable(&cf).unwrap();
+    let seq1 = db.live_sstables().iter().map(|t| t.max_seq).max().unwrap();
+
+    db.delete_range(&cf, b"a010", b"a020").unwrap();
+    db.flush_memtable(&cf).unwrap();
+
+    let since = db.sstables_since(seq1);
+    assert_eq!(
+        since.len(),
+        1,
+        "the range-only table holds a write after seq1: {since:?}"
+    );
+    assert!(since[0].max_seq > seq1);
+    db.close().unwrap();
+}
+
 /// The diff is by identity, so it catches what `sstables_since` cannot: a
 /// compaction that rewrites only OLD data into a new table. An incremental
 /// that shipped `sstables_since` alone would restore a catalog naming a table

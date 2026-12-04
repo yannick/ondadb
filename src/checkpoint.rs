@@ -26,7 +26,8 @@ pub struct CheckpointTable {
     pub id: u64,
     /// Level the table sits on.
     pub level: u32,
-    /// Largest sequence number the table holds.
+    /// Largest sequence number the table holds, over its entries and its
+    /// range tombstones.
     pub max_seq: u64,
     /// Bytes in the table's `.klog`.
     pub klog_size: u64,
@@ -40,7 +41,10 @@ impl CheckpointTable {
             cf: cf.to_string(),
             id: meta.id,
             level: meta.level,
-            max_seq: meta.max_seq,
+            // Not `meta.max_seq`, which is the point maximum: a table whose
+            // only new record is a range delete holds new data all the same,
+            // and `sstables_since` must report it.
+            max_seq: meta.top_seq(),
             klog_size: meta.klog_size,
             vlog_size: meta.vlog_size,
         }

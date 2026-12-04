@@ -1542,13 +1542,18 @@ pub fn open_log_for_append(db_dir: impl AsRef<Path>) -> Result<Option<EditLog>> 
 
 /// r7: the allocator and the sequence must dominate everything the catalog
 /// actually references, whichever edit last touched them.
+///
+/// "Everything" includes a table's range tombstones (`SstMeta::top_seq`), not
+/// only its point entries: a flush's edit is `AddTable` alone, so when a range
+/// delete was the newest commit in the flushed memtable, the table's range
+/// summary is the only durable record that its sequence was ever used.
 fn reconciled(mut m: Manifest) -> Manifest {
     let mut max_id = 0;
     let mut max_seq = 0;
     for cf in &m.cfs {
         for sst in &cf.sstables {
             max_id = max_id.max(sst.id);
-            max_seq = max_seq.max(sst.max_seq);
+            max_seq = max_seq.max(sst.top_seq());
         }
     }
     m.next_file_id = m.next_file_id.max(max_id + 1);

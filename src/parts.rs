@@ -50,9 +50,10 @@ use crate::manifest::{manifest_path, CfManifest, Manifest, SstMeta, WalLayout};
 /// and resurrect the data they hide. `summarize` is the same function
 /// `Writer::finish` uses, so the derived summary is the one the exporter wrote.
 ///
-/// Sequence lineage is checked by the caller exactly as it is for points: a
-/// fragment sequence above this database's visible watermark is foreign
-/// lineage, and `Reader::max_seq` covers fragments as well as entries.
+/// Sequence lineage is the caller's to check, over points and fragments both:
+/// a fragment sequence above this database's visible watermark is foreign
+/// lineage exactly as a point's is, and `Reader::max_seq` is the point
+/// maximum only — `SstMeta::top_seq` is the one that covers both.
 fn adopt_range_summary(reader: &crate::sst::Reader, meta: &mut SstMeta) {
     let range = crate::range_tombstone::summarize(reader.range_fragments());
     meta.range_count = range.count;
@@ -493,20 +494,21 @@ impl DB {
                     ..Default::default()
                 };
                 let reader = cf.open_reader_for(&meta)?;
-                if reader.max_seq() > visible {
+                // Re-derive the range summary and the point bounds before the
+                // lineage check and the placement decision: the check needs
+                // the fragments' sequences, and `span_min`/`span_max` read
+                // exactly those fields — a bottom slot is only legal when the
+                // incoming SPAN is disjoint from every live and staged one.
+                adopt_range_summary(&reader, &mut meta);
+                let top_seq = reader.max_seq().max(meta.range_max_seq);
+                if top_seq > visible {
                     return Err(OndaError::InvalidArgs(format!(
-                        "attach rejected: table max_seq {} exceeds visible sequence {} \
-                         (foreign lineage; cross-database attach is not yet supported)",
-                        reader.max_seq(),
-                        visible
+                        "attach rejected: table max_seq {top_seq} exceeds visible sequence \
+                         {visible} (foreign lineage; cross-database attach is not yet \
+                         supported)"
                     )));
                 }
 
-                // Re-derive the range summary and the point bounds before the
-                // placement decision: `span_min`/`span_max` read exactly those
-                // fields, and a bottom slot is only legal when the incoming SPAN
-                // is disjoint from every live and staged one.
-                adopt_range_summary(&reader, &mut meta);
                 meta.min_key = reader.min_key().to_vec();
                 meta.max_key = reader.max_key().to_vec();
                 let cmp = cf.cmp();
@@ -718,7 +720,13 @@ impl DB {
 
         // Adopt the foreign lineage BEFORE the tables become visible, so no
         // read can see an entry above the visible sequence.
-        let max_seq = part.tables.iter().map(|t| t.max_seq).max().unwrap_or(0);
+        // The staged metas, not the part manifest: a table's range tombstones
+        // carry sequences too, and the manifest lists the point maximum only.
+        let max_seq = staged
+            .iter()
+            .map(|(h, _)| h.meta.top_seq())
+            .max()
+            .unwrap_or(0);
         self.inner.observe_seq(max_seq);
 
         // Zero-copy: there is nothing to unlink on failure, so the rollback is

@@ -60,6 +60,25 @@
   (`DbInner::stamp_for_install`). Found by a CI run on Linux
   (`periodic_enable_stamps_local_tables_once`).
 
+- **A flushed range delete could be lost from view after a crash.** With the
+  edit log on, a flush's catalog edit names its table and nothing else, and
+  recovery took
+  the database's sequence from each table's `max_seq`, which counts point
+  entries only. When a range delete was the newest commit in the flushed
+  memtable and the process died before the next catalog snapshot, the
+  database reopened *below* the tombstone: every key the delete covered read
+  as its old value, and the next commits were handed the tombstone's own
+  sequence and the ones under it, so a fresh write could land at or under the
+  span and be hidden by it. Recovery rule 7 now takes the higher of `max_seq`
+  and `range_max_seq` (`SstMeta::top_seq`; `yolodb-format` `spec/epoch1.md`
+  says the same, and wavesdb applies it to directories ondaDB wrote). Three
+  other readers of the point maximum had the same blind spot and use the same
+  rule now: `DB::sstables_since` left a table whose only newer record was a
+  range delete out of an incremental backup; `attach_part` checked only the
+  points of an incoming table against the visible sequence; and a snapshot of
+  a read-only source set its sequence from the points alone. Nothing on disk
+  changes. Found by the review of managed sequence mode.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which
