@@ -163,6 +163,21 @@ impl SstMeta {
         self.range_count > 0
     }
 
+    /// Highest sequence anything in this table carries: a point entry or a
+    /// range-tombstone fragment.
+    ///
+    /// [`max_seq`](Self::max_seq) is the point maximum alone — the footer
+    /// field, and the bound the point-read early exit compares against — so a
+    /// table whose newest record is a range delete has a higher sequence than
+    /// `max_seq` says. Anything that asks "how far has this database's
+    /// sequence got" (recovery rule r7, the lineage check on an attached part)
+    /// must ask this instead: a recovered sequence below a durable tombstone
+    /// hides the delete from every read and hands its sequence out again.
+    #[inline]
+    pub fn top_seq(&self) -> u64 {
+        self.max_seq.max(self.range_max_seq)
+    }
+
     /// Lowest key this table has anything to say about — its point minimum, or
     /// the fragment minimum when that sorts lower.
     pub fn span_min<'a>(&'a self, cmp: &crate::comparator::ComparatorRef) -> &'a [u8] {

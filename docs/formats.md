@@ -1151,7 +1151,11 @@ section: `edit_bytes > max(4 MiB, snapshot_bytes)` or `edit_count > 4096`.
    frame away, so the next record is reachable rather than stranded behind it;
 6. a missing log is valid — it is the state before the first append, and the
    state a fresh backup/checkpoint destination is handed;
-7. reconcile `next_file_id >= max table id + 1` and `global_seq >= max max_seq`;
+7. reconcile `next_file_id >= max table id + 1` and `global_seq >= max(max_seq,
+   range_max_seq)` over every table — a table's range tombstones carry
+   sequences its footer `max_seq` (the point maximum) does not count, and a
+   flush's edit is `AddTable` alone, so the range summary is the only durable
+   record of a range delete that was the newest commit in its memtable;
 8. read-only opens replay the log but never compact it and never write to it —
    not even the temp-file sweep.
 

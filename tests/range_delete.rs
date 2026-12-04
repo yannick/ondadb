@@ -1813,6 +1813,74 @@ fn range_flush_crash() {
     db.close().unwrap();
 }
 
+const TOP_CRASH_DIR_ENV: &str = "ONDA_RANGE_TOP_CRASH_DIR";
+
+/// The child half of `a_flushed_range_delete_is_the_recovered_sequence`: a
+/// range delete is the newest thing the database ever committed, it is
+/// flushed, and the process dies before any catalog snapshot is rewritten.
+#[test]
+fn range_top_crash_helper() {
+    let Ok(dir) = std::env::var(TOP_CRASH_DIR_ENV) else {
+        return;
+    };
+    let (db, cf) = open_ranged(std::path::Path::new(&dir));
+    // With the edit log a flush appends `AddTable` and nothing else: the
+    // sequence is not in the edit, so recovery has to take it from the table.
+    db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+    for i in 0..10 {
+        db.put(&cf, &key(i), b"old", Duration::ZERO).unwrap();
+    }
+    db.delete_range(&cf, &key(2), &key(6)).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    assert!(total_fragments(&cf) > 0, "the flush published fragments");
+    std::process::exit(0);
+}
+
+/// A table's point entries and its range tombstones both carry sequences, and
+/// recovery must come back above both. It used to read the point maximum only
+/// (`SstMeta::max_seq`): when a range delete was the last commit before a
+/// flush and a crash, the database reopened *below* the tombstone. The delete
+/// was then invisible — every covered key read as its old value — and the next
+/// commits were handed the tombstone's own sequence and the ones under it, so
+/// a fresh put landed at or below the span that was supposed to be older.
+#[test]
+fn a_flushed_range_delete_is_the_recovered_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["range_top_crash_helper", "--exact", "--nocapture"])
+        .env(TOP_CRASH_DIR_ENV, dir.path().to_str().unwrap())
+        .status()
+        .expect("spawn the crash helper");
+    assert!(status.success(), "crash helper child failed");
+
+    let (db, cf) = reopen(dir.path());
+    let top = tables(&cf)
+        .iter()
+        .map(|t| t.range_max_seq)
+        .max()
+        .expect("the flushed table survived");
+    assert!(top > 0, "the table carries the range delete");
+    assert!(
+        db.visible_seq_for_tests() >= top,
+        "recovered below a durable range delete: visible {} < {top}",
+        db.visible_seq_for_tests()
+    );
+    for i in 0..10 {
+        assert_eq!(
+            db.get(&cf, &key(i)).is_ok(),
+            !(2..6).contains(&i),
+            "k{i:04} after recovery"
+        );
+    }
+    // A write after recovery is newer than the span, not under it.
+    db.put(&cf, &key(3), b"new", Duration::ZERO).unwrap();
+    assert_eq!(db.get(&cf, &key(3)).unwrap(), b"new");
+    db.flush_memtable(&cf).unwrap();
+    assert_eq!(db.get(&cf, &key(3)).unwrap(), b"new");
+    assert!(db.get(&cf, &key(4)).is_err(), "the rest of the span holds");
+    db.close().unwrap();
+}
+
 /// A crash during compaction before the manifest is persisted: the outputs are
 /// orphaned, the inputs stay catalogued, and the answer is unchanged.
 #[test]

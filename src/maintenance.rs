@@ -500,7 +500,7 @@ impl DB {
                 .find(|cfm| cfm.name == name)
                 .ok_or(OndaError::NotFound)?;
             for meta in metas {
-                manifest.global_seq = manifest.global_seq.max(meta.max_seq);
+                manifest.global_seq = manifest.global_seq.max(meta.top_seq());
                 manifest.next_file_id = manifest.next_file_id.max(meta.id + 1);
                 cfm.sstables.insert(0, meta);
             }
