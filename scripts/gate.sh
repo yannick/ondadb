@@ -10,6 +10,7 @@
 # A step passes only if its exit status is 0 AND, for `cargo test`, every test
 # binary it ran printed `test result: ok`. Checking for the absence of FAILED,
 # or piping through tail, has hidden a failing binary before (AGENTS.md).
+# Tests run with --no-fail-fast, so one run names every failing binary.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 log=${1:-target/gate.log}
@@ -53,9 +54,9 @@ want lint-safe && step cargo clippy --all-targets -- -D warnings
 want lint-fast && step cargo clippy --all-targets --features unsafe-fastpath -- -D warnings
 want lint-nodefault && step cargo clippy --all-targets --no-default-features -- -D warnings
 want build-s3 && step cargo build --features s3
-want test-safe && step cargo test
-want test-fast && step cargo test --features unsafe-fastpath
-want test-nodefault && step cargo test --no-default-features
+want test-safe && step cargo test --no-fail-fast
+want test-fast && step cargo test --no-fail-fast --features unsafe-fastpath
+want test-nodefault && step cargo test --no-fail-fast --no-default-features
 
 echo "GATE fail=$fail (log: $log)"
 exit $fail

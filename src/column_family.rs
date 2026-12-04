@@ -4235,6 +4235,10 @@ mod tests {
             let key = |i: u64| format!("k{i:03}").into_bytes();
             let mut snaps: Vec<crate::Txn> = Vec::new();
             let check = |snaps: &[crate::Txn], when: &str| {
+                // The 1 ns TTLs below are "expired when read" only once the
+                // read path's coarse clock has passed the write's stamp, and
+                // every read of one key must fall on the same side of it.
+                crate::util::wait_for_coarse_clock_for_tests();
                 let mut seqs = vec![db.inner.visible_seq()];
                 seqs.extend(snaps.iter().map(|t| t.read_seq_for_tests()));
                 let owned: Vec<Vec<u8>> = (0..KEYS).map(key).collect();

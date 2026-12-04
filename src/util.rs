@@ -246,6 +246,21 @@ pub fn coarse_now_nanos() -> i64 {
     now_nanos()
 }
 
+/// Block until the read path's clock has passed every expiry stamped so far.
+///
+/// A write stamps its TTL with the precise clock; a read compares it with
+/// [`coarse_now_nanos`], which on Linux lags the precise clock by up to a
+/// scheduler tick. A test that writes an entry already expired and reads it
+/// back at once must call this in between: otherwise the read can still be
+/// inside the tick the write happened in, and serves the entry.
+#[doc(hidden)]
+pub fn wait_for_coarse_clock_for_tests() {
+    let stamped = now_nanos();
+    while coarse_now_nanos() <= stamped {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
 /// Fail-stop flag shared across the DB, its WALs, and background workers.
 ///
 /// After a failed fsync the kernel may have dropped the dirty pages it could
