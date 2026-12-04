@@ -186,8 +186,15 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
 - prepared transactions resolve across engines: either can commit or abort a
   prepare the other wrote.
 
-## Fixes after 0.20.0
+## Fixes in 0.20.1
 
+- **A deleted key could come back.** With more than one flush worker (the
+  default is four), a newer table holding a delete could be published before
+  an older one holding the put; a compaction in between dropped the tombstone
+  and the key was readable again, also after a reopen. Flushes now publish in
+  the order their memtables were sealed. A key already resurrected by 0.20.0
+  or earlier stays visible: the tombstone is gone from disk, so delete it
+  again if you know which keys were affected.
 - **Named and S3 tiers no longer leak retired tables.** Compaction inputs,
   FIFO evictions and the tables of a dropped or cleared family on a named
   tier used to be deleted at their default-tier path, which missed. On S3 the

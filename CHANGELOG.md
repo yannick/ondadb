@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.20.1 — 2026-12-04
+
+A fix release. Upgrade if you run more than one flush worker, which is the
+default: 0.20.0 and earlier can bring a deleted key back. Nothing on disk
+changes, and 0.20.0 and 0.20.1 open each other's directories.
 
 ### Documentation
 
