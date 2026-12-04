@@ -182,6 +182,14 @@
 
 ### Fixes
 
+- **A point read no longer fails when compaction retires a table it picked.**
+  A point read clones its table handles and opens their readers after
+  releasing the state lock; a compaction unlinking a table in between left the
+  handle pointing at a missing path, and the read failed with `NotFound`
+  (seen as a flaky `point_reads_during_multi_span_compaction`).
+  `SstHandle::retire` now leaves such a holder a reader with pinned
+  descriptors before the unlink; compaction, FIFO eviction and tier moves use
+  it.
 - **In the unified layout, a range delete was read in byte order instead of
   the family's order.** Affected: a database opened with
   `Options::unified_memtable`, a column family whose comparator is not byte
