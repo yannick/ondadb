@@ -607,6 +607,30 @@ pub struct Options {
     ///
     /// **Not persisted.** Host policy, taken from the options of every open.
     pub wal_write_buffer_size: usize,
+    /// Let new SSTables follow the WAL's [`SyncMode::None`]: a flush or
+    /// compaction of a family whose WAL is not synced then skips the `fsync`
+    /// of the table's klog, its vlog and their directory. Default `false`:
+    /// every table is synced before its catalog edit, whatever the WAL does.
+    ///
+    /// The WAL in question is the family's own (`ColumnFamilyConfig::sync_mode`)
+    /// in the per-family layout and the shared one
+    /// (`unified_memtable_sync_mode`) in the unified layout. `Full` and
+    /// `Interval` families are never affected.
+    ///
+    /// **What this gives up.** With `SyncMode::None` alone, a power failure
+    /// loses recent commits and the database opens without them. With this
+    /// option as well, the catalog (which is still synced) can name a table
+    /// whose bytes never reached the disk, after the WAL that held them was
+    /// removed: the next open fails with `Corruption` or an I/O error, and
+    /// the data in that table is gone. A process crash without an OS crash
+    /// loses nothing, because the page cache survives it. Use it only for
+    /// data that can be rebuilt (caches, bulk loads you can redo, tests).
+    ///
+    /// It does not reach format upgrades, checkpoints, backups, part moves
+    /// or the manifest: those are synced as always.
+    ///
+    /// **Not persisted.** Host policy, taken from the options of every open.
+    pub sst_sync_follows_wal: bool,
     /// Database-wide bound on data-block reads a batched point read
     /// ([`DB::multi_get`](crate::DB::multi_get) and the `Txn` /
     /// `SnapshotHandle` forms) keeps in flight at once (wavesdb
@@ -966,6 +990,7 @@ impl Default for Options {
             read_resources: None,
             read_cache_namespace: None,
             wal_write_buffer_size: 0,
+            sst_sync_follows_wal: false,
             max_concurrent_block_reads: 8,
             local_cache_path: None,
             local_cache_max_bytes: 0,

@@ -85,6 +85,9 @@ Full release history is in [`CHANGELOG.md`](CHANGELOG.md); upgrading from 0.9.x 
   may have dropped dirty pages.
 - **`sync_wal()`** — an explicit durability point for `SyncMode::None` / `Interval`:
   fsyncs every WAL; on `Ok`, everything committed before the call is on disk.
+- **`Options::sst_sync_follows_wal`** (off by default) — lets flushes and
+  compactions of a `SyncMode::None` family skip the table fsyncs too. For
+  data you can rebuild: after a power failure such a database may not open.
 - **Single-process lock** — a `LOCK` file (exclusive for read-write, shared for
   read-only opens) makes a second open fail with `OndaError::Locked`.
 - **Bulk ingestion** — `DB::start_ingestion(&cf)` streams pre-sorted entries

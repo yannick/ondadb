@@ -1599,7 +1599,10 @@ impl<'a> CompactionOutputBuilder<'a> {
             &klog,
             cf_writer_opts(self.cf, self.cmp, self.target as u32, self.bottom),
         )
-        .map(|w| w.with_limiter(self.cf.ctx.io_limiter.clone()))
+        .map(|w| {
+            w.with_limiter(self.cf.ctx.io_limiter.clone())
+                .with_sync(self.cf.sync_tables(), Some(self.cf.ctx.table_syncs.clone()))
+        })
         {
             Ok(writer) => writer,
             Err(error) => {

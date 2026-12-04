@@ -161,6 +161,13 @@ pub(crate) struct CfCtx {
     /// [`Options::wal_write_buffer_size`](crate::Options::wal_write_buffer_size),
     /// applied to every WAL generation this database opens.
     pub wal_write_buffer_size: usize,
+    /// [`Options::sst_sync_follows_wal`](crate::Options::sst_sync_follows_wal),
+    /// with the unified WAL's sync mode it follows in that layout.
+    pub sst_sync_follows_wal: bool,
+    pub unified_sync_mode: crate::config::SyncMode,
+    /// DB-wide counter of tables synced by a flush or compaction (see
+    /// [`crate::DB::table_sync_count`]).
+    pub table_syncs: Arc<std::sync::atomic::AtomicU64>,
     /// The database-wide bound on parallel data-block reads of batched point
     /// reads ([`Options::max_concurrent_block_reads`](crate::Options::max_concurrent_block_reads)).
     pub block_reads: Arc<crate::util::Semaphore>,
@@ -1654,7 +1661,7 @@ impl ColumnFamily {
             return Ok(None);
         }
         let klog = self.klog_path(file_id);
-        let mut w = self.new_writer(&klog, mem.num_entries().max(0) as usize)?;
+        let mut w = self.new_flush_writer(&klog, mem.num_entries().max(0) as usize)?;
         w.set_range_fragments(fragments);
         while m.valid() {
             let c = m.top();
@@ -1676,7 +1683,7 @@ impl ColumnFamily {
             return Ok(None);
         }
         let klog = self.klog_path(file_id);
-        let mut w = self.new_writer(&klog, entries.len())?;
+        let mut w = self.new_flush_writer(&klog, entries.len())?;
         w.set_range_fragments(fragments);
         for e in entries {
             w.add(&e.user_key, &e.value, e.seq, e.ttl, e.kind)?;
@@ -1797,13 +1804,36 @@ impl ColumnFamily {
         }
     }
 
-    /// A writer for this CF's flush/ingest output, already carrying the
-    /// database's IO limiter.
+    /// Whether a flush or compaction of this family syncs the tables it
+    /// writes: always, unless `Options::sst_sync_follows_wal` is set and the
+    /// WAL this family commits through runs under `SyncMode::None`.
+    pub(crate) fn sync_tables(&self) -> bool {
+        if !self.ctx.sst_sync_follows_wal {
+            return true;
+        }
+        let wal = if self.ctx.unified.is_some() {
+            self.ctx.unified_sync_mode
+        } else {
+            self.opts.sync_mode
+        };
+        wal != crate::config::SyncMode::None
+    }
+
+    /// A writer for a table of this CF, already carrying the database's IO
+    /// limiter. It syncs what it writes: bulk ingestion, a detached table and
+    /// the format upgrade have no WAL behind them to follow.
     fn new_writer(&self, klog: &str, expected: usize) -> Result<Writer> {
-        Ok(
-            Writer::new(klog, self.writer_opts(expected))?
-                .with_limiter(self.ctx.io_limiter.clone()),
-        )
+        Ok(Writer::new(klog, self.writer_opts(expected))?
+            .with_limiter(self.ctx.io_limiter.clone())
+            .with_sync(true, Some(self.ctx.table_syncs.clone())))
+    }
+
+    /// A writer for a memtable flush, which follows this family's table sync
+    /// policy ([`sync_tables`](Self::sync_tables)).
+    fn new_flush_writer(&self, klog: &str, expected: usize) -> Result<Writer> {
+        Ok(Writer::new(klog, self.writer_opts(expected))?
+            .with_limiter(self.ctx.io_limiter.clone())
+            .with_sync(self.sync_tables(), Some(self.ctx.table_syncs.clone())))
     }
 
     fn key_in_range(th: &SstHandle, cmp: &ComparatorRef, user_key: &[u8]) -> bool {
