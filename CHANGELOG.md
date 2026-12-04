@@ -36,6 +36,17 @@ changes, and 0.20.0 and 0.20.1 open each other's directories.
   good. Every such removal now goes through `DbInner::retire_table_files`,
   which deletes on the table's own tier through its `Storage` and never on a
   shared tier (a sharer may have mounted the objects).
+- **A point read no longer fails when compaction retires a table it picked.**
+  A point read clones its table handles and opens their readers after
+  releasing the state lock; a compaction unlinking a table in between left the
+  handle pointing at a missing path, and the read failed with `NotFound`
+  (seen as a flaky `point_reads_during_multi_span_compaction`).
+  `SstHandle::retire` now leaves such a holder a reader with pinned
+  descriptors before the unlink; compaction, FIFO eviction and tier moves use
+  it.
+- **A fixed snapshot could miss the caller's own rows** when another thread's
+  commit stalled for over a second: the wait for publication to reach the
+  caller's own commit gave up after one second. It now gives up after 30.
 - **The startup orphan sweep covers S3.** `sweep_move_orphans` walked tier
   directories with `std::fs`, so the residue of a tier move that crashed on an
   S3 tier was never collected. It now lists and deletes through each tier's
