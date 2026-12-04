@@ -640,6 +640,12 @@ impl DB {
             return Err(OndaError::ReadOnly("database is read-only".into()));
         }
         self.inner.poison.check()?;
+        // The mount adopts a foreign sequence lineage (`observe_seq` below);
+        // a managed database's sequences come from one sequencer only.
+        self.inner.refuse_if_managed(
+            "DB::attach_part_by_ref (it adopts the part's sequence lineage)",
+            "attach a copy with DB::attach_part, whose sequences must already be visible",
+        )?;
         let _parts_op = self.inner.begin_parts_op();
         let is_shared = self
             .inner
@@ -902,9 +908,16 @@ impl DB {
             metas.push(meta);
         }
 
+        let caps = self
+            .inner
+            .caps_durable
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // The floor before the visible sequence it is at or below.
+        let (discard_seq, managed) = self.inner.managed.catalog_state(caps);
+        let visible = self.inner.visible_seq();
         let manifest = Manifest {
             next_file_id: max_id + 1,
-            global_seq: self.inner.visible_seq(),
+            global_seq: visible,
             // A frozen slice is written as a plain snapshot with no edit log
             // (2.2): it is a one-shot artifact, never appended to.
             generation: 0,
@@ -912,16 +925,18 @@ impl DB {
             next_edit_id: 1,
             // Nor any WAL, so no floor.
             wal_floor: 0,
+            // A managed database's slice is a managed database: its tables
+            // hold sequences only that sequencer assigned, and the floor says
+            // which of them are still whole.
+            discard_seq,
+            last_managed_commit: if managed { visible } else { 0 },
             // A frozen slice is a standalone database with no shared tiers;
             // it mints its own nonce if it ever configures one.
             instance_nonce: None,
             // A frozen slice carries whatever capabilities its source database
             // had durably enabled: the tables it references were written under
             // them.
-            caps: self
-                .inner
-                .caps_durable
-                .load(std::sync::atomic::Ordering::SeqCst),
+            caps,
             wal_layout: if self.inner.opts.unified_memtable {
                 WalLayout::Unified
             } else {

@@ -355,7 +355,12 @@ impl UnifiedStore {
             };
             let last = match format {
                 crate::format::FormatProfile::Epoch1 => {
-                    Wal::replay(&p, wal::SegmentId::unified(*g), &mut apply)?
+                    Wal::replay_checked(
+                        &p,
+                        wal::SegmentId::unified(*g),
+                        caps & crate::format::CAP_MANAGED_MODE != 0,
+                        &mut apply,
+                    )?
                 }
                 #[cfg(feature = "legacy-onda")]
                 crate::format::FormatProfile::Onda09 => {

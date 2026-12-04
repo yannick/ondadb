@@ -160,6 +160,8 @@ fn manifest_base() -> Manifest {
         applied_through: 0,
         next_edit_id: 1,
         wal_floor: 0,
+        discard_seq: 0,
+        last_managed_commit: 0,
         wal_layout: WalLayout::PerColumnFamily,
         instance_nonce: None,
         caps: 0,

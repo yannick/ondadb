@@ -35,8 +35,10 @@ use crate::format::manifest_file::{
     SST_MAX_ENTRY_TIME, SST_MERGE_STATS, SST_OBJECT, SST_PARTITION, SST_RANGE, SST_TABLE_CAPS,
     SST_TIER, VERSION,
 };
-use crate::format::wavesdb_reserved::{CAP_MANAGED_MODE, CAP_VALUES_SHARED_BLOBS, CAP_WAVES08_BODIES};
-use crate::format::{CAP_MANIFEST_EDITS, CAP_PERIODIC_AGE, CAP_RANGE_DELETES, CAP_WAL_FLOOR};
+use crate::format::wavesdb_reserved::{CAP_VALUES_SHARED_BLOBS, CAP_WAVES08_BODIES};
+use crate::format::{
+    CAP_MANAGED_MODE, CAP_MANIFEST_EDITS, CAP_PERIODIC_AGE, CAP_RANGE_DELETES, CAP_WAL_FLOOR,
+};
 use crate::manifest::{SstMeta, WalLayout};
 
 /// The database sections wavesdb writes.

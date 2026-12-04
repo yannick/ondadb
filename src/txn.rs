@@ -531,6 +531,25 @@ impl DB {
             self.inner.read_floor_seq()
         };
         crate::db::snapshot_pin_hook();
+        self.new_txn(level, pessimistic, fixed, read_seq)
+    }
+
+    /// A fixed-snapshot transaction over a pin the caller already registered
+    /// at `read_seq` (managed mode's [`begin_at`](Self::begin_at)). The
+    /// transaction owns the pin from here and releases it as any other.
+    pub(crate) fn begin_pinned(&self, level: IsolationLevel, read_seq: u64) -> Txn {
+        self.new_txn(level, false, true, read_seq)
+    }
+
+    /// The transaction value itself. `fixed` says `read_seq` is a registered
+    /// pin, which the transaction then owns.
+    fn new_txn(
+        &self,
+        level: IsolationLevel,
+        pessimistic: bool,
+        fixed: bool,
+        read_seq: u64,
+    ) -> Txn {
         Txn {
             db: self.inner.clone(),
             isolation: level,
@@ -819,6 +838,15 @@ impl Txn {
     ///
     /// Only ever reached from a pessimistic transaction.
     fn lock_key(&mut self, cf: &Arc<ColumnFamily>, key: &[u8]) -> Result<()> {
+        // A grant moves the read sequence; in managed mode that sequence is
+        // the sequencer's to choose, and `commit_at` refuses the transaction
+        // anyway. Refused here so the caller learns it at the first lock
+        // rather than after doing the work.
+        if self.db.managed() {
+            return Err(OndaError::InvalidArgs(
+                "pessimistic transactions are not supported in managed sequence mode".into(),
+            ));
+        }
         // The DURABLE column-family id, not `cf_id`'s pointer identity: a
         // family dropped and recreated reuses the allocation, and this is also
         // the id 3.2's reservation registry uses, so the two subsystems index
@@ -999,7 +1027,10 @@ impl Txn {
     /// higher sequence than the put and mask `v2` — a value the caller wrote
     /// *after* the range delete. Sequences inside one commit are distinct by
     /// construction (`apply_prepared` assigns `start + slot`), so this is the
-    /// only hazard, and v1 refuses it outright.
+    /// only hazard, and v1 refuses it outright. A managed commit
+    /// ([`commit_at`](Self::commit_at)) depends on the refusal for more: its
+    /// records share one sequence, and a point write under a span of the same
+    /// sequence would have no order against it at all.
     fn check_own_range_overlap(&self) -> Result<()> {
         for w in self.writes.iter().filter(|w| !w.is_range()) {
             let key = buf_slice(&self.buf, w.key);
@@ -1815,12 +1846,40 @@ impl Txn {
         Ok(())
     }
 
+    /// Refuse a managed commit whose read sequence predates what the span
+    /// index records.
+    ///
+    /// The index is pruned at the oldest live snapshot and starts empty at
+    /// every open, which is enough for a transaction that began at the
+    /// visible sequence: everything it could conflict with committed while
+    /// its pin held the index. A transaction begun at a *historical* sequence
+    /// ([`DB::begin_at`](crate::DB::begin_at)) can read below that record, and
+    /// then neither span check above can tell whether a range delete landed
+    /// in between. Conservative in the one safe direction, as the overflow
+    /// watermark is. Nothing to check until CAP_RANGE_DELETES.
+    fn check_span_horizon(&self) -> Result<()> {
+        let Some(index) = self.db.span_index() else {
+            return Ok(());
+        };
+        let horizon = index.horizon();
+        if self.read_seq < horizon {
+            return Err(OndaError::Conflict(format!(
+                "this transaction reads at sequence {}, below {horizon}, where the \
+                 committed-span index no longer records what changed, so a range delete \
+                 in between cannot be ruled out; retry from a newer read sequence",
+                self.read_seq
+            )));
+        }
+        Ok(())
+    }
+
     /// Record this commit's writes in the span index. Called under `commit_mu`,
     /// after every record is installed.
     fn insert_span_markers(
         &self,
         prepared: &PreparedCommit,
         start: u64,
+        step: u64,
         reservation: &mut crate::span_index::SpanReservation<'_>,
     ) {
         let Some(index) = self.db.span_index() else {
@@ -1828,7 +1887,7 @@ impl Txn {
         };
         for (slot, &i) in prepared.order.iter().enumerate() {
             let w = &self.writes[i];
-            let seq = start + slot as u64;
+            let seq = start + slot as u64 * step;
             let a = buf_slice(&self.buf, w.key);
             if w.is_range() {
                 index.insert_range(
@@ -1897,11 +1956,18 @@ impl Txn {
         Ok(())
     }
 
-    fn apply_prepared(&self, prepared: &PreparedCommit, start: u64) -> CommitApplication {
+    /// Install the commit: record `slot` at sequence `start + slot * step`
+    /// (`step` 1 for an allocated block, 0 for a managed commit).
+    fn apply_prepared(
+        &self,
+        prepared: &PreparedCommit,
+        start: u64,
+        step: u64,
+    ) -> CommitApplication {
         let mut hooks = Vec::new();
         let mut groups: HashMap<usize, CfGroup<'_>> = HashMap::with_capacity(1);
         for (slot, &index) in prepared.order.iter().enumerate() {
-            let seq = start + slot as u64;
+            let seq = start + slot as u64 * step;
             let write = &self.writes[index];
             let id = cf_id(&write.cf);
             let group = groups.entry(id).or_insert_with(|| {
@@ -1995,12 +2061,151 @@ impl Txn {
 
     /// Commit the transaction.  Returns [`OndaError::Conflict`] on a
     /// serialization conflict (Snapshot/Serializable).
+    ///
+    /// On a managed-sequence database this is refused with
+    /// [`ManagedMode`](OndaError::ManagedMode) — the sequence is the caller's
+    /// to assign — and the transaction is left active, to be finished with
+    /// [`commit_at`](Self::commit_at) or rolled back.
     pub fn commit(&mut self) -> Result<()> {
         if self.state != TxnState::Active {
             return Err(OndaError::InvalidArgs(
                 "transaction already finished".into(),
             ));
         }
+        self.db
+            .refuse_if_managed("Txn::commit", "commit through Txn::commit_at")?;
+        self.commit_assigned(None)
+    }
+
+    /// Admit this transaction's writes at `seq`, the commit sequence an
+    /// external sequencer assigned (managed sequence mode).
+    ///
+    /// Admission is serialized and strictly increasing: `seq` must lie in
+    /// `(0, u64::MAX)`, above the database's visible sequence and above this
+    /// transaction's read sequence, or the commit is refused with
+    /// [`SequenceRejected`](OndaError::SequenceRejected) and consumes nothing.
+    /// Conflict validation is the ordinary optimistic check
+    /// ([`Conflict`](OndaError::Conflict)); a conflict consumes nothing
+    /// either, so the sequencer may hand `seq` to the next transaction.
+    ///
+    /// **Every record of the commit carries `seq`** — one sequence per commit,
+    /// where an allocating commit gives each record its own. Sequences below
+    /// `seq` that no commit took are gaps for good: the visible sequence moves
+    /// to `seq` in one step. A transaction that would need two sequences for
+    /// one key (more than one merge operand, or a merge after a write to the
+    /// same key) is refused with `SequenceRejected`: split it across commits.
+    ///
+    /// An **empty** transaction consumes its sequence — the visible sequence
+    /// advances to `seq` with nothing written. That advance is in memory
+    /// until the catalog is next written (which records the visible sequence
+    /// of that moment): after a crash the visible sequence is at least the
+    /// last commit that wrote a record, and a lost empty commit's `seq` may
+    /// be admitted again.
+    ///
+    /// The transaction is finished whatever the outcome, exactly as
+    /// [`commit`](Self::commit) leaves it. After a failure *past* admission
+    /// (a WAL error, which also fail-stops the database) `seq` is skipped:
+    /// the next commit must still exceed it.
+    ///
+    /// Refused with:
+    ///
+    /// * [`ManagedMode`](OndaError::ManagedMode) on a database that allocates
+    ///   its own sequences (the transaction is left active);
+    /// * [`ReadOnly`](OndaError::ReadOnly) on a read-only handle;
+    /// * [`InvalidArgs`](OndaError::InvalidArgs) for a transaction below
+    ///   `Snapshot` isolation — it would not validate its writes against the
+    ///   sequence it read at — and for a pessimistic one, whose lock grants
+    ///   move the read sequence the sequencer fixed.
+    pub fn commit_at(&mut self, seq: u64) -> Result<()> {
+        if self.state != TxnState::Active {
+            return Err(OndaError::InvalidArgs(
+                "transaction already finished".into(),
+            ));
+        }
+        self.db.require_managed("Txn::commit_at")?;
+        if let Err(error) = self.check_managed_commit(seq) {
+            self.state = TxnState::Finished;
+            self.release();
+            return Err(error);
+        }
+        let result = self.commit_assigned(Some(seq));
+        let counter = match &result {
+            Ok(()) => Some(&self.db.managed.commits),
+            Err(OndaError::Conflict(_)) => Some(&self.db.managed.rejected),
+            Err(_) => None,
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// What `commit_at` can refuse before taking any lock.
+    fn check_managed_commit(&self, seq: u64) -> Result<()> {
+        if self.db.opts.read_only {
+            return Err(OndaError::ReadOnly(
+                "cannot commit on a read-only database".into(),
+            ));
+        }
+        if !matches!(
+            self.isolation,
+            IsolationLevel::Snapshot | IsolationLevel::Serializable
+        ) {
+            return Err(OndaError::InvalidArgs(format!(
+                "Txn::commit_at needs Snapshot or Serializable isolation, not {:?}: a lower \
+                 level does not validate its writes against the sequence it read at",
+                self.isolation
+            )));
+        }
+        if self.pessimistic {
+            return Err(OndaError::InvalidArgs(
+                "Txn::commit_at: pessimistic transactions are not supported in managed \
+                 sequence mode"
+                    .into(),
+            ));
+        }
+        // u64::MAX is the engine's own "newest version" probe.
+        if seq == 0 || seq == u64::MAX {
+            return Err(self.db.sequence_rejected(format!(
+                "commit sequence {seq} is outside (0, 2^64-1)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse a managed commit that would need more than one sequence.
+    ///
+    /// Every record of a managed commit carries the commit's one sequence, so
+    /// two records for one key would be two versions at one sequence, with no
+    /// order between them. Only a merge can produce that: every other write
+    /// to a key replaces the buffered one
+    /// ([`deduplicated_write_order`](Self::deduplicated_write_order)).
+    fn check_single_sequence(&self, prepared: &PreparedCommit) -> Result<()> {
+        if !self.writes.iter().any(WriteEntry::is_merge) {
+            return Ok(());
+        }
+        let mut seen: HashSet<(usize, &[u8])> = HashSet::with_capacity(prepared.order.len());
+        for &index in &prepared.order {
+            let write = &self.writes[index];
+            if write.is_range() {
+                continue;
+            }
+            let key = buf_slice(&self.buf, write.key);
+            if !seen.insert((cf_id(&write.cf), key)) {
+                return Err(self.db.sequence_rejected(format!(
+                    "the transaction holds more than one record for key {key:?} (merge \
+                     operands compose, so each needs a sequence of its own) and a managed \
+                     commit has exactly one; split it across commits"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The commit core. `managed` is the admitted sequence of a managed
+    /// commit, which every record then carries; `None` allocates one sequence
+    /// per record.
+    fn commit_assigned(&mut self, managed: Option<u64>) -> Result<()> {
         // Fail-stop: after a durability failure no new commit may be
         // acknowledged. The transaction stays usable for rollback.
         self.db.poison.check()?;
@@ -2011,6 +2216,20 @@ impl Txn {
         );
 
         if self.writes.is_empty() {
+            if let Some(seq) = managed {
+                // Nothing to log or install, but the sequence is consumed: the
+                // external order assigned it to this (empty) transaction.
+                let db = self.db.clone();
+                let guard = db.commit_mu.lock();
+                if let Err(error) = db.check_admission(seq, self.read_seq) {
+                    drop(guard);
+                    self.release();
+                    return Err(error);
+                }
+                db.observe_seq(seq);
+                db.note_thread_commit(seq);
+                drop(guard);
+            }
             self.read_set.clear();
             self.read_log.clear();
             self.read_cfs.clear();
@@ -2019,6 +2238,12 @@ impl Txn {
             return Ok(());
         }
         let prepared = self.prepare_commit();
+        if managed.is_some() {
+            if let Err(error) = self.check_single_sequence(&prepared) {
+                self.release();
+                return Err(error);
+            }
+        }
         if self.db.unified.is_none() {
             let first_cf = cf_id(&self.writes[prepared.order[0]].cf);
             if prepared
@@ -2073,6 +2298,15 @@ impl Txn {
         // `docs/plans/phase-3-transactions/plan.md` for the latency contract
         // this makes worse, deliberately.
         let _guard = db.commit_mu.lock();
+        // Managed admission (`commit_mu` is the admission lock): checked
+        // first, so a sequence that is not next in line is refused before any
+        // conflict check can read as a verdict on the transaction.
+        if let Some(seq) = managed {
+            if let Err(error) = db.check_admission(seq, self.read_seq) {
+                self.release();
+                return Err(error);
+            }
+        }
         if let Err(error) = self.check_reservations(&prepared) {
             self.release();
             return Err(error);
@@ -2087,11 +2321,25 @@ impl Txn {
                 return Err(error);
             }
         }
+        if managed.is_some() {
+            if let Err(error) = self.check_span_horizon() {
+                self.release();
+                return Err(error);
+            }
+        }
 
         let n = prepared.order.len() as u64;
-        let start = self.db.reserve_seq(n);
-        let commit_seq = start + n - 1;
-        let application = self.apply_prepared(&prepared, start);
+        // `step` is the distance between two records' sequences: 1 for a
+        // block the engine allocated, 0 for a managed commit, whose records
+        // all carry the admitted sequence.
+        let (start, step, commit_seq) = match managed {
+            Some(seq) => (seq, 0, seq),
+            None => {
+                let start = self.db.reserve_seq(n);
+                (start, 1, start + n - 1)
+            }
+        };
+        let application = self.apply_prepared(&prepared, start, step);
         // The reserved range must be published even when the apply failed:
         // the gap-free cursor (invariant 5) never advances past an
         // unpublished range, so skipping this would freeze `visible_seq`
@@ -2100,7 +2348,15 @@ impl Txn {
         // Publishing a failed range is safe: its records never reached the
         // WAL or memtable, so nothing unapplied becomes visible (the same
         // publish-before-data pattern `start_ingestion` uses).
-        self.db.publish_range(start, start + n);
+        match managed {
+            // Admission is serialized and strictly increasing, so nothing can
+            // ever be written in `(visible, seq)`: that range is an
+            // intentional gap, closed here in one step. Published on failure
+            // too, for the reason above — the sequence is skipped, and the
+            // next admission must exceed it.
+            Some(seq) => self.db.observe_seq(seq),
+            None => self.db.publish_range(start, start + n),
+        }
         if let Some(error) = application.error {
             drop(_guard);
             self.release();
@@ -2110,13 +2366,25 @@ impl Txn {
         // `commit_mu`, so a concurrent range writer either sees this commit or
         // is serialized behind it.
         match (tracked, &mut reservation) {
-            (true, Some(reservation)) => self.insert_span_markers(&prepared, start, reservation),
+            (true, Some(reservation)) => {
+                self.insert_span_markers(&prepared, start, step, reservation)
+            }
             // A point-only commit that found the index full: it commits, but
             // the window it opened is no longer describable, so range writers
             // reading at or below `commit_seq` must conflict.
             (true, None) => {
                 if let Some(index) = self.db.span_index() {
                     index.note_overflow(commit_seq);
+                }
+            }
+            // `tracked` was read before `commit_mu`. A managed commit that
+            // went unrecorded while CAP_RANGE_DELETES was being enabled is one
+            // a historical transaction (`DB::begin_at` below this sequence)
+            // could not be validated against, so the index is told how far
+            // its record does not reach.
+            (false, _) if managed.is_some() => {
+                if let Some(index) = self.db.span_index() {
+                    index.raise_horizon(commit_seq);
                 }
             }
             (false, _) => {}
@@ -2216,6 +2484,19 @@ impl Txn {
         if self.db.opts.read_only {
             return Err(OndaError::ReadOnly(
                 "cannot prepare a transaction on a read-only database".into(),
+            ));
+        }
+        // A commit decision installs record `i` at `first + i`: a block of
+        // sequences the engine allocates. A managed database has no block to
+        // give, and the decision frame has no way to say "all at one
+        // sequence", so the combination is refused before anything is
+        // written.
+        if self.db.managed() {
+            return Err(OndaError::InvalidArgs(
+                "prepared transactions are not supported in managed sequence mode: a commit \
+                 decision installs its records over a block of sequences the engine \
+                 allocates, and a managed database allocates none"
+                    .into(),
             ));
         }
         // The capability is the *permission* to write kinds 16-18, taken once

@@ -207,6 +207,19 @@ pub struct DbStats {
     pub block_cache_evictions: u64,
     /// Bytes the block cache currently holds, both domains.
     pub block_cache_bytes: i64,
+    /// Managed sequence mode (`Options::managed_mode`), counted since this
+    /// open; all 0 on a database that allocates its own sequences. Commits
+    /// admitted through `Txn::commit_at`, including ones that wrote nothing.
+    pub managed_commits: u64,
+    /// `commit_at` calls refused: a sequence out of order, or a conflict.
+    /// Neither consumed its sequence.
+    pub managed_rejected: u64,
+    /// Reads asked for a sequence that is not visible yet.
+    pub managed_reads_rejected: u64,
+    /// Reads asked for a sequence below the discard floor.
+    pub managed_history_discarded: u64,
+    /// Times `DB::set_discard_seq` raised the floor.
+    pub managed_discard_advances: u64,
 }
 
 impl ColumnFamily {
@@ -283,6 +296,7 @@ impl DB {
         }
         let (cache_bytes, retained_bytes) = self.inner.ctx.range_fragment_registry.stats();
         let (deletions_paused, deletions_queued) = self.inner.deletion_pause_state();
+        let (managed, relaxed) = (&self.inner.managed, std::sync::atomic::Ordering::Relaxed);
         DbStats {
             range_memtable_spans: ranges.spans,
             range_memtable_bytes: ranges.span_bytes,
@@ -302,6 +316,11 @@ impl DB {
             deletions_queued,
             block_cache_evictions: bc.evictions,
             block_cache_bytes: bc.bytes,
+            managed_commits: managed.commits.load(relaxed),
+            managed_rejected: managed.rejected.load(relaxed),
+            managed_reads_rejected: managed.reads_rejected.load(relaxed),
+            managed_history_discarded: managed.history_discarded.load(relaxed),
+            managed_discard_advances: managed.discard_advances.load(relaxed),
         }
     }
 

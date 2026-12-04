@@ -561,7 +561,7 @@ fn density_pick(
     if trigger <= 0.0 || trigger.is_nan() {
         return None;
     }
-    let oldest_snapshot = db.oldest_snapshot();
+    let oldest_snapshot = db.retention_floor();
     let candidates = cf.with_levels(|levels| {
         dense_tables(
             db,
@@ -590,7 +590,7 @@ pub(crate) fn density_due(db: &DbInner, cf: &Arc<ColumnFamily>) -> bool {
     if trigger <= 0.0 || trigger.is_nan() {
         return false;
     }
-    let oldest_snapshot = db.oldest_snapshot();
+    let oldest_snapshot = db.retention_floor();
     cf.with_levels(|levels| {
         !dense_tables(
             db,
@@ -1358,9 +1358,10 @@ impl VersionRetention {
         //
         // Only at or below the floor. An expired value still masks what is
         // under it, and above the floor the versions under it are kept (a
-        // snapshot still names them) — so dropping it there would hand its
-        // key back to the version it replaced. At or below the floor the
-        // flag set above takes those older versions with it.
+        // snapshot, or managed mode's discard floor, still names them) — so
+        // dropping it there would hand its key back to the version it
+        // replaced. At or below the floor the flag set above takes those
+        // older versions with it.
         if self.bottom
             && !merge
             && !tombstone
@@ -1873,7 +1874,13 @@ impl FrozenJob {
         let bottom = is_bottom_target(cf, target);
         Ok(FrozenJob {
             bottom,
-            oldest_snapshot: db.oldest_snapshot(),
+            // The retention floor: the oldest live snapshot, lowered in
+            // managed mode to the discard floor, above which every version
+            // stays readable without a snapshot (`DbInner::retention_floor`).
+            // Everything below that keys off `oldest_snapshot` — version
+            // collapse, tombstone and fragment drops, folding, the filter —
+            // inherits it.
+            oldest_snapshot: db.retention_floor(),
             now: now_nanos(),
             carry_entry_time: inputs
                 .iter()

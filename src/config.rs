@@ -343,6 +343,23 @@ pub struct Options {
     /// unified WAL layout during open. The migration flushes all recovered
     /// per-CF WAL state before atomically flipping the manifest layout.
     pub migrate_to_unified: bool,
+    /// Managed sequence mode: the database allocates no sequence numbers. An
+    /// external sequencer admits every commit at a sequence it chose
+    /// ([`Txn::commit_at`](crate::Txn::commit_at)), strictly above everything
+    /// admitted before, and history at or above a durable discard floor
+    /// ([`DB::set_discard_seq`](crate::DB::set_discard_seq)) stays readable at
+    /// any sequence ([`DB::begin_at`](crate::DB::begin_at),
+    /// [`DB::snapshot_at`](crate::DB::snapshot_at)).
+    ///
+    /// A **persistent, one-way** property, declared when the database is
+    /// created: setting it on an empty directory takes
+    /// [`CAP_MANAGED_MODE`](crate::format::CAP_MANAGED_MODE), and from then on
+    /// every open must set it. Setting it for a database that was created
+    /// without it, leaving it out for one that was created with it, or
+    /// creating one through a read-only open is refused with `InvalidArgs`
+    /// before anything is written. See `docs/concurrency-and-safety.md`
+    /// § Managed sequence mode for what the mode refuses.
+    pub managed_mode: bool,
     /// Named storage tiers, in addition to the implicit `"ssd"` tier (the
     /// database directory). A bottom-level part may be moved to a tier; its
     /// files then live under `<tier.root>/cf-<name>/`. WAL and upper levels
@@ -975,6 +992,7 @@ impl Default for Options {
             unified_memtable_stall_threshold: 6,
             span_index_capacity: 16 << 10,
             migrate_to_unified: false,
+            managed_mode: false,
             tiers: Vec::new(),
             part_mover_interval: Duration::from_secs(30),
             partition_fns: Vec::new(),

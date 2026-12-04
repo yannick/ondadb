@@ -194,7 +194,10 @@ fn vetoed(db: &DbInner, cf: &ColumnFamily, meta: &crate::manifest::SstMeta) -> b
 /// Plan the excisable set over one level snapshot. Takes no lock the caller
 /// does not already hold and mutates nothing.
 fn plan(db: &DbInner, cf: &Arc<ColumnFamily>) -> Result<Vec<Candidate>> {
-    let oldest = db.oldest_snapshot();
+    // The retention floor, not just the oldest snapshot: in managed mode a
+    // reader may still name a sequence below a covering tombstone without
+    // having held a snapshot there.
+    let oldest = db.retention_floor();
     let handles: Vec<Arc<SstHandle>> =
         cf.with_levels(|levels| levels.iter().flatten().cloned().collect());
     if !handles.iter().any(|th| th.meta.has_ranges()) {

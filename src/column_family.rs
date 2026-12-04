@@ -382,7 +382,9 @@ impl PointReadCandidate {
     /// version's, or there is no point version at all. Sequences within a
     /// commit are distinct by construction (`apply_prepared` assigns
     /// `start + slot`) and own-write overlap is rejected, so the comparison is
-    /// total — no tie can arise for it to resolve.
+    /// total — no tie can arise for it to resolve. (A managed commit's records
+    /// share one sequence, and the same rejection keeps a span and a point
+    /// write of one commit from ever meeting.)
     fn mask(&mut self, covering: Option<u64>) {
         let Some(seq) = covering else { return };
         // Recorded even when the span loses: `fold_point_chain` still has to
@@ -1107,7 +1109,12 @@ impl ColumnFamily {
             };
             let last = match ctx.format {
                 crate::format::FormatProfile::Epoch1 => {
-                    Wal::replay(&p, crate::wal::SegmentId::per_cf(*g), &mut apply)?
+                    Wal::replay_checked(
+                        &p,
+                        crate::wal::SegmentId::per_cf(*g),
+                        ctx.caps.load(Ordering::Acquire) & crate::format::CAP_MANAGED_MODE != 0,
+                        &mut apply,
+                    )?
                 }
                 #[cfg(feature = "legacy-onda")]
                 crate::format::FormatProfile::Onda09 => {

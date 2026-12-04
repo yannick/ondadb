@@ -706,6 +706,16 @@ fn legacy_feature_missing(path: &str) -> OndaError {
 #[cfg(feature = "legacy-onda")]
 fn open_legacy(opts: Options, observer: &dyn UpgradeObserver) -> Result<DB> {
     use crate::config::FormatUpgrade;
+    // Managed sequence mode is chosen when a database is created empty; a
+    // 0.9 directory already has a history of allocated sequences, and the
+    // upgrade is one-for-one. Refused before anything is transcoded.
+    if opts.managed_mode {
+        return Err(OndaError::InvalidArgs(
+            "managed_mode cannot be enabled on an ondaDB 0.9 database: the mode is chosen \
+             when a database is created empty"
+                .into(),
+        ));
+    }
     match opts.format_upgrade {
         FormatUpgrade::Forbid => Err(OndaError::UnsupportedFormat(
             "ondaDB 0.9 format; format upgrade forbidden by Options::format_upgrade".into(),

@@ -16,6 +16,7 @@
 //! 24  next_file_id u64 | 32 global_seq u64
 //! 40  [DB_INSTANCE_NONCE] nonce u64
 //!     [DB_EDIT_LOG] generation u64 | applied_through u64 | next_edit_id u64
+//!     [DB_MANAGED_STATE] discard_seq u64 | last_managed_commit u64
 //!     [DB_WAL_FLOOR] generation u64
 //!     cf_count uvarint
 //!     per CF: cf_flags uvarint | name* | config* | [CF_UNIFIED_ID] id u64
@@ -43,10 +44,9 @@ use crate::encoding::{
 };
 use crate::error::{OndaError, Result};
 use crate::format::manifest_file::{
-    CF_KNOWN, CF_UNIFIED_ID, DB_EDIT_LOG, DB_INSTANCE_NONCE, DB_KNOWN, DB_UNIFIED_WAL, DB_WAL_FLOOR,
-    HEADER_LEN,
-    MAGIC, SST_KNOWN, SST_LAST_COMPACTION_TIME, SST_MAX_ENTRY_TIME, SST_OBJECT, SST_PARTITION,
-    SST_RANGE, SST_TABLE_CAPS, SST_TIER, VERSION,
+    CF_KNOWN, CF_UNIFIED_ID, DB_EDIT_LOG, DB_INSTANCE_NONCE, DB_KNOWN, DB_MANAGED_STATE,
+    DB_UNIFIED_WAL, DB_WAL_FLOOR, HEADER_LEN, MAGIC, SST_KNOWN, SST_LAST_COMPACTION_TIME,
+    SST_MAX_ENTRY_TIME, SST_OBJECT, SST_PARTITION, SST_RANGE, SST_TABLE_CAPS, SST_TIER, VERSION,
 };
 
 /// WAL/memtable layout persisted for the whole database.
@@ -273,6 +273,17 @@ pub struct Manifest {
     /// reads only its control records. `0` (the default, no section) replays
     /// every generation whole.
     pub wal_floor: u64,
+    /// Managed sequence mode's durable history floor (`CAP_MANAGED_MODE`): a
+    /// read below it is refused, and compaction may reclaim what only such a
+    /// read could tell apart. `0` retains everything. Never above
+    /// [`last_managed_commit`](Self::last_managed_commit) in a catalog this
+    /// engine wrote.
+    pub discard_seq: u64,
+    /// The visible sequence when this catalog was written, in managed mode;
+    /// `0` otherwise. Recovery raises the visible sequence to it, which is
+    /// what keeps the floor at or below the visible sequence when the commit
+    /// that carried it there wrote no record (an empty transaction).
+    pub last_managed_commit: u64,
 }
 
 impl Default for Manifest {
@@ -288,6 +299,8 @@ impl Default for Manifest {
             applied_through: 0,
             next_edit_id: 1,
             wal_floor: 0,
+            discard_seq: 0,
+            last_managed_commit: 0,
         }
     }
 }
@@ -354,6 +367,10 @@ impl Manifest {
             append_u64(&mut b, self.applied_through);
             append_u64(&mut b, self.next_edit_id);
         }
+        if db_flags & DB_MANAGED_STATE != 0 {
+            append_u64(&mut b, self.discard_seq);
+            append_u64(&mut b, self.last_managed_commit);
+        }
         if db_flags & DB_WAL_FLOOR != 0 {
             append_u64(&mut b, self.wal_floor);
         }
@@ -395,6 +412,9 @@ impl Manifest {
         }
         if self.generation != 0 || self.applied_through != 0 || self.next_edit_id != 1 {
             f |= DB_EDIT_LOG;
+        }
+        if self.discard_seq != 0 || self.last_managed_commit != 0 {
+            f |= DB_MANAGED_STATE;
         }
         if self.wal_floor != 0 {
             f |= DB_WAL_FLOOR;
@@ -483,6 +503,18 @@ impl Manifest {
             }
             // Not coupled to CAP_MANIFEST_EDITS: a checkpoint or backup stamps
             // its snapshot generation 1 whatever the source enabled.
+        }
+        if db_flags & DB_MANAGED_STATE != 0 {
+            // wavesdb's section and its rules: written only by a managed
+            // database, and only once a floor or a commit exists.
+            if caps & crate::format::CAP_MANAGED_MODE == 0 {
+                return Err(corrupt("managed-sequence section without CAP_MANAGED_MODE"));
+            }
+            m.discard_seq = c.u64()?;
+            m.last_managed_commit = c.u64()?;
+            if m.discard_seq == 0 && m.last_managed_commit == 0 {
+                return Err(corrupt("managed-sequence section at its empty default"));
+            }
         }
         if db_flags & DB_WAL_FLOOR != 0 {
             // Only a unified flush writes it, and only once the bit is durable;
@@ -771,6 +803,8 @@ mod tests {
             applied_through: 0,
             next_edit_id: 1,
             wal_floor: 0,
+            discard_seq: 0,
+            last_managed_commit: 0,
             wal_layout: WalLayout::PerColumnFamily,
             instance_nonce: None,
             caps: 0,
@@ -817,9 +851,12 @@ mod tests {
             | crate::format::CAP_RANGE_DELETES
             | crate::format::CAP_PERIODIC_AGE
             | crate::format::CAP_MANIFEST_EDITS
+            | crate::format::CAP_MANAGED_MODE
             | crate::format::CAP_WAL_FLOOR;
         m.wal_layout = WalLayout::Unified;
         m.wal_floor = 5;
+        m.discard_seq = 40;
+        m.last_managed_commit = 99;
         m.instance_nonce = Some(0xdead_beef_cafe_f00d);
         m.generation = 3;
         m.applied_through = 17;
@@ -856,6 +893,10 @@ mod tests {
             (b.generation, b.applied_through, b.next_edit_id)
         );
         assert_eq!(a.wal_floor, b.wal_floor);
+        assert_eq!(
+            (a.discard_seq, a.last_managed_commit),
+            (b.discard_seq, b.last_managed_commit)
+        );
         assert_eq!(a.cfs.len(), b.cfs.len());
         for (x, y) in a.cfs.iter().zip(&b.cfs) {
             assert_eq!(x.name, y.name);
@@ -1032,7 +1073,7 @@ mod tests {
             "unsupported_format"
         );
         let mut b = good.clone();
-        b[20] |= 0x08;
+        b[20] |= 0x20; // the first database flag no writer has
         assert_eq!(
             Manifest::decode(&resealed(b)).unwrap_err().kind(),
             "unsupported_format"
@@ -1122,12 +1163,74 @@ mod tests {
         let mut b = enc.clone();
         b[20] &= !(DB_UNIFIED_WAL as u8);
         assert_eq!(Manifest::decode(&resealed(b)).unwrap_err().kind(), "corruption");
-        // At 0: the section sits after the nonce (8) and the edit cursor (24).
+        // At 0: the section sits after the nonce (8), the edit cursor (24) and
+        // the managed state (16).
         let mut b = enc.clone();
-        let at = HEADER_LEN + 8 + 24;
+        let at = HEADER_LEN + 8 + 24 + 16;
         assert_eq!(read_u64(&b[at..]), 5);
         b[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(Manifest::decode(&resealed(b)).unwrap_err().kind(), "corruption");
+    }
+
+    /// db section 0x8, managed-sequence state: wavesdb's section byte for
+    /// byte — two fixed u64s between the edit cursor and the replay floor,
+    /// present when either is non-zero, refused without `CAP_MANAGED_MODE`
+    /// or at its empty default.
+    #[test]
+    fn managed_state_section_is_checked() {
+        let m = everything();
+        let enc = m.encode();
+        assert_ne!(read_u32(&enc[20..]) & DB_MANAGED_STATE, 0);
+        let d = Manifest::decode(&enc).unwrap();
+        assert_eq!((d.discard_seq, d.last_managed_commit), (40, 99));
+        // After the nonce (8) and the edit cursor (24), before the floor.
+        let at = HEADER_LEN + 8 + 24;
+        assert_eq!((read_u64(&enc[at..]), read_u64(&enc[at + 8..])), (40, 99));
+        // Either field alone keeps the section.
+        let mut floor_only = everything();
+        floor_only.last_managed_commit = 0;
+        assert_ne!(read_u32(&floor_only.encode()[20..]) & DB_MANAGED_STATE, 0);
+        let mut none = everything();
+        (none.discard_seq, none.last_managed_commit) = (0, 0);
+        let none_enc = none.encode();
+        assert_eq!(read_u32(&none_enc[20..]) & DB_MANAGED_STATE, 0, "(0, 0) writes no section");
+        assert_eq!(none_enc.len() + 16, enc.len());
+        // A managed database before its first commit: the bit, no section.
+        let decoded = Manifest::decode(&none_enc).unwrap();
+        assert_eq!(decoded.caps & crate::format::CAP_MANAGED_MODE, 0x80);
+        // Without the bit.
+        let mut b = enc.clone();
+        let caps = m.caps & !crate::format::CAP_MANAGED_MODE;
+        b[12..20].copy_from_slice(&caps.to_le_bytes());
+        assert_eq!(Manifest::decode(&resealed(b)).unwrap_err().kind(), "corruption");
+        // At its empty default.
+        let mut b = enc.clone();
+        b[at..at + 16].copy_from_slice(&[0u8; 16]);
+        assert_eq!(Manifest::decode(&resealed(b)).unwrap_err().kind(), "corruption");
+    }
+
+    /// The managed section's bytes in the smallest catalog that carries it.
+    #[test]
+    fn golden_bytes_of_a_managed_database() {
+        let m = Manifest {
+            caps: crate::format::CAP_MANAGED_MODE,
+            global_seq: 0x0102,
+            discard_seq: 0x11,
+            last_managed_commit: 0x0102,
+            ..Manifest::default()
+        };
+        let mut want = b"YOLODBMF".to_vec();
+        want.extend_from_slice(&1u32.to_le_bytes()); // version
+        want.extend_from_slice(&0x80u64.to_le_bytes()); // caps: bit 7
+        want.extend_from_slice(&0x8u32.to_le_bytes()); // db flags: managed state
+        want.extend_from_slice(&1u64.to_le_bytes()); // next_file_id
+        want.extend_from_slice(&0x0102u64.to_le_bytes()); // global_seq
+        want.extend_from_slice(&0x11u64.to_le_bytes()); // discard_seq
+        want.extend_from_slice(&0x0102u64.to_le_bytes()); // last_managed_commit
+        want.push(0); // cf_count
+        let crc = checksum(&want);
+        want.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(m.encode(), want);
     }
 
     /// A stored unified id equal to the derived one is non-canonical.

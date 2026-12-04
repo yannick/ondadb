@@ -1552,9 +1552,50 @@ impl Wal {
     where
         F: FnMut(ReplayRecord) -> Result<()>,
     {
+        Self::replay_checked(path, id, false, &mut f)
+    }
+
+    /// [`Wal::replay`], asserting managed sequence mode's order when
+    /// `admitted`: commits were admitted one at a time at strictly increasing
+    /// sequences, each appending one frame whose records share its sequence,
+    /// so within one stripe file a data record's sequence never decreases. A
+    /// decrease is a reordered, spliced or foreign log — `Corruption`, not
+    /// history. Stripes are checked separately because a commit picks its
+    /// stripe by thread: order across them is not meaningful, as for any
+    /// replay. Control records carry no data sequence and are outside the
+    /// assertion.
+    pub fn replay_checked<F>(
+        path: impl AsRef<Path>,
+        id: SegmentId,
+        admitted: bool,
+        f: &mut F,
+    ) -> Result<u64>
+    where
+        F: FnMut(ReplayRecord) -> Result<()>,
+    {
         let mut last_seq = 0u64;
         for k in 0..WAL_STRIPES {
-            let seq = Self::replay_file(stripe_path(path.as_ref(), k), id, &mut f)?;
+            let stripe = stripe_path(path.as_ref(), k);
+            let seq = if admitted {
+                let mut high = 0u64;
+                let name = stripe.display().to_string();
+                let mut guarded = |rec: ReplayRecord| {
+                    let seq = rec.replay_seq();
+                    if seq != 0 {
+                        if seq < high {
+                            return Err(OndaError::Corruption(format!(
+                                "{name}: managed sequence {seq} after {high}; admitted \
+                                 commits are strictly increasing"
+                            )));
+                        }
+                        high = seq;
+                    }
+                    f(rec)
+                };
+                Self::replay_file(stripe, id, &mut guarded)?
+            } else {
+                Self::replay_file(stripe, id, f)?
+            };
             last_seq = last_seq.max(seq);
         }
         Ok(last_seq)
@@ -3386,6 +3427,58 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    /// Managed mode's replay assertion: within one stripe a data sequence
+    /// never decreases (records of one frame share it), and a log that says
+    /// otherwise is refused. An ordinary replay accepts the same bytes — only
+    /// a managed database promises the order.
+    #[test]
+    fn replay_checked_refuses_a_decreasing_sequence() {
+        let write = |seqs: &[&[u64]]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("wal-0.log");
+            let id = SegmentId::per_cf(0);
+            let wal = Wal::open(&path, SyncMode::None, Duration::ZERO, id).unwrap();
+            for frame in seqs {
+                let recs: Vec<Record> = frame
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &seq)| rec(&format!("k{seq}-{i}"), "v", seq))
+                    .collect();
+                let refs: Vec<RecordRef<'_>> = recs
+                    .iter()
+                    .map(|r| RecordRef {
+                        key: &r.key,
+                        value: &r.value,
+                        seq: r.seq,
+                        ttl: r.ttl,
+                        kind: r.kind,
+                    })
+                    .collect();
+                wal.append_batch(&refs).unwrap();
+            }
+            wal.close().unwrap();
+            (dir, path)
+        };
+        let replay = |path: &Path, admitted: bool| {
+            let mut n = 0usize;
+            Wal::replay_checked(path, SegmentId::per_cf(0), admitted, &mut |_| {
+                n += 1;
+                Ok(())
+            })
+            .map(|high| (n, high))
+        };
+
+        // Increasing across frames, equal inside one: what admission writes.
+        let (_dir, path) = write(&[&[3], &[7, 7, 7], &[4_000]]);
+        assert_eq!(replay(&path, true).unwrap(), (5, 4_000));
+
+        let (_dir, path) = write(&[&[3], &[9], &[7]]);
+        assert_eq!(replay(&path, false).unwrap(), (3, 9));
+        let err = replay(&path, true).unwrap_err();
+        assert_eq!(err.kind(), "corruption", "{err}");
+        assert!(err.to_string().contains("managed sequence 7 after 9"), "{err}");
     }
 
     #[test]

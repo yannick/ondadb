@@ -150,6 +150,8 @@ fn sample_manifest() -> Manifest {
         applied_through: 17,
         next_edit_id: 18,
         wal_floor: 0,
+        discard_seq: 0,
+        last_managed_commit: 0,
         wal_layout: WalLayout::Unified,
         instance_nonce: Some(0x0123_4567_89ab_cdef),
         caps: ondadb::format::CAP_EXTENDED_RECORDS

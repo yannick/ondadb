@@ -54,6 +54,10 @@ impl DB {
             return Err(OndaError::ReadOnly("database is read-only".into()));
         }
         self.inner.poison.check()?;
+        self.inner.refuse_if_managed(
+            "DB::start_ingestion",
+            "write through a transaction and Txn::commit_at",
+        )?;
         // One commit sequence for the whole ingestion, published immediately so
         // the gap-free visibility cursor never stalls behind a long load.
         let seq = self.inner.reserve_seq(1);

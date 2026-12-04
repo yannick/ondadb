@@ -471,6 +471,11 @@ pub struct DbInner {
     /// for every other database.
     pub(crate) discard_seq: std::sync::OnceLock<u64>,
 
+    /// Managed sequence mode (`CAP_MANAGED_MODE`): whether this database's
+    /// sequences are admitted rather than allocated, and its discard floor.
+    /// See [`crate::managed`].
+    pub(crate) managed: crate::managed::ManagedState,
+
     /// This database's lease on a shared
     /// [`ReadResources`](crate::read_resources::ReadResources), or `None` for
     /// private caches. Released at the end of `close()` (or on drop), which is
@@ -1027,6 +1032,27 @@ impl DbInner {
             .next()
             .copied()
             .unwrap_or_else(|| self.visible_seq())
+    }
+
+    /// Pin a snapshot at exactly `seq`, a sequence the caller chose (managed
+    /// mode's historical readers).
+    ///
+    /// Unlike [`acquire_visible_snapshot`](Self::acquire_visible_snapshot)
+    /// this cannot read and register in one step, because `seq` is not the
+    /// watermark. What closes the window instead is the discard floor: the
+    /// caller validates `seq` against it, registers here, and validates
+    /// **again** (`managed::DbInner::pin_at`). Compaction's floor in managed
+    /// mode is `min(discard floor, oldest pin)`, read in that order
+    /// ([`retention_floor`](Self::retention_floor)), so a floor that passed
+    /// `seq` is caught by the second check and one that did not cannot let
+    /// compaction collect what this pin reads.
+    pub(crate) fn acquire_snapshot_at(&self, seq: u64) {
+        *self.snapshots.lock().entry(seq).or_insert(0) += 1;
+    }
+
+    /// The lowest registered pin below `seq`, if any.
+    pub(crate) fn snapshot_below(&self, seq: u64) -> Option<u64> {
+        self.snapshots.lock().keys().next().copied().filter(|&s| s < seq)
     }
 
     /// The id the next allocated file will get, without allocating it: every
@@ -1697,15 +1723,21 @@ impl DbInner {
         let edits_enabled =
             self.caps_durable.load(Ordering::SeqCst) & crate::format::CAP_MANIFEST_EDITS != 0;
         let cfs = self.cfs.read();
+        // One reading for both sequence fields. The staged floor is read
+        // first: it never exceeds the visible sequence it was validated
+        // against, and the visible sequence only rises.
+        let caps_durable = self.caps_durable.load(Ordering::SeqCst);
+        let (discard_seq, managed) = self.managed.catalog_state(caps_durable);
+        let visible = self.visible_seq();
         let mut m = Manifest {
             next_file_id: self.next_file_id.load(Ordering::SeqCst),
-            global_seq: self.visible_seq(),
+            global_seq: visible,
             cfs: Vec::new(),
             wal_layout: *self.wal_layout.lock(),
             instance_nonce: self.instance_nonce.lock().to_owned(),
             // The staged word, not the active one: `enable_capability` must
             // make the bit durable BEFORE anything may write bytes using it.
-            caps: self.caps_durable.load(Ordering::SeqCst),
+            caps: caps_durable,
             // Edit-log bookkeeping (2.2). A full rewrite is a snapshot that
             // contains everything appended so far, so it always carries the
             // current cursor forward; snapshot compaction advances it.
@@ -1713,6 +1745,11 @@ impl DbInner {
             applied_through: st.applied_through,
             next_edit_id: st.next_edit_id,
             wal_floor: self.wal_floor.load(Ordering::SeqCst),
+            // Managed mode's floor and the visible sequence it is at or
+            // below, on every catalog write (a copy included: they describe
+            // the data's history). Both 0, and no section, otherwise.
+            discard_seq,
+            last_managed_commit: if managed { visible } else { 0 },
         };
         for cf in cfs.values() {
             m.cfs.push(CfManifest {
@@ -1941,6 +1978,13 @@ impl DbInner {
             return Err(e);
         }
         self.caps.store(active | bits, Ordering::SeqCst);
+        // The span index recorded nothing while it was inert. A managed
+        // transaction may begin below this point (`DB::begin_at`), where a
+        // range delete it issues could not be validated; the index says how
+        // far back its record reaches.
+        if bits & !active & crate::format::CAP_RANGE_DELETES != 0 {
+            self.span_index.raise_horizon(self.visible_seq());
+        }
         Ok(())
     }
 
@@ -2748,6 +2792,13 @@ fn build_db_inner(
         lock_file: Mutex::new(Some(lock_file)),
         format_upgrade: Mutex::new(None),
         discard_seq: std::sync::OnceLock::new(),
+        // Only this binary's own format is ever written, so only it can be
+        // managed here; a wavesdb catalog's floor is `discard_seq` above.
+        managed: crate::managed::ManagedState::new(
+            format == crate::format::FormatProfile::Epoch1
+                && manifest.caps & crate::format::CAP_MANAGED_MODE != 0,
+            manifest.discard_seq,
+        ),
         read_lease: Mutex::new(read_lease),
         local_cache,
         handles: Arc::new(AtomicUsize::new(1)),
@@ -3182,11 +3233,22 @@ impl DB {
         self.inner.format_upgrade.lock().clone()
     }
 
-    /// The discard floor of a managed-sequence **wavesdb** database opened
-    /// read-only, or `None` for every other database. wavesdb may already have
-    /// compacted away history below it; every read through this handle is at
-    /// the visible sequence, which the open checked is at or above the floor.
+    /// The discard floor of a managed-sequence database, or `None` for a
+    /// database that allocates its own sequences.
+    ///
+    /// History below the floor may already have been reclaimed, and a read
+    /// that names a sequence below it is refused
+    /// ([`HistoryDiscarded`](OndaError::HistoryDiscarded)). `Some(0)` is a
+    /// managed database that has never discarded anything. Raised with
+    /// [`set_discard_seq`](Self::set_discard_seq).
+    ///
+    /// A managed **wavesdb** database opened read-only reports its floor
+    /// here as well; every read through such a handle is at the visible
+    /// sequence, which the open checked is at or above the floor.
     pub fn discard_seq(&self) -> Option<u64> {
+        if self.inner.managed() {
+            return Some(self.inner.managed.discard_seq());
+        }
         self.inner.discard_seq.get().copied()
     }
 
@@ -3205,6 +3267,13 @@ impl DB {
             ));
         }
         if opts.migrate_to_unified {
+            if opts.managed_mode {
+                // The migration is an open, a flush and a reopen of its own;
+                // a managed database is created in the layout it keeps.
+                return Err(OndaError::InvalidArgs(
+                    "Options::managed_mode cannot be combined with migrate_to_unified".into(),
+                ));
+            }
             if !opts.unified_memtable {
                 return Err(OndaError::InvalidArgs(
                     "migrate_to_unified requires unified_memtable".into(),
@@ -3289,6 +3358,10 @@ impl DB {
         let requested_layout = requested_wal_layout(&opts);
         validate_wal_layout(&manifest, requested_layout)?;
         preflight_catalog_names(&manifest, &opts)?;
+        // The sequence mode is settled here too, from the catalog alone: a
+        // mismatch refuses the open before a family is opened or a WAL frame
+        // replayed.
+        let managed_open = crate::managed::check_open(&manifest, &opts, format)?;
         let (inner, receivers) = build_db_inner(
             &opts,
             dir,
@@ -3313,6 +3386,7 @@ impl DB {
             }
             let _ = inner.discard_seq.set(floor);
         }
+        crate::managed::finish_open(&inner, &manifest, managed_open)?;
         finish_open(&inner, &manifest, receivers)?;
         Ok(DB { inner })
     }
@@ -3805,6 +3879,17 @@ impl DB {
     /// (like any durability failure) and the capability is *not* enabled — a
     /// reopen sees the pre-enable state.
     pub fn enable_format_capabilities(&self, bits: u64) -> Result<()> {
+        // Not a bit that can be taken later: every sequence a populated
+        // database holds was allocated here, not by the sequencer that would
+        // now own the numbering. `Options::managed_mode` declares it, at
+        // creation.
+        if bits & crate::format::CAP_MANAGED_MODE != 0 && !self.inner.managed() {
+            return Err(OndaError::InvalidArgs(
+                "CAP_MANAGED_MODE can only be taken by creating an empty database with \
+                 Options::managed_mode"
+                    .into(),
+            ));
+        }
         self.inner.enable_capability(bits)
     }
 
@@ -4005,6 +4090,13 @@ impl DB {
                 "cannot commit a prepared transaction on a read-only database".into(),
             ));
         }
+        // `Txn::prepare` is refused in managed mode, so there is nothing to
+        // find; refused by name anyway, because what this would do — reserve
+        // a block of sequences — is the one thing the mode rules out.
+        db.refuse_if_managed(
+            "DB::commit_prepared",
+            "prepared transactions are not supported in managed sequence mode",
+        )?;
         let Some(unified) = db.unified.clone() else {
             return Err(OndaError::InvalidArgs(
                 "prepared transactions require unified_memtable=true for atomic commit".into(),
