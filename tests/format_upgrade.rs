@@ -22,6 +22,31 @@ use ondadb::{FormatUpgrade, FormatUpgradeVerify, OndaError, Options, DB};
 
 const FIXTURES: [&str; 3] = ["db-percf", "db-caps", "db-unified"];
 
+/// Keeps the tests that spawn a child process apart from every other test in
+/// this binary.
+///
+/// A child is forked with a copy of every descriptor the process has open,
+/// and keeps the copies until it execs. The directory lock is an `flock`, which
+/// lives as long as any descriptor of its open file does — so a `LOCK` another
+/// test had open at the fork stays held, in the child, for a moment after that
+/// test closed its database. Its next open of the same directory then finds
+/// the lock taken. On Linux CI that was about 7 % of the runs of this binary.
+///
+/// It is a property of forking in a threaded process, not of the engine: a
+/// program that spawns children while it closes and reopens a database sees
+/// the same. The tests here are not about that, so the forking ones run alone.
+static FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Held by a test that spawns no process, for its whole body.
+fn no_forks() -> std::sync::RwLockReadGuard<'static, ()> {
+    FORKS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by a test that spawns a child, for its whole body.
+fn forking() -> std::sync::RwLockWriteGuard<'static, ()> {
+    FORKS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-onda")
 }
@@ -251,6 +276,7 @@ impl Case {
 /// accepts writes and survives a reopen as an ordinary epoch-1 database.
 #[test]
 fn every_fixture_auto_upgrades_and_scans_equal() {
+    let _forks = no_forks();
     for verify in [FormatUpgradeVerify::Scan, FormatUpgradeVerify::Counts] {
         for name in FIXTURES {
             let case = Case::new(name);
@@ -299,6 +325,7 @@ fn every_fixture_auto_upgrades_and_scans_equal() {
 
 #[test]
 fn keep_backup_false_deletes_the_backup_after_the_open() {
+    let _forks = no_forks();
     let case = Case::new("db-percf");
     let mut opts = case.opts();
     opts.format_upgrade_keep_backup = false;
@@ -313,6 +340,7 @@ fn keep_backup_false_deletes_the_backup_after_the_open() {
 
 #[test]
 fn forbid_refuses_and_writes_nothing() {
+    let _forks = no_forks();
     for read_only in [false, true] {
         let case = Case::new("db-caps");
         let mut opts = case.opts();
@@ -333,6 +361,7 @@ fn forbid_refuses_and_writes_nothing() {
 /// directory as it is and never rebuild it.
 #[test]
 fn read_only_legacy_and_read_only_opens_never_upgrade() {
+    let _forks = no_forks();
     for (mode, read_only) in [
         (FormatUpgrade::ReadOnlyLegacy, false),
         (FormatUpgrade::ReadOnlyLegacy, true),
@@ -360,6 +389,7 @@ fn read_only_legacy_and_read_only_opens_never_upgrade() {
 /// the upgrade, which then fails without writing anything.
 #[test]
 fn a_held_lock_blocks_the_upgrade() {
+    let _forks = no_forks();
     let case = Case::new("db-percf");
     let holder = ondadb::legacy_onda::open_read_only(case.opts()).unwrap();
     let err = DB::open(case.opts())
@@ -399,6 +429,7 @@ impl UpgradeObserver for Inject {
 
 #[test]
 fn preflight_failures_leave_the_source_byte_identical() {
+    let _forks = no_forks();
     // Not enough space.
     let case = Case::new("db-caps");
     let obs = Inject {
@@ -439,6 +470,7 @@ fn preflight_failures_leave_the_source_byte_identical() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_database_path_is_refused_untouched() {
+    let _forks = no_forks();
     let case = Case::new("db-caps");
     let link = case.parent.join("via-link");
     std::os::unix::fs::symlink(&case.dir, &link).unwrap();
@@ -467,6 +499,7 @@ fn a_symlinked_database_path_is_refused_untouched() {
 #[test]
 #[ignore = "mounts a disk image with hdiutil"]
 fn a_mount_point_database_path_is_refused_untouched() {
+    let _forks = forking();
     use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
     let image = tmp.path().join("vol.sparseimage");
@@ -531,6 +564,7 @@ fn a_mount_point_database_path_is_refused_untouched() {
 /// and leaves the source exactly as it was; the next open upgrades.
 #[test]
 fn a_failure_before_the_swap_rolls_back_completely() {
+    let _forks = no_forks();
     for phase in UpgradePhase::ALL.into_iter().filter(|p| !p.is_swap()) {
         for name in FIXTURES {
             let case = Case::new(name);
@@ -554,6 +588,7 @@ fn a_failure_before_the_swap_rolls_back_completely() {
 /// next one opens the upgraded database.
 #[test]
 fn a_failure_during_the_swap_rolls_forward() {
+    let _forks = no_forks();
     for phase in UpgradePhase::ALL.into_iter().filter(|p| p.is_swap()) {
         let case = Case::new("db-percf");
         let obs = Inject {
@@ -620,6 +655,7 @@ impl UpgradeObserver for SwapTables {
 /// fails the upgrade before the swap, and the source is untouched.
 #[test]
 fn verification_catches_a_rebuilt_table_that_differs_from_its_source() {
+    let _forks = no_forks();
     let case = Case::new("db-percf");
     let obs = SwapTables {
         parent: case.parent.clone(),
@@ -684,6 +720,7 @@ fn crash_at(case: &Case, phase: UpgradePhase) {
 /// byte-identical to it and nothing else left behind.
 #[test]
 fn a_crash_after_every_step_completes_or_rolls_back() {
+    let _forks = forking();
     for phase in UpgradePhase::ALL {
         for name in FIXTURES {
             let case = Case::new(name);
@@ -724,6 +761,7 @@ fn a_crash_after_every_step_completes_or_rolls_back() {
 /// it afresh.
 #[test]
 fn a_damaged_rebuild_mid_swap_is_rolled_back() {
+    let _forks = forking();
     let case = Case::new("db-caps");
     crash_at(&case, UpgradePhase::SourceRenamed);
     assert!(
@@ -745,6 +783,7 @@ fn a_damaged_rebuild_mid_swap_is_rolled_back() {
 /// too, and is a no-op on an epoch-1 directory.
 #[test]
 fn offline_upgrade_resumes_and_is_idempotent() {
+    let _forks = forking();
     let case = Case::new("db-unified");
     crash_at(&case, UpgradePhase::UpgradeRenamed);
     let report = upgrade::upgrade(case.opts()).unwrap().expect("resumed");
