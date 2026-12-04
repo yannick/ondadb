@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (0.9.x)
+
+- **Fix: a read no longer fails when compaction unlinks its tables** (backport
+  of `eacce52`). Buffered reads re-opened a table by path on every uncached
+  block, so a point read or open iterator running across a compaction could
+  fail with `NotFound` once the inputs were retired. `Reader::pin_files` now
+  holds the descriptors of a retired or cache-evicted reader that a caller
+  still holds. No on-disk byte changes.
+
 ## 0.9.1
 
 **Shared-bug corrective release.** Five defects that wavesdb fixed after
