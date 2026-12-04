@@ -186,8 +186,32 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
 - prepared transactions resolve across engines: either can commit or abort a
   prepare the other wrote.
 
-## Fixes after 0.20.0
+## Fixes in 0.20.1
 
+- **A deleted key could come back.** With more than one flush worker (the
+  default is four), a newer table holding a delete could be published before
+  an older one holding the put; a compaction in between dropped the tombstone
+  and the key was readable again, also after a reopen. Flushes now publish in
+  the order their memtables were sealed. A key already resurrected by 0.20.0
+  or earlier stays visible: the tombstone is gone from disk, so delete it
+  again if you know which keys were affected.
+- **A compaction could run on tables another compaction had already
+  retired.** With more than one compaction worker, or `DB::compact` called
+  while background compaction ran, two jobs could choose the same input
+  tables. The second then either failed (`DB::compact` returned an I/O
+  `NotFound`, or the family's compaction-failure counter rose) or merged the
+  same tables twice and left two overlapping tables in one level. The
+  duplicate holds the same versions as the first output, so no committed
+  write was lost by it; a later compaction over that key range merges the
+  two again. Nothing needs doing after the upgrade.
+- **A fixed snapshot could miss its own thread's last commit.** While another
+  thread's commit was stalled on a flush for more than a second, a
+  `RepeatableRead`, `Snapshot` or `Serializable` transaction begun right after
+  your own commit or `Ingestion::finish` could be pinned below it: a read-back
+  came up short, or a serial rewriter got a conflict with itself. The data was
+  never missing and a retry saw it. The wait now lasts as long as the stall
+  (up to 30 seconds, logged on expiry), so `begin` can block for the length of
+  a write stall where it used to return after one second.
 - **Named and S3 tiers no longer leak retired tables.** Compaction inputs,
   FIFO evictions and the tables of a dropped or cleared family on a named
   tier used to be deleted at their default-tier path, which missed. On S3 the
@@ -195,3 +219,9 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
   Objects already leaked before the fix are not reclaimed automatically; see
   `docs/parts-and-tiers.md` § Crash residue and table retirement for the
   bucket audit.
+- **An expired value no longer resurrects the version under it.** With a
+  snapshot held across a bottom-level compaction, a key rewritten with a TTL
+  could read as its previous value again once the newer one expired and was
+  dropped. A database this happened to holds the older version as its newest
+  one; nothing marks it, so if you rely on TTL overwrites and hold long
+  snapshots, re-write or delete the affected keys.

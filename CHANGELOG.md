@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.20.1 — 2026-12-04
+
+A fix release, four fixes. Upgrade if you run more than one flush worker, which
+is the default: 0.20.0 and earlier can bring a deleted key back. The other
+three were found while the release was prepared: two by the first CI runs on
+Linux, one while managed sequence mode was written. Nothing on disk changes,
+and 0.20.0 and 0.20.1 open each other's directories.
 
 ### Documentation
 
@@ -15,6 +21,40 @@
 
 ### Fixes
 
+- **A compaction could run on tables another compaction had already
+  retired.** A job chose its input tables first and took its range lock
+  second, and never looked again. Two pickers on one family (two compaction
+  workers, or `DB::compact`'s triggered rounds beside a background worker)
+  could choose the same L0 window; when the first finished and released the
+  lock before the second asked for it, the second held a job over tables no
+  longer in the catalog. It then failed with `NotFound` on an unlinked file
+  (how it was found: `DB::compact` on Linux CI), or, with the files still
+  open, merged them again and installed the result beside the first job's
+  output, leaving two overlapping tables in a level that must be disjoint.
+  The same window let a job push down past a table that had just arrived in
+  its target level. A job now checks its inputs and its target overlap
+  under the lock and is dropped when either moved
+  (`compaction::lock_job`).
+- **A fixed snapshot could miss its own thread's last commit.** `begin` at
+  `RepeatableRead`, `Snapshot` or `Serializable` waits for publication to reach
+  the calling thread's last commit before it pins, but gave up after one
+  second. A commit on another thread that was stalled on a flush for longer
+  (it holds its reserved sequences through the stall) made the wait expire,
+  and the snapshot was pinned below the caller's own write: a scan right after
+  `Ingestion::finish` came up short, and a serial rewriter could conflict with
+  itself. The same wait guards the snapshot refresh on a pessimistic lock
+  grant. The bound is now 30 seconds, an expiry is logged, and the wait sleeps
+  instead of spinning once it has lasted 2 ms
+  (`docs/concurrency-and-safety.md` § The own-floor wait). Found by the first
+  CI runs on Linux.
+- **An expired value could hand its key back to the version it replaced.**
+  Compaction drops an expired value at the bottom level. It did so even when
+  the value was newer than the oldest live snapshot, while keeping the older
+  version under it for that snapshot — so once the expired one was gone, the
+  key read as the older value again, for every reader and after a reopen. It
+  needed a snapshot held across a bottom-level compaction of a key rewritten
+  with a TTL. The drop is now limited to versions at or below the retention
+  floor, where the versions under it go with it. Nothing on disk changes.
 - **A deleted key could come back.** Flush workers published their tables in
   the order they finished writing, not the order the memtables were sealed. A
   newer table holding a delete could be published first and compacted to the

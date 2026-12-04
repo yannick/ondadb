@@ -496,6 +496,41 @@ fn compaction_filter_removes_and_respects_snapshots() {
     db.close().unwrap();
 }
 
+/// An expired value masks the version under it. With a snapshot between the
+/// two, compaction keeps the older version for the snapshot; it must then
+/// keep the expired one too, or the key reads as the older value again once
+/// the newer one is dropped — a value the writer replaced.
+#[test]
+fn an_expired_version_above_a_snapshot_keeps_masking() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db
+        .create_column_family("c", ColumnFamilyConfig::default())
+        .unwrap();
+    db.put(&cf, b"k", b"forever", Duration::ZERO).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    let snapshot = db.snapshot();
+    db.put(&cf, b"k", b"briefly", Duration::from_millis(30)).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(matches!(db.get(&cf, b"k"), Err(OndaError::NotFound)));
+
+    db.compact(&cf).unwrap();
+    assert!(
+        matches!(db.get(&cf, b"k"), Err(OndaError::NotFound)),
+        "compaction dropped the expired version and resurrected the one below it"
+    );
+    assert_eq!(snapshot.get(&cf, b"k").unwrap(), b"forever");
+
+    // With the snapshot gone both are reclaimable, together.
+    drop(snapshot);
+    db.put(&cf, b"other", b"x", Duration::ZERO).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    assert!(matches!(db.get(&cf, b"k"), Err(OndaError::NotFound)));
+    db.close().unwrap();
+}
+
 #[test]
 fn fifo_compaction_evicts_oldest_tables() {
     use ondadb::CompactionStyle;

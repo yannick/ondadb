@@ -81,6 +81,27 @@ flush that fails because its CF was dropped/cleared mid-flight does not poison
   gap-free watermark on purpose — the floor may sit inside a publication gap,
   which is acceptable for read-committed but not for repeatable reads.
 
+### The own-floor wait
+
+A fixed snapshot (`RepeatableRead`, `Snapshot`, `Serializable`, a
+`SnapshotHandle`) cannot use the floor: it would sit inside a publication gap.
+It waits instead, in `DbInner::wait_visible_at_own_floor`, until the watermark
+has reached its thread's own last commit, and only then pins. Without the wait
+a transaction conflicts with its own earlier serial write, and a scan begun
+right after `Ingestion::finish` misses the rows it just ingested.
+
+The gap closes when the commit holding the cursor down publishes, and that
+commit may be **stalled on a flush**: `ColumnFamily::apply_commit_with_ranges`
+waits for the sealed-memtable queue inside the apply, after the range was
+reserved. So the wait is as long as a write stall, not as long as a WAL append.
+Until 0.20.0 it gave up after one second and pinned the plain watermark, which
+a flush on a slow disk outlasts (seen as 2 short read-backs in 147 on Linux CI,
+`tests/snapshot_self_conflict.rs`). The bound is now `OWN_FLOOR_WAIT`, 30
+seconds: it guards only a range that is never published and a closing
+database, and an expiry is logged. The wait spins for 2 ms and then sleeps in
+200 µs steps, so a `begin` behind a stalled writer costs no CPU. The grant of
+a pessimistic lock uses the same wait (`Txn::refresh_snapshot`).
+
 ### Known defect: the floor does not fully hold under `unsafe-fastpath`
 
 `tests/read_your_writes.rs::get_sees_own_put_under_concurrent_writes` fails
@@ -147,7 +168,7 @@ the two unexamined candidates.
 | `ColumnFamily::rot` (Mutex+Condvar) | `active_writers`, `rotating`, `preparing`, `retiring`, `flushes` (in-flight flush claims) | gate checks, rotation drain; a drop's/clear's `begin_retire` waits on its condvar (holding `cf_lifecycle_mu`, nothing else) for in-flight rotations and flush claims; a flush's `await_flush_turn` waits on it (holding nothing else) for older memtables to publish. `publish_flush` takes it inside `manifest_mu` and before `state`, so nothing may take `manifest_mu` while holding `rot` |
 | `ColumnFamily::state` (RwLock) | memtable/WAL handles, imm queue, levels | read: clone handles; write: swap/install — keep short |
 | `ColumnFamily::compact_mu` (Mutex) | whole-CF compaction operations | manual compaction sweep and FIFO eviction; acquired before the whole-keyspace range lock |
-| `ColumnFamily::range_locks` | key ranges being rewritten | bounded compaction jobs use non-blocking acquisition; attach takes the whole keyspace; detach and part moves block on the affected partition span, including copy + manifest flip; delete-only excise (1.2) uses `parts::try_lock_key_span` — non-blocking over the union of its candidates' **span** bounds, held across revalidation, the catalog transaction and file retirement |
+| `ColumnFamily::range_locks` | key ranges being rewritten | bounded compaction jobs use non-blocking acquisition, and **recheck their inputs against the level set once the lock is held** (`compaction::lock_job`: the inputs were chosen before the lock, so another job on the range may have retired them or added to the target level in between; a stale choice is dropped, never run); attach takes the whole keyspace; detach and part moves block on the affected partition span, including copy + manifest flip; delete-only excise (1.2) uses `parts::try_lock_key_span` — non-blocking over the union of its candidates' **span** bounds, held across revalidation, the catalog transaction and file retirement |
 | `ColumnFamily::live_partition_rules` (RwLock) | the live partition-rule set | one read acquisition to validate a candidate set, one write acquisition to append/remove it inside the transaction's publish step. Exclusion between concurrent duplicate adds comes from `cf_lifecycle_mu`, which spans both (exactly one wins) |
 | `Wal::qstate` / per-stripe file mutexes | group-commit queue / file appends | one frame write |
 | `ArenaShard::arena` (Mutex) | skip-list structure per shard | one batch group's inserts |
@@ -218,7 +239,8 @@ is what turns RV-M3 from a deferred theoretical item into one with a price.
 across an fsync, inside a reserved-but-unpublished window, so `visible_seq`
 cannot advance past the reserved block until the fsync returns — and every
 concurrent fixed-isolation `begin`/`reset` meanwhile spins in
-`wait_visible_at_own_floor` (`yield_now` in a loop, bounded at one second). This
+`wait_visible_at_own_floor` (a short spin, then 200 µs sleeps, bounded at 30
+seconds; see § The own-floor wait). This
 makes RV-M3 worse, deliberately. The fix, if the numbers demand one, is RV-M3
 itself (write intents, or a second publication protocol), not a weakening of the
 ordering: the validation-to-apply exclusion `commit_mu` provides is exactly what
@@ -375,8 +397,8 @@ transaction's snapshot, in this order:
    stamps nothing. A stamped entry outlives its owner's release while
    publication has not reached it, because the *next* holder of that key needs
    it whether or not it was queued at the time.
-2. On grant the new owner waits (bounded, `yield_now`, one second — the shape of
-   `wait_visible_at_own_floor`) for `visible_seq() >= last_commit_seq`.
+2. On grant the new owner waits (bounded, the same `DbInner::wait_visible_at`
+   that `wait_visible_at_own_floor` uses) for `visible_seq() >= last_commit_seq`.
    Publication is gap-free (invariant 5), so this is transient by construction
    and the bound only guards a torn process.
 3. The new snapshot is pinned (`acquire_visible_snapshot`) **before**

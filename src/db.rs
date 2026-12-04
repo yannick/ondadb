@@ -27,6 +27,15 @@ use crate::manifest_edit::VersionEdit;
 const MAX_CF_NAME_LEN: usize = 128;
 const WORKER_TICK: Duration = Duration::from_millis(50);
 
+/// How long a fixed snapshot waits for publication to reach its own thread's
+/// last commit before it pins the plain watermark instead (see
+/// `DbInner::wait_visible_at_own_floor`). It has to outlast the longest time a
+/// healthy commit can sit between reserving its sequences and publishing
+/// them, and that includes a write stall: a writer waits for a flush *inside*
+/// its apply, with its range already reserved. One second, the bound until
+/// 0.20.0, was shorter than a flush on a slow disk.
+const OWN_FLOOR_WAIT: Duration = Duration::from_secs(30);
+
 /// [`DbInner::periodic_check`] value meaning "no column family enables periodic
 /// compaction" — the default, and a single relaxed load's worth of cost.
 pub(crate) const PERIODIC_DISABLED: u64 = u64::MAX;
@@ -864,17 +873,52 @@ impl DbInner {
     /// them and held the gap-free cursor down; spada S-158). Publication is
     /// guaranteed even for failed applies, so the gap closes as soon as the
     /// in-flight commit publishes — the wait is transient by construction.
-    /// The timeout only guards a torn process (a thread that died between
-    /// reserve and publish); on expiry the caller proceeds with the plain
-    /// watermark, i.e. exactly the pre-fix behaviour.
+    ///
+    /// Transient is not the same as short. The commit holding the cursor down
+    /// may be stalled on a flush (`ColumnFamily::apply_commit_with_ranges`
+    /// waits for the sealed-memtable queue with its range already reserved),
+    /// so the wait lasts as long as that stall does. Giving up early is not
+    /// harmless: the snapshot is then pinned below the caller's own commit,
+    /// which is the false conflict above, or a scan that misses rows the
+    /// caller just ingested. The bound ([`OWN_FLOOR_WAIT`]) therefore only
+    /// guards a range that will never be published (a thread that died
+    /// between reserve and publish) and a database that is closing; on
+    /// expiry the caller proceeds with the plain watermark, and says so.
     pub(crate) fn wait_visible_at_own_floor(&self) {
-        let floor = self.own_commit_floor();
+        self.wait_visible_at(self.own_commit_floor());
+    }
+
+    /// Wait until `seq` is published, for at most [`OWN_FLOOR_WAIT`]. The
+    /// caller is about to pin a fixed snapshot that must not sit below
+    /// `seq`: its own last commit (`wait_visible_at_own_floor`), or the
+    /// commit of the transaction whose lock it was just granted
+    /// (`Txn::refresh_snapshot`).
+    pub(crate) fn wait_visible_at(&self, floor: u64) {
         if self.visible_seq() >= floor {
             return;
         }
         let start = std::time::Instant::now();
-        while self.visible_seq() < floor && start.elapsed() < std::time::Duration::from_secs(1) {
-            std::thread::yield_now();
+        while self.visible_seq() < floor {
+            if self.closing.load(Ordering::Relaxed) {
+                return;
+            }
+            let waited = start.elapsed();
+            if waited >= OWN_FLOOR_WAIT {
+                crate::util::log_warn(&format!(
+                    "a fixed snapshot waited {waited:?} for sequence {floor} to be published \
+                     (visible: {}); it is pinned below a commit it was meant to see",
+                    self.visible_seq()
+                ));
+                return;
+            }
+            // The usual gap is one WAL append wide, so spin through it; a
+            // gap that outlives that is a stalled writer, and burning a core
+            // on it for the length of a flush helps nobody.
+            if waited < Duration::from_millis(2) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(200));
+            }
         }
     }
 

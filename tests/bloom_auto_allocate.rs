@@ -42,27 +42,39 @@ fn cfg(auto: bool) -> ColumnFamilyConfig {
 }
 
 /// `(level, bloom bits, entries)` of every live table of `cf`.
+///
+/// The listing and the opens are not one step: a compaction the last flush
+/// scheduled can retire a listed table before its file is opened. A missing
+/// file therefore means the listing is stale, and the whole read is taken
+/// again, so the result is always one consistent table set.
 fn filters(db: &DB, dir: &std::path::Path, cf: &str) -> Vec<(u32, u64, u64)> {
     let cache = Arc::new(BlockCache::new(0));
-    db.live_sstables()
-        .into_iter()
-        .filter(|t| t.cf == cf)
-        .map(|t| {
+    'listing: for _ in 0..1000 {
+        let mut out = Vec::new();
+        for t in db.live_sstables().into_iter().filter(|t| t.cf == cf) {
             let path = dir
                 .join(ondadb::format::cf_dir_name(cf))
                 .join(format!("{}.klog", t.id));
-            let r = Reader::open(
+            let r = match Reader::open(
                 path.to_str().unwrap(),
                 LocalStorage::new(Arc::new(FileCache::new(8)), false),
                 cache.clone(),
                 t.id,
                 default_comparator(),
                 0,
-            )
-            .unwrap();
-            (t.level, r.bloom_bits().expect("a filter"), r.num_entries())
-        })
-        .collect()
+            ) {
+                Ok(r) => r,
+                Err(ondadb::OndaError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue 'listing;
+                }
+                Err(e) => panic!("open table {}: {e}", t.id),
+            };
+            out.push((t.level, r.bloom_bits().expect("a filter"), r.num_entries()));
+        }
+        return out;
+    }
+    panic!("the table set of {cf} never held still");
 }
 
 fn deepest(db: &DB, cf: &str) -> u32 {
@@ -124,10 +136,19 @@ fn levels_get_geometric_filters() {
     assert!(bottom >= 2, "the family never deepened (bottom L{bottom})");
 
     // One more flush with the depth now known: its L0 table's rate is fixed.
-    fill(&db, &cf, &mut next, 1);
-    let tables = filters(&db, dir.path(), "auto");
+    // That flush can be the one that fills L0, and the compaction it starts
+    // may take the new table before it is read, so flush again from a quiet
+    // tree until a table set with an L0 table was read.
+    let (bottom, tables) = (0..20)
+        .find_map(|_| {
+            wait_quiet(&db, &cf);
+            let bottom = deepest(&db, "auto");
+            fill(&db, &cf, &mut next, 1);
+            let tables = filters(&db, dir.path(), "auto");
+            tables.iter().any(|t| t.0 == 0).then_some((bottom, tables))
+        })
+        .expect("every flush was compacted away before it could be read");
     let l0: Vec<_> = tables.iter().filter(|t| t.0 == 0).collect();
-    assert!(!l0.is_empty(), "the last flush was compacted away");
     let want_l0 = bloom_auto_fpr(BASE, RATIO, 0, bottom);
     assert!((want_l0 - BASE / (RATIO as f64).powi(bottom as i32)).abs() < 1e-15);
     assert!(
