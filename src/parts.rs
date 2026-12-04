@@ -1149,7 +1149,7 @@ impl crate::db::DbInner {
         // before this leaves harmless orphans on the source tier; the manifest
         // already points readers at the new tier.
         for h in &handles {
-            h.close();
+            h.retire();
             let src_klog = cf.klog_path_for(&h.meta);
             let src_vlog = vlog_path_for(&src_klog);
             self.remove_sst_file(&src_klog, h.meta.klog_size);

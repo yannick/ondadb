@@ -696,13 +696,17 @@ impl DbInner {
     /// The timeout only guards a torn process (a thread that died between
     /// reserve and publish); on expiry the caller proceeds with the plain
     /// watermark, i.e. exactly the pre-fix behaviour.
+    ///
+    /// It must therefore exceed any real commit stall: at one second, a slow
+    /// WAL write on a loaded disk was enough to expire it, and the snapshot
+    /// silently missed the caller's own rows.
     pub(crate) fn wait_visible_at_own_floor(&self) {
         let floor = self.own_commit_floor();
         if self.visible_seq() >= floor {
             return;
         }
         let start = std::time::Instant::now();
-        while self.visible_seq() < floor && start.elapsed() < std::time::Duration::from_secs(1) {
+        while self.visible_seq() < floor && start.elapsed() < std::time::Duration::from_secs(30) {
             std::thread::yield_now();
         }
     }

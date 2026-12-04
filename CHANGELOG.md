@@ -8,6 +8,13 @@
   fail with `NotFound` once the inputs were retired. `Reader::pin_files` now
   holds the descriptors of a retired or cache-evicted reader that a caller
   still holds. No on-disk byte changes.
+- **Fix: the same failure for a table picked but not yet opened.** A point read
+  clones its table handles and opens their readers later; a compaction retiring
+  a table in between left the handle pointing at an unlinked path.
+  `SstHandle::retire` now leaves such a holder a pinned reader.
+- **Fix: a fixed snapshot could miss the caller's own rows** when another
+  thread's commit stalled for over a second. The wait for publication now gives
+  up after 30 seconds instead of one.
 
 ## 0.9.1
 

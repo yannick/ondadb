@@ -776,6 +776,7 @@ fn run_fifo(db: &Arc<DbInner>, cf: &Arc<ColumnFamily>) -> Result<()> {
             }]);
         db.catalog_txn(edit, |p| cf.remove_l0_tables(&ids, p))?;
         for t in &victims {
+            t.retire();
             db.remove_sst_file(&cf.klog_path(t.meta.id), t.meta.klog_size);
             db.remove_sst_file(
                 &format!("{}/{}.vlog", cf.dir(), t.meta.id),
@@ -2237,7 +2238,7 @@ fn rollback_compaction_outputs(
 /// non-default-tier candidate for that reason.
 pub(crate) fn retire_tables(db: &DbInner, cf: &ColumnFamily, inputs: &[Arc<SstHandle>]) {
     for table in inputs {
-        table.close();
+        table.retire();
         db.remove_sst_file(&cf.klog_path(table.meta.id), table.meta.klog_size);
         db.remove_sst_file(
             &format!("{}/{}.vlog", cf.dir(), table.meta.id),
@@ -4413,6 +4414,33 @@ mod tests {
         db.close().unwrap();
         assert!(spans > 1, "the job ran in one span");
         assert!(served > 0, "no read ran during the compaction");
+    }
+
+    /// A point read clones its candidate table handles, releases the state
+    /// lock and only then opens their readers. A compaction that retires those
+    /// tables in between must not leave the handles unreadable.
+    #[test]
+    fn a_held_handle_stays_readable_after_its_table_is_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, cf) = span_fixture(&dir, 4);
+        db.set_max_open_readers(1);
+        let held = pending_inputs(&cf);
+        assert!(held.len() > 1, "need a table whose reader is not cached");
+        super::compact_inputs_spanned(&db.inner, &cf, 0, 1, held.clone()).unwrap();
+        for table in &held {
+            assert!(
+                !std::path::Path::new(&cf.klog_path(table.meta.id)).exists(),
+                "the input was not retired"
+            );
+            let (_, _, found, ..) = table
+                .reader()
+                .unwrap()
+                .get(&table.meta.min_key, u64::MAX, 0)
+                .unwrap();
+            assert!(found, "table {} lost its first key", table.meta.id);
+        }
+        drop(held);
+        db.close().unwrap();
     }
 
     /// The F8.3 regression pin. The span pool is sized independently of the
