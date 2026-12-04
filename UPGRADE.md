@@ -219,3 +219,9 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
   Objects already leaked before the fix are not reclaimed automatically; see
   `docs/parts-and-tiers.md` § Crash residue and table retirement for the
   bucket audit.
+- **An expired value no longer resurrects the version under it.** With a
+  snapshot held across a bottom-level compaction, a key rewritten with a TTL
+  could read as its previous value again once the newer one expired and was
+  dropped. A database this happened to holds the older version as its newest
+  one; nothing marks it, so if you rely on TTL overwrites and hold long
+  snapshots, re-write or delete the affected keys.

@@ -1355,7 +1355,19 @@ impl VersionRetention {
         // Carve-out 3: operands carry no TTL in v1, so the bottom TTL drop
         // cannot apply to one. (`ttl` is 0 for every operand a writer produces;
         // the guard makes a hand-edited byte harmless rather than lossy.)
-        if self.bottom && !merge && !tombstone && ttl != 0 && ttl <= self.now {
+        //
+        // Only at or below the floor. An expired value still masks what is
+        // under it, and above the floor the versions under it are kept (a
+        // snapshot still names them) — so dropping it there would hand its
+        // key back to the version it replaced. At or below the floor the
+        // flag set above takes those older versions with it.
+        if self.bottom
+            && !merge
+            && !tombstone
+            && ttl != 0
+            && ttl <= self.now
+            && seq <= self.oldest_snapshot
+        {
             return Retention::Drop;
         }
         self.live_operands = merge;
@@ -2997,6 +3009,21 @@ mod tests {
         assert_eq!(bottom.decide_point(b"a", 9, false, 0), Retention::Drop);
         assert_eq!(bottom.decide_point(b"b", 8, true, 0), Retention::Drop);
         assert_eq!(bottom.decide_point(b"c", 8, false, 99), Retention::Drop);
+        // An expired value above the floor stays: it still masks the
+        // version under it, which the floor keeps. Dropping only the newer of
+        // the two would bring the older one back for every later reader.
+        assert_eq!(
+            bottom.decide_point(b"d", 12, false, 99),
+            Retention::Keep {
+                filter_eligible: false
+            }
+        );
+        assert_eq!(
+            bottom.decide_point(b"d", 9, false, 0),
+            Retention::Keep {
+                filter_eligible: true
+            }
+        );
 
         let mut upper = VersionRetention::new(false, 10, 100, default_comparator());
         assert_eq!(

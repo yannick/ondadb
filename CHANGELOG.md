@@ -2,9 +2,11 @@
 
 ## 0.20.1 — 2026-12-04
 
-A fix release. Upgrade if you run more than one flush worker, which is the
-default: 0.20.0 and earlier can bring a deleted key back. Nothing on disk
-changes, and 0.20.0 and 0.20.1 open each other's directories.
+A fix release, four fixes. Upgrade if you run more than one flush worker, which
+is the default: 0.20.0 and earlier can bring a deleted key back. The other
+three were found while the release was prepared: two by the first CI runs on
+Linux, one while managed sequence mode was written. Nothing on disk changes,
+and 0.20.0 and 0.20.1 open each other's directories.
 
 ### Documentation
 
@@ -45,6 +47,14 @@ changes, and 0.20.0 and 0.20.1 open each other's directories.
   instead of spinning once it has lasted 2 ms
   (`docs/concurrency-and-safety.md` § The own-floor wait). Found by the first
   CI runs on Linux.
+- **An expired value could hand its key back to the version it replaced.**
+  Compaction drops an expired value at the bottom level. It did so even when
+  the value was newer than the oldest live snapshot, while keeping the older
+  version under it for that snapshot — so once the expired one was gone, the
+  key read as the older value again, for every reader and after a reopen. It
+  needed a snapshot held across a bottom-level compaction of a key rewritten
+  with a TTL. The drop is now limited to versions at or below the retention
+  floor, where the versions under it go with it. Nothing on disk changes.
 - **A deleted key could come back.** Flush workers published their tables in
   the order they finished writing, not the order the memtables were sealed. A
   newer table holding a delete could be published first and compacted to the
