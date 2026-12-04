@@ -161,7 +161,7 @@ the two unexamined candidates.
 | `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: flush workers take it holding nothing, and the unlinking itself happens after it is dropped |
 | `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for the capacity reservation |
 | `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after |
-| `DbInner::manifest_mu` | manifest rebuild + save; under `CAP_MANIFEST_EDITS` also the edit append, the publish step and the snapshot-compaction trigger | whole `persist_manifest`, or a whole `catalog_txn` |
+| `DbInner::manifest_mu` | manifest rebuild + save; under `CAP_MANIFEST_EDITS` also the edit append, the publish step and the snapshot-compaction trigger | whole `persist_manifest`, a whole `catalog_txn`, or a whole capability enable (`enable_capability`: staging, snapshot write and the switch of the capability word, so no transaction lands between them) |
 | `DbInner::publish` (Mutex) | publish cursor | short |
 | `DbInner::file_deletion.paused` | pause counter + deferred-delete list | short; `pause_deletions` returns an RAII guard. Never held across the unlink or the channel send |
 | `DbInner::file_deletion.worker.{tx,handle}` | deletion-queue sender / join handle | one unbounded `send` (never blocks) or one `take`; the join in `drain_deletions` happens with neither held |

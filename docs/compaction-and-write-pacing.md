@@ -170,6 +170,16 @@ interval after open") is not restart-safe: open time is not durable, so a
 database restarted more often than its interval would never become eligible at
 all.
 
+A flush, an ingestion or a compaction that was already writing when the
+capability was enabled built its table with the capability off, and publishes
+it after the enable has stamped the level set. Such a table takes its age at
+the **install**: the catalog transaction decides it under `manifest_mu`
+(`DbInner::stamp_for_install`), and the enable holds that lock from its
+staging to the switch of the capability word, so every table is either in the
+level set when the enable stamps it or installed with the capability visible.
+Before 0.23.0 it was published with no age and stayed out of the periodic
+trigger's reach until some other compaction rewrote it.
+
 **Scheduling.** The scan piggybacks on the compaction worker, like the part
 mover, on a derived cadence of `interval / 4` clamped to `[1s, 15m]`, and under
 its own `periodic_running` CAS. The guard is not optional: with
