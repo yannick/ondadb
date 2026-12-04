@@ -121,15 +121,32 @@ wavesdb table of base entries can still point into shared blob files.
 | 4 | manifest edit log | `CAP_MANIFEST_EDITS` | `CapManifestEdits` |
 | 5 | periodic age stamps | `CAP_PERIODIC_AGE` | `CapPeriodicAge` |
 | 6 | transaction decisions | `CAP_TXN_DECISIONS` | `CapTxnDecisions` |
-| 7 | managed sequence mode | *reserved to wavesdb* | `CapManagedMode` |
+| 7 | managed sequence mode | `CAP_MANAGED_MODE` | `CapManagedMode` |
 | 8 | vlog compression grouping | *reserved to wavesdb* | `CapVlogGrouping` |
 | 9 | values in shared blob files | read-only (step 2c) | `CapValuesSharedBlobs` (step 2b) |
 | 10 | wavesdb native bodies | read-only (step 2c) | `CapWaves08Bodies` (step 2b; native profile since 2d) |
 | 11 | unified WAL replay floor | `CAP_WAL_FLOOR` | `CapWALFloor` |
 
-Bits 0–6 were assigned identically by both engines independently. 7 and 8 are
-wavesdb specialities; ondaDB reserves them so it cannot assign them to anything
-else.
+Bits 0–6 were assigned identically by both engines independently. 7 was
+wavesdb's alone until ondaDB implemented managed sequence mode in the common
+profile (below). 8 is a wavesdb speciality; ondaDB reserves it so it cannot
+assign it to anything else.
+
+**Bit 7, `CAP_MANAGED_MODE`** (both profiles; divergence row N). The database
+allocates no sequence numbers: an external sequencer admits each commit at a
+sequence it chose, and history at or above a durable **discard floor** stays
+readable without a snapshot. The bit is taken when the database is **created
+empty** in managed mode, never later, and never dropped; every later open must
+ask for managed mode again. It gates the manifest's managed-sequence section
+(db `0x8`) and the edit op that moves it (`SetManagedState`: 15 in schema 1,
+16 in schema 2). Database-level only: never in a table's footer word. It adds
+no WAL byte: a managed commit is an ordinary frame whose records all carry
+the admitted sequence, and record kinds 32 and 33 stay unwritten (§ Record
+kinds). An engine that does not implement the mode refuses the database
+(`UnsupportedFormat`); one that implements it only for the other profile
+refuses the write open and may open read-only. The rules are `yolodb-format`
+`spec/semantics.md` § Managed sequences; the bytes are `docs/formats.md`
+§ Managed-sequence state.
 
 **Bit 9, `CAP_VALUES_SHARED_BLOBS`** (plan C row V, native speciality). A
 table's value pointers (entry flag `0x04`) address a **shared blob file**
@@ -182,7 +199,7 @@ each under a strict mask (unknown bit: `UnsupportedFormat`). Layout:
 | db (u32) | `0x1` | unified WAL layout | none |
 | db | `0x2` | instance nonce | `u64` |
 | db | `0x4` | edit-log cursor | `generation u64 \| applied_through u64 \| next_edit_id u64` |
-| db | `0x8` | managed-sequence state | `discard_seq u64 \| last_managed_commit u64` (requires `CAP_MANAGED_MODE`) |
+| db | `0x8` | managed-sequence state | `discard_seq u64 \| last_managed_commit u64` (requires `CAP_MANAGED_MODE`; present when either is non-zero, never with both 0) |
 | db | `0x10` | unified WAL replay floor | `generation u64`, the lowest generation whose data replays (requires `CAP_WAL_FLOOR` and `0x1`; never 0) |
 | cf (uvarint) | `0x1` | unified CF id | `u64`, only when ≠ FNV-1a-64(name) |
 | cf | `0x2` | shared blob files | `count \| (blob_id \| size \| live_bytes)*`, uvarints, ascending id (requires `CAP_VALUES_SHARED_BLOBS`) |
@@ -222,10 +239,19 @@ the same for every layout.
 | 16–18 | prepare, commit decision, abort decision | yes | yes |
 | 19 | large-transaction spill descriptor | *reserved to wavesdb* | `KindSpillDescriptor` |
 | 20–31 | reserved for further transaction control | — | — |
-| 32 | managed-sequence ownership | *reserved to wavesdb* | `KindManagedOwnership` |
-| 33 | managed-sequence discard floor | *reserved to wavesdb* | `KindManagedDiscardFloor` |
+| 32 | managed-sequence ownership | reserved, never written | `KindManagedOwnership` (reserved, never written) |
+| 33 | managed-sequence discard floor | reserved, never written | `KindManagedDiscardFloor` (reserved, never written) |
 | 34–63 | reserved | — | — |
 | > 63 | never assigned — `Corruption`, not `UnsupportedFormat` | — | — |
+
+Kinds 32 and 33 were set aside for managed sequence mode and **have no body**:
+no writer of either engine, in either profile, produces them. Managed mode
+needs no control record, because every data record already carries its
+sequence (the admitted one) and the discard floor lives in the catalog
+(manifest db section `0x8`, edit op `SetManagedState`). They stay reserved so
+that a later revision can define them; until then ondaDB refuses one as
+`UnsupportedFormat` (an assigned kind it does not implement) and wavesdb
+admits the number under `CapManagedMode` without ever writing it.
 
 ## Entry flags (the flags byte, and the extended modifier word)
 
@@ -381,8 +407,9 @@ out of order, and the decoder refuses an out-of-order blob.
 | 6 | `SetCFConfig` | 12 | `RemoveTables` |
 | | | 13 | `SetCFUnifiedId` (plan C F5′) |
 | | | 14 | `SetWalFloor` (requires `CAP_WAL_FLOOR`) |
+| | | 15 | `SetManagedState` (requires `CAP_MANAGED_MODE`) |
 
-15–63 are unassigned (`Corruption` naming the op index); ≥ 64 never assigned.
+16–63 are unassigned (`Corruption` naming the op index); ≥ 64 never assigned.
 `UpdateTable` field-mask bits: `0x01` level, `0x02` tier, `0x04` object, `0x08`
 partition, `0x10` max_entry_time, `0x20` last_compaction_time, present values in
 ascending bit order. Plan C step 2 row I merges this table with wavesdb's
@@ -413,6 +440,11 @@ Schema 2's op codes, for the record (row I merges the two tables):
 The same code means a different op in each schema (4 is `CreateCF` in schema 1
 and `AddBlob` in schema 2), which is why a reader dispatches on the schema
 word, never on the codes.
+
+Schema 1's 15 and schema 2's 16 are the same op, `SetManagedState`, with the
+same payload (`mask uvarint \| [discard_seq uvarint] \| [last_managed_commit
+uvarint]`, mask `0x1` and `0x2`); only the code differs: each table took its
+own next free code, and a reader never maps codes across schemas.
 
 ## Aux-block section tags
 

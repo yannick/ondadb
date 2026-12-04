@@ -23,6 +23,8 @@ flush that fails because its CF was dropped/cleared mid-flight does not poison
 
 - `DbInner::next_seq` (AtomicU64): commit reserves `[start, start+n)` via
   `reserve_seq`.
+  A managed database (§ Managed sequence mode) never reserves: its caller
+  admits each commit at a sequence it chose, and `observe_seq` publishes it.
 - `DbInner::visible` + `PublishState { cursor, completed }`: `publish_range`
   records completed ranges and advances `visible` **gap-free** — a commit's
   records become readable only when every earlier sequence has also completed.
@@ -31,7 +33,8 @@ flush that fails because its CF was dropped/cleared mid-flight does not poison
   Repeatable-Read/Snapshot/Serializable txns pin their `read_seq` via
   `acquire_fixed_snapshot` (own-floor wait + `acquire_visible_snapshot`) and
   `release_snapshot`. Compaction's version GC keeps every version newer than
-  `oldest_snapshot()`.
+  `oldest_snapshot()` — and, in a managed database, at or above its discard
+  floor: `DbInner::retention_floor` (§ Managed sequence mode).
   A standalone `SnapshotHandle` (`DB::snapshot`, `snapshot.rs`) is one more
   entry in the same map: it pins through `acquire_visible_snapshot`, which reads
   `visible_seq()` **under** the `snapshots` lock (the lock `oldest_snapshot()`
@@ -160,6 +163,7 @@ the two unexamined candidates.
 | `DbInner::txn_locks` (Mutex + per-entry Condvars) | point locks held by pessimistic transactions (3.3) | one acquire, one release, or one mass wake. A **leaf** on the acquisition path: `acquire` parks holding nothing else, and a parked waiter holds the table mutex only between wake-ups. The one nesting is `commit_mu` → `txn_locks` (`Txn::prepare`'s lock-to-reservation conversion, and `commit`'s early returns, which call `release` under the guard); **never** the reverse |
 | `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: flush workers take it holding nothing, and the unlinking itself happens after it is dropped |
 | `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for the capacity reservation |
+| `ManagedState::discard_mu` (Mutex, `managed.rs`) | the discard floor's check-then-persist | the whole of `DB::set_discard_seq`: the monotonicity and live-reader checks, the `catalog_txn_built` that makes the floor durable, and the store that exposes it. Taken holding nothing; **before** `snapshots` (one probe) and **before** `manifest_mu`, never after either. No commit, read or compaction path takes it — they read the floor as an atomic |
 | `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after. Also held by a checkpoint or backup from before its cut until the memtables it sealed are flushed (`DB::plan_snapshot`), so no family is created, dropped or cleared in between; it is then taken **before** `commit_mu`, and no commit path takes it |
 | `DbInner::enable_mu` | the capability word against concurrent `enable_capability` calls | one enable: staging → snapshot write → switch, taking `manifest_mu` under it. Also held by a checkpoint or backup, after `cf_lifecycle_mu` and before `commit_mu`, from before its cut until the cut's flushes are in (`DbInner::hold_capabilities`): those flushes read the live word. No commit, flush or compaction path takes it |
 | `DbInner::manifest_mu` | manifest rebuild + save; under `CAP_MANIFEST_EDITS` also the edit append, the publish step and the snapshot-compaction trigger | whole `persist_manifest`, a whole `catalog_txn`, or a whole capability enable (`enable_capability`: staging, snapshot write and the switch of the capability word, so no transaction lands between them); a checkpoint's cut holds it across its seals, the snapshot write and the catalog load |
@@ -532,6 +536,9 @@ alone, which rule 1 permits).
 The index holds no durable state. A reopen with no active transactions starts
 empty, which is correct: every marker described a window that no live
 transaction can still be reading in.
+(A managed database can begin a transaction *below* the
+visible sequence, so there the index also keeps a horizon — § Managed sequence
+mode.)
 
 ### Range fragments and the read paths
 
@@ -570,6 +577,135 @@ invariant 8's pinned-block lifetimes are untouched: a fragment cursor never
 borrows from a `Block`. The mask is built from the **same** `state` snapshot as
 the iterator's children, so a flush landing mid-construction cannot leave a scan
 reading points whose covering fragments it never collected.
+
+### Managed sequence mode (`managed.rs`)
+
+A managed database (`Options::managed_mode`, `CAP_MANAGED_MODE`) takes every
+commit sequence from its caller. Nothing in it calls `reserve_seq`; the paths
+that would (below) refuse by name. The mode is settled from the catalog alone,
+before a family is opened or a WAL frame replayed (`managed::check_open`), and
+it is one-way: created empty and managed, or never managed.
+
+**Admission** (`Txn::commit_at(seq)`). `commit_mu` *is* the admission lock —
+the same one every commit has taken since 3.2, held across the same span — so
+admission adds no lock and no ordering. Under it, in order:
+
+1. `seq > visible_seq()` and `seq > read_seq`, else `SequenceRejected`
+   (`DbInner::check_admission`). Checked first, so a sequence that is not next
+   in line is never reported as a conflict;
+2. the reservation probe (always empty: `prepare` is refused), the ordinary
+   conflict validation, the span checks, and the span-horizon check below. A
+   failure here consumes nothing — the sequencer may hand `seq` to the next
+   transaction;
+3. apply: one WAL frame, every record at `seq` (`apply_prepared` with
+   `step = 0`), where an allocating commit gives record `i` the sequence
+   `start + i`;
+4. publish: `observe_seq(seq)` moves `next_seq`, the publish cursor and
+   `visible` to `seq` in one step, on the failure path too.
+
+Invariant 5 holds by construction rather than by the completed-range
+bookkeeping: admission is serialized and strictly increasing, so no sequence in
+`(visible, seq)` can ever be written — that range is an intentional gap, closed
+at the moment it is passed, and `visible_seq()` neither stalls behind it nor
+exposes anything unfinished. `publish_range` and `observe_seq` never run
+against each other in one database: a managed one has no `reserve_seq` caller.
+
+*One sequence per commit* is what the mode costs. Two records for one key in
+one commit would be two versions at one internal key with no order between
+them, so `commit_at` refuses the only transaction that can hold them — more
+than one merge operand for a key, or an operand after a write to it
+(`Txn::check_single_sequence`, `SequenceRejected`) — and relies on the existing
+refusal of a point write under the transaction's own span
+(`check_own_range_overlap`), which a managed commit now needs for a second
+reason. `commit_at` accepts `Snapshot` and `Serializable` only: the levels
+below do not validate their writes against the sequence they read at.
+
+An **empty** transaction consumes its sequence (`visible` advances, nothing is
+written). That advance reaches disk only with the next catalog write, as
+`last_managed_commit` (`docs/formats.md` § Managed-sequence state); after a
+crash the visible sequence is at least the last commit that wrote a record.
+
+**Reads at a sequence** (`DB::snapshot_at`, `begin_at`, `get_at_seq`) are pins
+in the ordinary snapshot registry, at a sequence the caller chose instead of
+the visible one. Above `visible_seq()` they are `SequenceRejected`; below the
+discard floor they are `HistoryDiscarded` — a distinct error, because the
+answer there could come from a version chain compaction has half reclaimed.
+The order is *check, register, re-check the floor* (`DbInner::pin_at`).
+
+**The discard floor** (`DB::set_discard_seq`). Two words: `discard_durable`,
+what the catalog encoder writes, and `discard`, what readers and compaction
+consult — the shape of `caps_durable`/`caps`, for the same reason. Under
+`ManagedState::discard_mu`: refuse a floor that would shrink, pass
+`visible_seq()`, or pass a registered pin (`snapshot_below`); then one
+`catalog_txn_built`, staging `discard_durable` and building the
+`SetManagedState` edit **under `manifest_mu`** (the edit's last-commit half
+must not be older than a snapshot a concurrent transaction wrote, and a
+snapshot folded into this very transaction must carry the new floor); only
+after it returned `Ok` does `discard` move. A crash can therefore take back a
+floor nobody acted on, never one compaction already used. Failure fail-stops,
+as every catalog write does.
+
+**The retention floor** is `min(oldest_snapshot(), discard_seq)`
+(`DbInner::retention_floor`), read by every consumer that used to read
+`oldest_snapshot()` to decide what history is dead: compaction's version
+collapse, tombstone and expired-value drops, merge folding, the density
+pickers, and delete-only excise. The floor is read **before** the snapshot
+registry. A reader registers its pin and then re-checks the floor, and is
+refused if the floor has passed it; so a floor value compaction read that is
+above some live reader was stored after that reader re-checked — hence after it
+registered — and the registry read that follows sees it. Read in the other
+order there is a window in which neither covers the reader. With no floor ever set (0), nothing is
+collapsed at all: a managed database retains its whole history until told
+otherwise. Span-index pruning still keys off `oldest_snapshot()` alone — the
+index is about live transactions, not history — which is what the horizon is
+for:
+
+**The span horizon.** The committed-span index is pruned at the oldest live
+pin and starts empty at every open, which is exact for a transaction that
+began at the visible sequence. `begin_at` can begin below what the index still
+records, where a range delete in between could not be ruled out.
+`SpanIndex::horizon` is the highest sequence at or below which the index's
+record is incomplete (raised by every prune, by an open of a managed database,
+and when `CAP_RANGE_DELETES` is enabled), and a managed commit whose read
+sequence is below it is a `Conflict` (`Txn::check_span_horizon`). A pin taken
+before the pruning passes is never below the horizon, so only a transaction
+that reached back past history the index had already let go of is refused.
+Inert without `CAP_RANGE_DELETES`.
+
+**Recovery.** Replay re-admits: every record goes back at the sequence its
+frame recorded, in either layout, and the visible sequence is the maximum of
+the tables', the WAL's and the catalog's `last_managed_commit`. Nothing is
+renumbered and nothing is allocated. `Wal::replay_checked` asserts the one
+thing only a managed log promises — within a stripe file, data sequences never
+decrease — and a log that breaks it is `Corruption`. A floor above the
+recovered visible sequence is `Corruption` too: it names history the directory
+lost.
+
+**What is refused, and why.**
+
+| Operation | Error | Reason |
+|---|---|---|
+| `Txn::commit`; `DB::put` / `delete` / `merge` / `delete_range` | `ManagedMode` | they allocate. `Txn::commit` leaves the transaction active, to be finished with `commit_at` |
+| `DB::start_ingestion` | `ManagedMode` | reserves a sequence for the ingested table |
+| `DB::attach_part_by_ref` | `ManagedMode` | adopts a foreign sequence lineage (`observe_seq(max_seq)`) |
+| `Txn::prepare`, `DB::commit_prepared` | `InvalidArgs`, `ManagedMode` | a commit decision installs record `i` at `first + i`, a block the engine allocates; the decision frame cannot say "all at one sequence". wavesdb has `CommitPreparedAt`; ondaDB refuses the participant role in this mode until the frame can carry it |
+| pessimistic transactions (any lock, and `commit_at`) | `InvalidArgs` | a lock grant moves the read sequence to the outgoing owner's commit (`refresh_snapshot`); in managed mode the read sequence is the sequencer's |
+| `commit_at` below `Snapshot` isolation; `begin_at` likewise | `InvalidArgs` | no validation against the read sequence |
+| `managed_mode` with `migrate_to_unified` | `InvalidArgs` | the migration reopens in the old layout and flushes; a managed database is created in the layout it keeps |
+| `managed_mode` on a database with a family or a sequence; on a read-only handle of a non-managed one; on a 0.9 or foreign directory | `InvalidArgs` | the mode is chosen at creation |
+| a managed database opened without `managed_mode` | `InvalidArgs` | so no caller allocates into a sequencer's history by accident |
+| `enable_format_capabilities(CAP_MANAGED_MODE)` on a non-managed database | `InvalidArgs` | as above |
+| `commit_at`, `begin_at`, `snapshot_at`, `get_at_seq`, `set_discard_seq` on a non-managed database | `ManagedMode` | |
+
+**What is unchanged.** Flush, compaction, checkpoint, backup, clone, detach,
+`attach_part` (it accepts only tables whose sequences are already visible),
+tier moves and both WAL layouts work as before; a checkpoint or backup is a
+managed database with the floor and `last_managed_commit` of its moment
+(`write_snapshot`, `freeze_part`). Two things act on wall-clock time and
+therefore ignore sequences entirely, the floor included: a value past its TTL
+is absent at every sequence, and FIFO compaction evicts whole tables by age.
+Dropping or clearing a family removes its history at every sequence. A caller
+that needs history kept must not ask for those.
 
 ### Background-wait rule and its one exception (0.6)
 
