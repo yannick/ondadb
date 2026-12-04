@@ -106,7 +106,9 @@ fn get_into_agrees_with_get_everywhere() {
         db.put(&cf, b"expired", b"x", Duration::from_nanos(1)).unwrap();
         db.merge(&cf, b"m", b"b").unwrap();
         db.put(&cf, b"mem", b"in-memtable", Duration::ZERO).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+        // `expired` must be expired for the read path's clock, which on Linux
+        // lags the clock that stamped it by up to a tick.
+        ondadb::util::wait_for_coarse_clock_for_tests();
 
         let keys: [&[u8]; 10] = [
             b"old", b"shadowed", b"vlog", b"gone", b"ranged", b"expired", b"m", b"mem",

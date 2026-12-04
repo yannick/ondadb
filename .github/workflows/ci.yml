@@ -1,0 +1,81 @@
+name: CI
+
+# The gate (`just gate`, scripts/gate.sh, AGENTS.md § Build, test, verify),
+# spread over parallel jobs with GATE_ONLY: clippy in the three feature
+# configurations plus the S3 build, and the test suite once per configuration.
+# The pass rule is the script's: every test binary must print `test result: ok`.
+# The S3 tests stay no-ops: they are gated on ONDADB_S3_ENDPOINT, which this
+# workflow does not set.
+#
+# Every job is limited to github.com. Forgejo also reads .github/workflows, and
+# on the git.teixos.net mirror (a private repository) actions/checkout cannot
+# read the code without a repository secret.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  # Clippy gains lints with every release and the gate denies warnings, so the
+  # toolchain is pinned to the one the tree was last made clean with. Raise it
+  # together with the fixes a newer clippy asks for.
+  TOOLCHAIN: "1.99.1"
+
+jobs:
+  lint:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
+      - name: clippy in three configurations, S3 build
+        env:
+          GATE_ONLY: lint-safe lint-fast lint-nodefault build-s3
+        run: scripts/gate.sh target/gate.log || { cat target/gate.log; exit 1; }
+
+  test:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [safe, fast, nodefault]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.config }}
+      - name: test suite (${{ matrix.config }})
+        env:
+          GATE_ONLY: test-${{ matrix.config }}
+        # The log holds every test line; on failure print the ones that say
+        # what broke, and keep the whole log as an artifact.
+        run: |
+          scripts/gate.sh target/gate.log || {
+            grep -nE 'FAILED|panicked at|^error|^failures:|test result: [^o]' target/gate.log | head -200
+            exit 1
+          }
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-log-${{ matrix.config }}
+          path: target/gate.log
