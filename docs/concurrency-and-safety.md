@@ -794,10 +794,27 @@ missing — or the unified layout; `Options::managed_mode` says so.
 | pessimistic transactions (any lock, and `commit_at`) | `InvalidArgs` | a lock grant moves the read sequence to the outgoing owner's commit (`refresh_snapshot`); in managed mode the read sequence is the sequencer's |
 | `commit_at` below `Snapshot` isolation; `begin_at` likewise | `InvalidArgs` | no validation against the read sequence |
 | `managed_mode` with `migrate_to_unified` | `InvalidArgs` | the migration reopens in the old layout and flushes; a managed database is created in the layout it keeps |
-| `managed_mode` on a database with a family or a sequence; on a read-only handle of a non-managed one; on a 0.9 or foreign directory | `InvalidArgs` | the mode is chosen at creation |
-| a managed database opened without `managed_mode` | `InvalidArgs` | so no caller allocates into a sequencer's history by accident |
+| `managed_mode` on a database with a family or a sequence; on a read-only handle of a non-managed one; on a 0.9 directory, or a wavesdb one whose catalog is not managed | `InvalidArgs` | the mode is chosen at creation |
+| a managed database opened without `managed_mode` | `InvalidArgs` | so no caller allocates into a sequencer's history by accident. The one open that needs no option is the read-only open of a managed **wavesdb** directory (below): nothing can allocate through it |
 | `enable_format_capabilities(CAP_MANAGED_MODE)` on a non-managed database | `InvalidArgs` | as above |
 | `commit_at`, `begin_at`, `snapshot_at`, `get_at_seq`, `set_discard_seq` on a non-managed database | `ManagedMode` | |
+
+**A managed wavesdb directory** (`FormatProfile::Waves08`, read-only by
+construction — `waves08::open_read_only`) opens as a managed read-only
+database: `managed::check_open` returns `Existing` for it from the catalog
+alone, with or without `Options::managed_mode`, and `finish_open` treats it
+as it treats this engine's own (the catalog's last commit is observed, a
+floor above the recovered visible sequence is `Corruption`). Reads at a
+sequence are then the ordinary ones — `HistoryDiscarded` below the floor
+wavesdb recorded, `SequenceRejected` above the visible sequence — over
+wavesdb's tables, whose blocks are normalized to this engine's entry layout
+with their sequences. Everything that writes is refused as on any read-only
+handle. The option is not required because its reason does not apply, and
+because a tool that opens a directory it did not write cannot be expected
+to know the mode beforehand; this engine's own managed directory still
+needs it, read-only included. Test:
+`a_managed_fixture_reads_at_every_retained_sequence`
+(`tests/wavesdb_epoch1_fixtures.rs`).
 
 **What is unchanged.** Flush, compaction, checkpoint, backup, clone, detach,
 tier moves and both WAL layouts work as before (`attach_part` is narrowed,

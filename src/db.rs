@@ -465,12 +465,6 @@ pub struct DbInner {
     /// that found an epoch-1 directory.
     pub(crate) format_upgrade: Mutex<Option<crate::upgrade::UpgradeReport>>,
 
-    /// The discard floor of a managed-sequence **wavesdb** database
-    /// (`CAP_MANAGED_MODE`), for [`DB::discard_seq`]: history below it may
-    /// already be compacted away. Set once, by a read-only open of one; unset
-    /// for every other database.
-    pub(crate) discard_seq: std::sync::OnceLock<u64>,
-
     /// Managed sequence mode (`CAP_MANAGED_MODE`): whether this database's
     /// sequences are admitted rather than allocated, and its discard floor.
     /// See [`crate::managed`].
@@ -2823,12 +2817,11 @@ fn build_db_inner(
         workers: Mutex::new(Vec::new()),
         lock_file: Mutex::new(Some(lock_file)),
         format_upgrade: Mutex::new(None),
-        discard_seq: std::sync::OnceLock::new(),
-        // Only this binary's own format is ever written, so only it can be
-        // managed here; a wavesdb catalog's floor is `discard_seq` above.
+        // The catalog's word, whichever engine wrote it: a managed wavesdb
+        // directory, which is only ever opened read-only, is a managed
+        // read-only database (`managed::check_open`).
         managed: crate::managed::ManagedState::new(
-            format == crate::format::FormatProfile::Epoch1
-                && manifest.caps & crate::format::CAP_MANAGED_MODE != 0,
+            manifest.caps & crate::format::CAP_MANAGED_MODE != 0,
             manifest.discard_seq,
             manifest.last_managed_commit,
         ),
@@ -3275,14 +3268,14 @@ impl DB {
     /// managed database that has never discarded anything. Raised with
     /// [`set_discard_seq`](Self::set_discard_seq).
     ///
-    /// A managed **wavesdb** database opened read-only reports its floor
-    /// here as well; every read through such a handle is at the visible
-    /// sequence, which the open checked is at or above the floor.
+    /// A managed **wavesdb** database opened read-only is a managed
+    /// database too: it reports its floor here, and reads at a sequence
+    /// ([`get_at_seq`](Self::get_at_seq), [`snapshot_at`](Self::snapshot_at),
+    /// [`begin_at`](Self::begin_at)) are answered from the floor up.
     pub fn discard_seq(&self) -> Option<u64> {
-        if self.inner.managed() {
-            return Some(self.inner.managed.discard_seq());
-        }
-        self.inner.discard_seq.get().copied()
+        self.inner
+            .managed()
+            .then(|| self.inner.managed.discard_seq())
     }
 
     /// The epoch-1 open: everything [`open`](Self::open) does once the
@@ -3376,17 +3369,12 @@ impl DB {
         // The WAL layout is a durable database-wide choice once the catalog
         // contains a column family. Opening under the other layout would make
         // recovery consult one set of WALs while new commits write another.
-        // A managed wavesdb catalog's discard floor; ondaDB's own manifest has
-        // no field for it.
-        let (manifest, discard_seq) = match format {
-            crate::format::FormatProfile::Epoch1 => (crate::manifest_edit::recover_catalog(&dir)?, None),
+        let manifest = match format {
+            crate::format::FormatProfile::Epoch1 => crate::manifest_edit::recover_catalog(&dir)?,
             #[cfg(feature = "legacy-onda")]
-            crate::format::FormatProfile::Onda09 => (crate::legacy_onda::recover_catalog(&dir)?, None),
+            crate::format::FormatProfile::Onda09 => crate::legacy_onda::recover_catalog(&dir)?,
             #[cfg(feature = "waves08")]
-            crate::format::FormatProfile::Waves08 => {
-                let catalog = crate::waves08::recover_catalog(&dir)?;
-                (catalog.to_manifest()?, catalog.managed_floor())
-            }
+            crate::format::FormatProfile::Waves08 => crate::waves08::recover_catalog(&dir)?.to_manifest()?,
         };
         let requested_layout = requested_wal_layout(&opts);
         validate_wal_layout(&manifest, requested_layout)?;
@@ -3405,20 +3393,8 @@ impl DB {
             format,
         )?;
         recover_column_families(&inner, &manifest, &opts)?;
-        if let Some(floor) = discard_seq {
-            // Every read here is at the visible sequence, so a floor at or
-            // below it is all managed mode asks of a reader. wavesdb raises
-            // the floor only to a sequence already visible, and persists it
-            // with a catalog whose global sequence covers it: a floor above
-            // everything recovered names history this directory lost.
-            let visible = inner.visible_seq();
-            if floor > visible {
-                return Err(OndaError::Corruption(format!(
-                    "wavesdb: discard floor {floor} is above the recovered visible sequence {visible}"
-                )));
-            }
-            let _ = inner.discard_seq.set(floor);
-        }
+        // A managed catalog, this engine's or wavesdb's: observe its last
+        // commit and refuse a floor above what was recovered.
         crate::managed::finish_open(&inner, &manifest, managed_open)?;
         finish_open(&inner, &manifest, receivers)?;
         Ok(DB { inner })

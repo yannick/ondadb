@@ -294,3 +294,100 @@ fn an_ondadb_table_in_a_wavesdb_directory_is_corruption() {
     }
     is_refusal(it.err().expect("an ondaDB table read as one of wavesdb's"));
 }
+
+/// A managed wavesdb directory opened read-only is a managed, read-only
+/// database: a reader may name any sequence from the discard floor to the
+/// visible sequence, and is refused outside that range with the two errors
+/// managed mode has for it. `Options::managed_mode` is not needed for this
+/// open — the catalog says what the directory is, and nothing can allocate
+/// through a read-only handle of a format this engine never writes — and is
+/// accepted when given.
+///
+/// `expected.json` records the scan at the visible sequence only; the
+/// history is the frozen generator's (wavesdb `e1GenManaged`): key `m%04d`
+/// for `i` in `0..100` is put as `v0-<i>` at `1007 + 7i` and again as
+/// `v1-<i>` at `1707 + 7i`, each round flushed to a table of its own, and
+/// the floor is then set 50 below the last commit. The catalog and the
+/// scan at the top are checked against the fixture before the history is.
+#[cfg(feature = "waves08")]
+#[test]
+fn a_managed_fixture_reads_at_every_retained_sequence() {
+    const FLOOR: u64 = 2350;
+    const TOP: u64 = 2400;
+    let key = |i: u64| format!("m{i:04}").into_bytes();
+    let value_at = |i: u64, seq: u64| {
+        let round = u64::from(1707 + 7 * i <= seq);
+        format!("v{round}-{i}").into_bytes()
+    };
+    for asked in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db");
+        copy_dir(&fixture_root().join("managed").join("db"), &dir);
+        let before = snapshot(&dir);
+        let catalog = ondadb::waves08::recover_catalog(&dir).unwrap();
+        assert_eq!((catalog.discard_seq, catalog.last_managed_commit), (FLOOR, TOP));
+
+        let mut opts = ondadb::Options::new(dir.to_str().unwrap());
+        opts.read_only = true;
+        opts.managed_mode = asked;
+        let db = ondadb::DB::open(opts).unwrap_or_else(|e| panic!("asked={asked}: {e:?}"));
+        let cf = db.get_column_family("m").unwrap();
+        assert_eq!(db.discard_seq(), Some(FLOOR), "asked={asked}");
+        assert_eq!(db.visible_seq(), TOP, "asked={asked}");
+
+        // The floor itself, the first commit above it, one between two
+        // commits, and both ends of the top: every key at each.
+        for seq in [FLOOR, FLOOR + 1, 2357, 2372, 2379, TOP - 1, TOP] {
+            let snap = db.snapshot_at(seq).unwrap_or_else(|e| panic!("snapshot_at({seq}): {e:?}"));
+            assert_eq!(snap.seq(), seq);
+            let mut it = snap.new_iterator(&cf);
+            it.seek_to_first();
+            let mut txn = db.begin_at(seq).unwrap();
+            for i in 0..100 {
+                let (k, want) = (key(i), value_at(i, seq));
+                assert_eq!(db.get_at_seq(&cf, &k, seq).unwrap(), want, "get_at_seq {i} at {seq}");
+                assert_eq!(snap.get(&cf, &k).unwrap(), want, "snapshot {i} at {seq}");
+                assert_eq!(txn.get(&cf, &k).unwrap(), want, "transaction {i} at {seq}");
+                assert!(it.valid(), "scan at {seq} ends before key {i}");
+                assert_eq!((it.key(), it.value()), (&k[..], &want[..]), "scan {i} at {seq}");
+                it.next();
+            }
+            assert!(!it.valid() && it.err().is_none(), "scan at {seq}: {:?}", it.err());
+        }
+        // The fixture's own claim: at the top, every key is the second round's.
+        assert_eq!(db.get(&cf, &key(99)).unwrap(), b"v1-99");
+        assert_eq!(db.get_at_seq(&cf, &key(92), FLOOR).unwrap(), b"v0-92");
+        assert_eq!(db.get_at_seq(&cf, &key(92), FLOOR + 1).unwrap(), b"v1-92");
+
+        // Below the floor the history may be gone; above the top it is not
+        // there yet. Two errors, through each way of naming a sequence.
+        for (seq, want) in [(FLOOR - 1, "history_discarded"), (0, "history_discarded"), (TOP + 1, "sequence_rejected")] {
+            assert_eq!(db.get_at_seq(&cf, &key(0), seq).unwrap_err().kind(), want, "get_at_seq({seq})");
+            assert_eq!(db.snapshot_at(seq).map(|_| ()).unwrap_err().kind(), want, "snapshot_at({seq})");
+            assert_eq!(db.begin_at(seq).map(|_| ()).unwrap_err().kind(), want, "begin_at({seq})");
+        }
+
+        // Read-only still: the floor does not move, nothing is admitted, and
+        // the directory is what was copied in.
+        assert_eq!(db.set_discard_seq(TOP).unwrap_err().kind(), "readonly");
+        let mut txn = db.begin_at(TOP).unwrap();
+        let _ = txn.put(&cf, b"x", b"y", std::time::Duration::ZERO);
+        assert!(txn.commit_at(TOP + 1).is_err());
+        assert_eq!(db.visible_seq(), TOP);
+        db.close().unwrap();
+        assert!(before == snapshot(&dir), "asked={asked}: the read-only open changed the directory");
+    }
+
+    // A wavesdb database that is not managed has no history to name, and the
+    // option cannot make it one.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    copy_dir(&fixture_root().join("unified").join("db"), &dir);
+    let db = open_read_only(&dir).unwrap();
+    assert_eq!(db.snapshot_at(1).map(|_| ()).unwrap_err().kind(), "managed_mode");
+    db.close().unwrap();
+    let mut opts = ondadb::Options::new(dir.to_str().unwrap());
+    opts.read_only = true;
+    opts.managed_mode = true;
+    assert_eq!(ondadb::DB::open(opts).map(|_| ()).unwrap_err().kind(), "invalid_args");
+}

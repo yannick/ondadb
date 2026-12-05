@@ -357,7 +357,12 @@ pub struct Options {
     /// every open must set it. Setting it for a database that was created
     /// without it, leaving it out for one that was created with it, or
     /// creating one through a read-only open is refused with `InvalidArgs`
-    /// before anything is written. See `docs/concurrency-and-safety.md`
+    /// before anything is written. The one open that takes the mode from
+    /// the catalog alone is the read-only open of a managed **wavesdb**
+    /// directory: it is a managed read-only database with or without this
+    /// option (nothing can allocate through it), and setting the option for
+    /// a wavesdb directory that is not managed is refused. See
+    /// `docs/concurrency-and-safety.md`
     /// § Managed sequence mode for what the mode refuses.
     ///
     /// **What survives a crash.** A managed database writes each WAL segment

@@ -272,6 +272,15 @@ pub fn recover_catalog(dir: impl AsRef<Path>) -> Result<Catalog> {
 /// `Options::read_only` must be set: ondaDB cannot write a wavesdb byte, so a
 /// writable open would leave a directory that is neither engine's.
 ///
+/// A managed-sequence catalog (`CAP_MANAGED_MODE`) opens as a managed
+/// read-only database, whether or not `Options::managed_mode` is set:
+/// [`DB::discard_seq`](crate::DB::discard_seq) is the floor wavesdb recorded,
+/// and [`DB::get_at_seq`](crate::DB::get_at_seq),
+/// [`DB::snapshot_at`](crate::DB::snapshot_at) and
+/// [`DB::begin_at`](crate::DB::begin_at) read at any sequence from the floor
+/// to the visible sequence. Setting the option for a catalog that is not
+/// managed is `InvalidArgs`.
+///
 /// Refuses a directory that is not a wavesdb database with `InvalidArgs`.
 pub fn open_read_only(mut opts: crate::Options) -> Result<crate::DB> {
     let dir = std::path::PathBuf::from(&opts.path);

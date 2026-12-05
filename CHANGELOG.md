@@ -34,6 +34,14 @@
   index still records (after a restart: any replayed transaction) has its
   point writes validated against the range tombstones in the tree; only one
   holding a range delete of its own is a `Conflict` there.
+- **A managed wavesdb directory is a managed read-only database.** A
+  read-only open of a wavesdb directory whose catalog is managed used to
+  answer at the visible sequence only, and refuse `get_at_seq`,
+  `snapshot_at` and `begin_at` with `ManagedMode`. It now reads at any
+  sequence from the floor wavesdb recorded to the visible sequence, with
+  the same two refusals outside it. `Options::managed_mode` is not needed
+  for that open (the catalog decides; nothing can allocate through it) and
+  is accepted when set.
 - **The discard floor.** `DB::set_discard_seq(seq)` durably declares that
   nothing below `seq` will be read again; `DB::discard_seq()` and
   `DB::visible_seq()` report the two ends of what is retained. Compaction

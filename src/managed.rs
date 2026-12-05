@@ -203,9 +203,14 @@ pub(crate) fn check_open(
 ) -> Result<ManagedOpen> {
     let durable = manifest.caps & CAP_MANAGED_MODE != 0;
     if format != FormatProfile::Epoch1 {
-        // A 0.9 or wavesdb directory is only ever read, at the visible
-        // sequence. A managed wavesdb catalog needs no option for that; what
-        // is refused is asking for the mode on a catalog that never had it.
+        // A 0.9 or wavesdb directory is only ever opened read-only, and the
+        // catalog alone says what it is: a managed wavesdb catalog opens as
+        // a managed read-only database whether or not the option was set.
+        // The option exists so that nothing allocates into a sequencer's
+        // history by accident, and nothing can allocate through this
+        // handle; requiring it would only keep a tool that inspects a
+        // directory it did not write from opening one. What is refused is
+        // asking for the mode on a catalog that never had it.
         if opts.managed_mode && !durable {
             return Err(OndaError::InvalidArgs(
                 "Options::managed_mode: this database was not created in managed sequence \
@@ -213,7 +218,11 @@ pub(crate) fn check_open(
                     .into(),
             ));
         }
-        return Ok(ManagedOpen::No);
+        return Ok(if durable {
+            ManagedOpen::Existing
+        } else {
+            ManagedOpen::No
+        });
     }
     match (durable, opts.managed_mode) {
         (false, false) => Ok(ManagedOpen::No),
@@ -685,15 +694,19 @@ mod tests {
         }
     }
 
-    /// Another format's directory is read at the visible sequence only: a
-    /// managed catalog needs no option, and the option cannot conjure one.
+    /// Another format's directory is only ever read, so its catalog alone
+    /// decides: a managed one is a managed read-only database with or
+    /// without the option, and the option cannot conjure one.
     #[cfg(feature = "waves08")]
     #[test]
-    fn a_foreign_directory_is_never_opened_managed() {
+    fn a_foreign_directory_takes_its_mode_from_the_catalog() {
         let w = FormatProfile::Waves08;
         let managed = manifest(CAP_MANAGED_MODE, 1, 9);
         for o in [opts(false, true), opts(true, true)] {
-            assert_eq!(check_open(&managed, &o, w).unwrap(), ManagedOpen::No);
+            assert_eq!(
+                check_open(&managed, &o, w).unwrap(),
+                ManagedOpen::Existing
+            );
         }
         let plain = manifest(0, 1, 9);
         assert_eq!(
