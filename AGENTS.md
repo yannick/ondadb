@@ -164,6 +164,21 @@ ratios between engines, not absolute numbers across sessions. See
    its last flush, because those flushes write under the live word and the
    copy declares the cut's. See `docs/concurrency-and-safety.md` §
    Checkpoint cut.
+12. **Position does not order sequences, so "bottom" never proves "nothing
+   older".** An ingestion carries the sequence reserved at its start and lands
+   at the top of L0 at its finish: a table can sit above newer data and below
+   older data. Reads compare sequences. Compaction must too: every removal
+   that nothing in the job's own inputs replaces — a bottom tombstone,
+   single-delete or expired-value drop, a fold (onto its base or onto no
+   base), a bottom filter removal, a bottom range-fragment drop — goes through
+   **`FrozenJob::may_remove`**, which allows it only at or below the
+   retention floor and only if no source above the inputs (`AboveInputs`:
+   memtables, non-input L0 tables, the levels between) holds an older version
+   it would uncover. A new kind of removal goes through it too. The sources
+   are captured after the retention floor is read, and an ingestion pins the
+   floor below its sequence from `start_ingestion` to finish or drop. Excise
+   needs neither: the fragment that justifies it stays. See
+   `docs/concurrency-and-safety.md` § Versions above a compaction's inputs.
 
 ## Conventions
 

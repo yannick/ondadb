@@ -366,6 +366,10 @@ pub struct FileMeta {
     pub num_entries: u64,
     pub num_tombstones: u64,
     pub max_seq: u64,
+    /// Smallest point-entry sequence in the file, or `None` when it holds
+    /// none. Not persisted — no format field carries it — so only the
+    /// process that wrote a table knows it (`SstHandle::seq_floor`).
+    pub min_seq: Option<u64>,
     pub klog_size: u64,
     pub vlog_size: u64,
     /// Range-tombstone fragments written into this file's aux section (1.2),

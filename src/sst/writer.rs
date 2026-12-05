@@ -151,6 +151,8 @@ pub struct Writer {
     num_entries: u64,
     num_tombstones: u64,
     max_seq: u64,
+    /// Smallest point-entry sequence written, `u64::MAX` while none was.
+    min_seq: u64,
     min_key: Option<Vec<u8>>,
     last_user_key: Vec<u8>,
     last_seq: u64,
@@ -285,6 +287,7 @@ impl Writer {
             num_entries: 0,
             num_tombstones: 0,
             max_seq: 0,
+            min_seq: u64::MAX,
             min_key: None,
             last_user_key: Vec::new(),
             last_seq: 0,
@@ -445,6 +448,7 @@ impl Writer {
         if seq > self.max_seq {
             self.max_seq = seq;
         }
+        self.min_seq = self.min_seq.min(seq);
         self.last_user_key.clear();
         self.last_user_key.extend_from_slice(user_key);
         self.last_seq = seq;
@@ -764,6 +768,7 @@ impl Writer {
             num_entries: self.num_entries,
             num_tombstones: self.num_tombstones,
             max_seq: self.max_seq,
+            min_seq: (self.min_seq != u64::MAX).then_some(self.min_seq),
             klog_size,
             vlog_size,
         })
