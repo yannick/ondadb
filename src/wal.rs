@@ -977,7 +977,8 @@ struct WalReq {
 /// Stripe count for non-`Full` sync modes: concurrent committers append to
 /// distinct files instead of convoying on one file mutex. Replay order across
 /// stripes is immaterial — sequence numbers define visibility. `Full` mode
-/// keeps a single file so group commit can amortize the fsync.
+/// keeps a single file so group commit can amortize the fsync, and so does a
+/// managed-sequence database in every mode ([`Wal::open_ordered`]).
 const WAL_STRIPES: usize = 4;
 
 /// Path of stripe `k` for the WAL based at `base`: stripe 0 IS the base path
@@ -994,6 +995,48 @@ fn stripe_path(base: &Path, k: usize) -> std::path::PathBuf {
 pub fn remove_wal_files(base: impl AsRef<Path>) {
     for k in 0..WAL_STRIPES {
         let _ = std::fs::remove_file(stripe_path(base.as_ref(), k));
+    }
+}
+
+/// fsync every stripe file of the **closed** segment based at `base`: one
+/// that a rotation sealed, or that an open found and replayed. Nothing
+/// appends to such a segment again, so this is by path and needs no handle.
+/// A missing file is not an error — the segment has fewer stripes than the
+/// maximum, or a flush made its records durable in a table and unlinked it.
+pub(crate) fn sync_closed_segment(base: impl AsRef<Path>) -> Result<()> {
+    for k in 0..WAL_STRIPES {
+        match File::open(stripe_path(base.as_ref(), k)) {
+            Ok(file) => file.sync_data()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// The closed segments a sync point has already fsynced.
+///
+/// A sync point (`DbInner::sync_admitted`) has to cover every WAL file that
+/// still backs an unflushed memtable, not only the active one: a segment
+/// an open replayed may hold frames a process crash left in the page
+/// cache, and a rotation discards the result of the fsync it closes the old
+/// segment with. A closed segment never changes, so each is fsynced once.
+#[derive(Default)]
+pub(crate) struct ClosedSegmentSyncs(Mutex<std::collections::HashSet<String>>);
+
+impl ClosedSegmentSyncs {
+    /// fsync every segment of `closed` not fsynced before, and forget the
+    /// ones no longer listed (flushed and unlinked).
+    pub(crate) fn sync(&self, closed: &[String]) -> Result<()> {
+        let mut done = self.0.lock();
+        done.retain(|path| closed.contains(path));
+        for path in closed {
+            if !done.contains(path) {
+                sync_closed_segment(path)?;
+                done.insert(path.clone());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1125,12 +1168,37 @@ impl Wal {
         id: SegmentId,
         buffer_bytes: usize,
     ) -> Result<Wal> {
+        Self::open_ordered(path, mode, interval, id, buffer_bytes, false)
+    }
+
+    /// [`open_buffered`](Self::open_buffered), with `one_stream` forcing a
+    /// single stripe whatever the sync mode.
+    ///
+    /// Striping spreads concurrent committers over files, and a crash under a
+    /// non-syncing mode can then keep a later commit in one stripe and lose
+    /// an earlier one in another. Sequences an allocating database skips
+    /// that way are nobody's; in **managed sequence mode** they are the
+    /// sequencer's, gaps are legal, and a missing commit below the recovered
+    /// visible sequence could not be told from one never issued. Managed
+    /// commits are serialized by `commit_mu` anyway, so one stream costs
+    /// nothing and makes what survives a crash a prefix of what was
+    /// admitted (per WAL: see `Options::managed_mode` for the per-family
+    /// layout). Replay reads every stripe a segment has either way.
+    pub(crate) fn open_ordered(
+        path: impl AsRef<Path>,
+        mode: SyncMode,
+        interval: Duration,
+        id: SegmentId,
+        buffer_bytes: usize,
+        one_stream: bool,
+    ) -> Result<Wal> {
         Self::open_inner(
             path.as_ref(),
             mode,
             interval,
             id,
             buffer_bytes,
+            one_stream,
             crate::util::sync_parent_dir,
         )
     }
@@ -1141,6 +1209,7 @@ impl Wal {
         interval: Duration,
         id: SegmentId,
         buffer_bytes: usize,
+        one_stream: bool,
         sync_parent: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Wal> {
         let buf_cap = if mode == SyncMode::Full {
@@ -1148,7 +1217,7 @@ impl Wal {
         } else {
             buffer_bytes
         };
-        let nstripes = if mode == SyncMode::Full {
+        let nstripes = if mode == SyncMode::Full || one_stream {
             1
         } else {
             WAL_STRIPES
@@ -1560,8 +1629,9 @@ impl Wal {
     /// sequences, each appending one frame whose records share its sequence,
     /// so within one stripe file a data record's sequence never decreases. A
     /// decrease is a reordered, spliced or foreign log — `Corruption`, not
-    /// history. Stripes are checked separately because a commit picks its
-    /// stripe by thread: order across them is not meaningful, as for any
+    /// history. Stripes are checked separately: a managed database writes
+    /// one, but a segment that has more (written before it did) picked a
+    /// stripe by thread, and order across them is not meaningful, as for any
     /// replay. Control records carry no data sequence and are outside the
     /// assertion.
     pub fn replay_checked<F>(
@@ -2911,6 +2981,7 @@ mod tests {
             Duration::ZERO,
             SegmentId::per_cf(0),
             0,
+            false,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Err(std::io::Error::other("injected parent sync failure").into())
@@ -2936,6 +3007,7 @@ mod tests {
                 Duration::ZERO,
                 SegmentId::per_cf(0),
                 0,
+                false,
                 |_| {
                     calls.fetch_add(1, Ordering::Relaxed);
                     Ok(())

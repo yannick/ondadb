@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ondadb::format::{CAP_MANAGED_MODE, CAP_MANIFEST_EDITS, CAP_RANGE_DELETES};
-use ondadb::{ColumnFamily, ColumnFamilyConfig, IsolationLevel, Options, DB};
+use ondadb::{ColumnFamily, ColumnFamilyConfig, IsolationLevel, Options, SyncMode, DB};
 
 fn options(path: &str, unified: bool) -> Options {
     let mut opts = Options::new(path);
@@ -83,16 +83,211 @@ fn flush(db: &DB, cf: &Arc<ColumnFamily>, unified: bool) {
     }
 }
 
-/// End the process as a crash would: the WAL is synced, then nothing more
-/// reaches the disk — not the final flush, not a catalog write.
-fn crash(db: DB) {
-    db.sync_wal().unwrap();
-    db.fail_stop_for_tests("simulated crash");
-    drop(db);
-}
-
 fn path_of(dir: &tempfile::TempDir) -> String {
     dir.path().to_str().unwrap().to_string()
+}
+
+// ----- crashing ------------------------------------------------------------
+//
+// A handle that is dropped closes: it flushes, and rewrites the catalog
+// snapshot — exactly what a crash never gets to do. (And the `LOCK` file
+// rules out forgetting the handle and reopening in the same process.) So a
+// crash here is a child process that runs one scenario and exits with the
+// database open: no `close`, no `Drop`, and nothing a user-space buffer still
+// held. What reaches the next open is what the WAL files, the tables and the
+// catalog said at that instant.
+
+const CRASH_DIR_ENV: &str = "ONDA_MANAGED_CRASH_DIR";
+const CRASH_SCENARIO_ENV: &str = "ONDA_MANAGED_CRASH_SCENARIO";
+
+/// Die with `db` open.
+fn die(db: DB) -> ! {
+    let _db = db;
+    std::process::exit(0)
+}
+
+/// Options whose WAL keeps every frame in a user-space buffer until
+/// something syncs it: the buffer is far larger than a test writes, and the
+/// background tick that would hand it to the OS is an hour away. A frame
+/// appended after the last sync dies with the process, deterministically —
+/// the nearest a test gets to a power loss taking an unsynced tail.
+fn buffered_options(path: &str, unified: bool) -> Options {
+    let mut opts = options(path, unified);
+    opts.wal_write_buffer_size = 1 << 20;
+    opts.unified_memtable_sync_mode = SyncMode::None;
+    opts.unified_memtable_sync_interval = Duration::from_secs(3600);
+    opts
+}
+
+fn buffered_cf_config() -> ColumnFamilyConfig {
+    ColumnFamilyConfig {
+        sync_mode: SyncMode::None,
+        sync_interval: Duration::from_secs(3600),
+        ..ColumnFamilyConfig::default()
+    }
+}
+
+/// A fresh managed database on a buffered WAL, commits 1..=5 synced.
+fn create_buffered(path: &str, unified: bool, edit_log: bool) -> (DB, Arc<ColumnFamily>) {
+    let db = DB::open(buffered_options(path, unified)).unwrap();
+    if edit_log {
+        db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+    }
+    let cf = db.create_column_family("c", buffered_cf_config()).unwrap();
+    for seq in 1..=5u64 {
+        put_at(&db, &cf, &[b'k', seq as u8], &[seq as u8], seq);
+    }
+    db.sync_wal().unwrap();
+    (db, cf)
+}
+
+fn reopen_buffered(path: &str, unified: bool) -> (DB, Arc<ColumnFamily>) {
+    let db = DB::open(buffered_options(path, unified)).unwrap();
+    let cf = db.get_column_family("c").unwrap();
+    (db, cf)
+}
+
+/// Not a test: the child half of every crash below. A no-op unless the
+/// environment names a scenario.
+#[test]
+fn managed_crash_helper() {
+    let (Ok(path), Ok(scenario)) = (
+        std::env::var(CRASH_DIR_ENV),
+        std::env::var(CRASH_SCENARIO_ENV),
+    ) else {
+        return;
+    };
+    let mut parts = scenario.split(':');
+    let name = parts.next().unwrap();
+    let unified = parts.next() == Some("unified");
+    let edit_log = parts.next() == Some("edits");
+    let create_logged = || {
+        let (db, cf) = create(&path, unified);
+        if edit_log {
+            db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+        }
+        (db, cf)
+    };
+    let reopen = || {
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        (db, cf)
+    };
+    match name {
+        // A floor, raised and returned from.
+        "floor" => {
+            let (db, cf) = create_logged();
+            put_at(&db, &cf, b"k", b"v1", 10);
+            put_at(&db, &cf, b"k", b"v2", 20);
+            db.set_discard_seq(15).unwrap();
+            die(db)
+        }
+        // Commits and nothing else: no catalog write follows the family's
+        // creation, so the catalog knows no sequence at all.
+        "wal_only" => {
+            let (db, cf) = create_logged();
+            put_at(&db, &cf, b"a", b"1", 3);
+            put_at(&db, &cf, b"b", b"2", 7);
+            die(db)
+        }
+        // One commit flushed into a table, the rest only in the log.
+        "replay" => {
+            let (db, cf) = create_logged();
+            put_at(&db, &cf, b"k", b"v1", 3);
+            let mut t = db.begin();
+            t.put(&cf, b"k", b"v2", Duration::ZERO).unwrap();
+            t.put(&cf, b"twin", b"t", Duration::ZERO).unwrap();
+            t.commit_at(7).unwrap();
+            flush(&db, &cf, unified);
+            delete_at(&db, &cf, b"twin", 12);
+            put_at(&db, &cf, b"k", b"v3", 4_000);
+            die(db)
+        }
+        // A second life that crashes too.
+        "replay_again" => {
+            let (db, cf) = reopen();
+            assert_eq!(db.visible_seq(), 4_000);
+            assert_eq!(kind(db.begin().commit_at(4_000)), "sequence_rejected");
+            put_at(&db, &cf, b"marker", &[0], 4_001);
+            die(db)
+        }
+        "families" => {
+            let db = open(&path, true);
+            let a = db
+                .create_column_family("a", ColumnFamilyConfig::default())
+                .unwrap();
+            let b = db
+                .create_column_family("b", ColumnFamilyConfig::default())
+                .unwrap();
+            let mut t = db.begin();
+            t.put(&a, b"k", b"in a", Duration::ZERO).unwrap();
+            t.put(&b, b"k", b"in b", Duration::ZERO).unwrap();
+            t.commit_at(9).unwrap();
+            die(db)
+        }
+        // An empty commit the catalog went on to record.
+        "empty_recorded" => {
+            let (db, cf) = create_logged();
+            put_at(&db, &cf, b"k", b"v", 5);
+            db.begin().commit_at(9).unwrap();
+            db.set_discard_seq(9).unwrap();
+            die(db)
+        }
+        // An empty commit with no catalog write behind it.
+        "empty_lost" => {
+            let (db, cf) = reopen();
+            put_at(&db, &cf, b"k", b"w", 10);
+            db.begin().commit_at(15).unwrap();
+            assert_eq!(db.visible_seq(), 15);
+            die(db)
+        }
+        // Two commits still in the WAL's buffer when a catalog snapshot is
+        // written (a capability enable rewrites it).
+        "buffered_snapshot" => {
+            let (db, cf) = create_buffered(&path, unified, edit_log);
+            put_at(&db, &cf, b"k6", b"6", 6);
+            put_at(&db, &cf, b"k7", b"7", 7);
+            db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+            die(db)
+        }
+        // The same two, when the floor's edit records how far admission got.
+        "buffered_floor" => {
+            let (db, cf) = create_buffered(&path, unified, edit_log);
+            put_at(&db, &cf, b"k6", b"6", 6);
+            put_at(&db, &cf, b"k7", b"7", 7);
+            db.set_discard_seq(3).unwrap();
+            die(db)
+        }
+        // A buffered commit, then a catalog write that has no reason to sync
+        // the WAL (a new family): the commit is lost, and the catalog must
+        // not have said otherwise.
+        "buffered_tail" => {
+            let (db, cf) = create_buffered(&path, unified, edit_log);
+            put_at(&db, &cf, b"k6", b"6", 6);
+            db.create_column_family("other", buffered_cf_config())
+                .unwrap();
+            die(db)
+        }
+        other => panic!("unknown crash scenario {other}"),
+    }
+}
+
+/// Run `scenario` against `path` in a child that dies with the database open.
+fn run_crash(path: &str, scenario: &str, unified: bool, edit_log: bool) {
+    let layout = if unified { "unified" } else { "per_cf" };
+    let catalog = if edit_log { "edits" } else { "snapshot" };
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["managed_crash_helper", "--exact", "--nocapture"])
+        .env(CRASH_DIR_ENV, path)
+        .env(CRASH_SCENARIO_ENV, format!("{scenario}:{layout}:{catalog}"))
+        .status()
+        .expect("spawn the crash helper");
+    assert!(status.success(), "crash helper child failed: {scenario}");
+}
+
+/// What the catalog on disk says, snapshot and edit log together.
+fn catalog(path: &str) -> ondadb::manifest::Manifest {
+    ondadb::manifest_edit::recover_catalog(path).unwrap()
 }
 
 // ----- admission -----------------------------------------------------------
@@ -470,27 +665,114 @@ fn the_floor_is_monotonic_and_enforced_on_reads() {
     db.close().unwrap();
 }
 
+/// A reader that got its pin keeps its history: however `set_discard_seq`
+/// and a read at a sequence interleave, the floor never ends up above a
+/// reader that is still live. (The floor's catalog write takes milliseconds;
+/// a reader registering during it used to slip in below the new floor.)
+#[test]
+fn the_floor_never_passes_a_reader_that_got_in() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const TOP: u64 = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = create(&path_of(&dir), true);
+    db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+    for seq in 1..=TOP {
+        put_at(&db, &cf, b"k", &seq.to_be_bytes(), seq);
+    }
+    let db = Arc::new(db);
+    let done = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let (db, done) = (db.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut held = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    let seq = db.discard_seq().unwrap();
+                    let reader = match db.snapshot_at(seq) {
+                        Ok(reader) => reader,
+                        // The floor moved between the two calls.
+                        Err(e) => {
+                            assert_eq!(e.kind(), "history_discarded", "{e}");
+                            continue;
+                        }
+                    };
+                    held += 1;
+                    // Held across a few catalog writes' worth of time: a
+                    // floor that got past this pin shows up while it is live.
+                    let until = std::time::Instant::now() + Duration::from_millis(2);
+                    while std::time::Instant::now() < until {
+                        let floor = db.discard_seq().unwrap();
+                        assert!(
+                            floor <= seq,
+                            "the floor moved to {floor} past a live reader at {seq}"
+                        );
+                        std::thread::yield_now();
+                    }
+                    drop(reader);
+                    // Leave the registry empty for as long as it was held, or
+                    // the floor would never find room to move at all.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                held
+            })
+        })
+        .collect();
+    // One step at a time, retried until it goes through: a reader at the
+    // floor refuses the step above it, and a fixed number of attempts could
+    // all land while one is held.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let mut raised = 0u64;
+    while raised < TOP && std::time::Instant::now() < deadline {
+        match db.set_discard_seq(raised + 1) {
+            Ok(()) => raised += 1,
+            // A reader holds the sequence below.
+            Err(e) => assert_eq!(e.kind(), "sequence_rejected", "{e}"),
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let held: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+    assert!(held > 0, "no reader ever got in");
+    assert_eq!(raised, TOP, "the floor stopped moving");
+    Arc::try_unwrap(db).ok().unwrap().close().unwrap();
+}
+
 /// The floor is durable the moment `set_discard_seq` returns, through either
-/// catalog path — the full manifest rewrite and the edit log.
+/// catalog path — the full manifest rewrite and the edit log — and the
+/// catalog that carries it names a last commit the directory really holds.
 #[test]
 fn the_floor_survives_a_crash_and_a_clean_close() {
     for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
-        {
-            let (db, cf) = create(&path, unified);
-            if edit_log {
-                db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
-            }
-            put_at(&db, &cf, b"k", b"v1", 10);
-            put_at(&db, &cf, b"k", b"v2", 20);
-            db.set_discard_seq(15).unwrap();
-            crash(db);
+        let label = format!("unified={unified} edit_log={edit_log}");
+        run_crash(&path, "floor", unified, edit_log);
+        let on_disk = catalog(&path);
+        assert_eq!(on_disk.discard_seq, 15, "{label}");
+        assert_eq!(on_disk.last_managed_commit, 20, "{label}");
+        if edit_log {
+            // Nothing rewrote the snapshot after the edit: the floor is
+            // there only as op 15 in the live log, and recovery replays it.
+            let log = std::fs::read(ondadb::manifest_edit::edit_log_path(&path)).unwrap();
+            let (records, _) = ondadb::manifest_edit::decode_records(&log).unwrap();
+            let floors: Vec<_> = records
+                .iter()
+                .flat_map(|r| r.edit.ops.iter())
+                .filter_map(|op| match op {
+                    ondadb::manifest_edit::Op::SetManagedState {
+                        discard_seq,
+                        last_managed_commit,
+                    } => Some((*discard_seq, *last_managed_commit)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(floors, vec![(Some(15), Some(20))], "{label}");
+            let snapshot =
+                ondadb::manifest::Manifest::load(format!("{path}/MANIFEST")).unwrap();
+            assert_eq!(snapshot.discard_seq, 0, "{label}: the snapshot predates it");
         }
         {
             let db = open(&path, unified);
             let cf = db.get_column_family("c").unwrap();
-            let label = format!("unified={unified} edit_log={edit_log}");
             assert_eq!(db.discard_seq(), Some(15), "{label}: after a crash");
             assert_eq!(db.visible_seq(), 20, "{label}");
             assert_eq!(
@@ -644,74 +926,192 @@ fn an_expired_version_above_the_floor_keeps_masking() {
 
 /// Replay re-admits every commit at the sequence the WAL recorded for it:
 /// nothing is renumbered, the gaps stay gaps, and admission resumes above the
-/// last one that survived.
+/// last one that survived — through a second crash with no clean close
+/// between the two.
 #[test]
 fn replay_readmits_at_the_recorded_sequences() {
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
-        {
-            let (db, cf) = create(&path, unified);
-            put_at(&db, &cf, b"k", b"v1", 3);
-            let mut t = db.begin();
-            t.put(&cf, b"k", b"v2", Duration::ZERO).unwrap();
-            t.put(&cf, b"twin", b"t", Duration::ZERO).unwrap();
-            t.commit_at(7).unwrap();
-            // One commit flushed, the rest only in the log.
-            flush(&db, &cf, unified);
-            delete_at(&db, &cf, b"twin", 12);
-            put_at(&db, &cf, b"k", b"v3", 4_000);
-            crash(db);
-        }
-        for round in 0..2 {
-            let db = open(&path, unified);
-            let cf = db.get_column_family("c").unwrap();
-            let label = format!("unified={unified} round={round}");
-            assert_eq!(db.visible_seq(), 4_000 + round, "{label}");
-            for (seq, want) in [
-                (2, None),
-                (3, Some(&b"v1"[..])),
-                (6, Some(&b"v1"[..])),
-                (7, Some(&b"v2"[..])),
-                (3_999, Some(&b"v2"[..])),
-                (4_000, Some(&b"v3"[..])),
-            ] {
-                assert_eq!(
-                    at(&db, &cf, b"k", seq).as_deref(),
-                    want,
-                    "{label}: k at {seq}"
-                );
-            }
-            assert_eq!(at(&db, &cf, b"twin", 6), None, "{label}");
-            assert_eq!(
-                at(&db, &cf, b"twin", 7).as_deref(),
-                Some(&b"t"[..]),
-                "{label}"
-            );
-            assert_eq!(
-                at(&db, &cf, b"twin", 11).as_deref(),
-                Some(&b"t"[..]),
-                "{label}"
-            );
-            assert_eq!(at(&db, &cf, b"twin", 12), None, "{label}");
+        run_crash(&path, "replay", unified, false);
+        // Reopens, checks that admission resumes at 4 000, admits 4 001 and
+        // dies again.
+        run_crash(&path, "replay_again", unified, false);
 
-            // Admission resumes strictly above what survived.
-            let visible = db.visible_seq();
-            let mut t = db.begin();
-            t.put(&cf, b"k", b"stale", Duration::ZERO).unwrap();
-            assert_eq!(kind(t.commit_at(visible)), "sequence_rejected", "{label}");
-            put_at(&db, &cf, b"marker", &[round as u8], visible + 1);
-            if round == 0 {
-                crash(db);
-            } else {
-                db.close().unwrap();
-            }
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        let label = format!("unified={unified}");
+        assert_eq!(db.visible_seq(), 4_001, "{label}");
+        for (seq, want) in [
+            (2, None),
+            (3, Some(&b"v1"[..])),
+            (6, Some(&b"v1"[..])),
+            (7, Some(&b"v2"[..])),
+            (3_999, Some(&b"v2"[..])),
+            (4_000, Some(&b"v3"[..])),
+        ] {
+            assert_eq!(
+                at(&db, &cf, b"k", seq).as_deref(),
+                want,
+                "{label}: k at {seq}"
+            );
         }
+        assert_eq!(at(&db, &cf, b"twin", 6), None, "{label}");
+        assert_eq!(
+            at(&db, &cf, b"twin", 7).as_deref(),
+            Some(&b"t"[..]),
+            "{label}"
+        );
+        assert_eq!(
+            at(&db, &cf, b"twin", 11).as_deref(),
+            Some(&b"t"[..]),
+            "{label}"
+        );
+        assert_eq!(at(&db, &cf, b"twin", 12), None, "{label}");
+        assert_eq!(at(&db, &cf, b"marker", 4_000), None, "{label}");
+        assert_eq!(at(&db, &cf, b"marker", 4_001), Some(vec![0]), "{label}");
+
+        // Admission resumes strictly above what survived.
+        let mut t = db.begin();
+        t.put(&cf, b"k", b"stale", Duration::ZERO).unwrap();
+        assert_eq!(kind(t.commit_at(4_001)), "sequence_rejected", "{label}");
+        put_at(&db, &cf, b"marker", &[1], 4_002);
+        db.close().unwrap();
+
         let db = open(&path, unified);
         let cf = db.get_column_family("c").unwrap();
         assert_eq!(db.visible_seq(), 4_002);
         assert_eq!(at(&db, &cf, b"marker", 4_001), Some(vec![0]));
         assert_eq!(at(&db, &cf, b"marker", 4_002), Some(vec![1]));
+        db.close().unwrap();
+    }
+}
+
+/// With no catalog write behind them, commits come back from the WAL alone:
+/// the catalog names no sequence, and the visible one is the last frame's.
+#[test]
+fn the_visible_sequence_is_recovered_from_the_wal_alone() {
+    for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        let label = format!("unified={unified} edit_log={edit_log}");
+        run_crash(&path, "wal_only", unified, edit_log);
+        let on_disk = catalog(&path);
+        assert_eq!(on_disk.last_managed_commit, 0, "{label}");
+        assert_eq!(on_disk.global_seq, 0, "{label}");
+        assert!(
+            on_disk.cfs.iter().all(|cf| cf.sstables.is_empty()),
+            "{label}: nothing was flushed"
+        );
+
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        assert_eq!(db.visible_seq(), 7, "{label}");
+        assert_eq!(at(&db, &cf, b"a", 2), None, "{label}");
+        assert_eq!(at(&db, &cf, b"a", 3).as_deref(), Some(&b"1"[..]), "{label}");
+        assert_eq!(at(&db, &cf, b"b", 6), None, "{label}");
+        assert_eq!(at(&db, &cf, b"b", 7).as_deref(), Some(&b"2"[..]), "{label}");
+        assert_eq!(kind(db.begin().commit_at(7)), "sequence_rejected", "{label}");
+        put_at(&db, &cf, b"c", b"3", 8);
+        db.close().unwrap();
+    }
+}
+
+/// Every WAL file under `path`, at any depth.
+fn wal_files(path: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(path)];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if name.contains("wal-") && name.contains(".log") {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A managed database writes one WAL stream per segment in every sync mode.
+/// Commits are serialized, so stripes would buy nothing — and with a mode
+/// that does not sync each commit, a crash could keep a later commit in one
+/// stripe and lose an earlier one in another, a hole no reopen could tell
+/// from a sequence the sequencer skipped.
+#[test]
+fn a_managed_database_writes_one_wal_stream() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        let (db, cf) = create(&path, unified);
+        let db = Arc::new(db);
+        // A committer per thread: an allocating database would give each its
+        // own stripe.
+        for seq in 1..=8u64 {
+            let (db, cf) = (db.clone(), cf.clone());
+            std::thread::spawn(move || put_at(&db, &cf, &seq.to_be_bytes(), b"v", seq))
+                .join()
+                .unwrap();
+        }
+        flush(&db, &cf, unified);
+        put_at(&db, &cf, b"after a rotation", b"v", 9);
+        let files = wal_files(&path);
+        assert!(!files.is_empty());
+        for file in &files {
+            assert!(
+                file.extension().is_some_and(|ext| ext == "log"),
+                "unified={unified}: {} is a second stripe",
+                file.display()
+            );
+        }
+        Arc::try_unwrap(db).ok().unwrap().close().unwrap();
+    }
+}
+
+/// A segment that has more than one stripe is still replayed whole: one
+/// written before managed databases stopped striping, or by another writer
+/// of the format. Here the frames of a crashed database are moved from each
+/// segment's first stripe into its third.
+#[test]
+fn replay_reads_every_stripe_a_managed_segment_has() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        run_crash(&path, "wal_only", unified, false);
+        let header = ondadb::format::wal_segment::HEADER_LEN as u64;
+        let mut moved = 0;
+        for file in wal_files(&path) {
+            if std::fs::metadata(&file).unwrap().len() > header {
+                let stripe = format!("{}.s2", file.display());
+                std::fs::copy(&file, &stripe).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_len(header)
+                    .unwrap();
+                moved += 1;
+            }
+        }
+        assert_eq!(moved, 1, "unified={unified}: one segment held the commits");
+
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        assert_eq!(db.visible_seq(), 7, "unified={unified}");
+        assert_eq!(at(&db, &cf, b"a", 3).as_deref(), Some(&b"1"[..]));
+        assert_eq!(at(&db, &cf, b"b", 7).as_deref(), Some(&b"2"[..]));
+        db.close().unwrap();
+        // Flushed at close, and the whole segment went with it.
+        assert!(
+            wal_files(&path).iter().all(|f| !f.display().to_string().ends_with(".s2")),
+            "unified={unified}: {:?}",
+            wal_files(&path)
+        );
+        let db = open(&path, unified);
+        assert_eq!(db.visible_seq(), 7, "unified={unified}");
         db.close().unwrap();
     }
 }
@@ -722,21 +1122,7 @@ fn replay_readmits_at_the_recorded_sequences() {
 fn a_unified_commit_spans_families_at_one_sequence() {
     let dir = tempfile::tempdir().unwrap();
     let path = path_of(&dir);
-    {
-        let db = open(&path, true);
-        let a = db
-            .create_column_family("a", ColumnFamilyConfig::default())
-            .unwrap();
-        let b = db
-            .create_column_family("b", ColumnFamilyConfig::default())
-            .unwrap();
-        let mut t = db.begin();
-        t.put(&a, b"k", b"in a", Duration::ZERO).unwrap();
-        t.put(&b, b"k", b"in b", Duration::ZERO).unwrap();
-        t.commit_at(9).unwrap();
-        assert_eq!(db.visible_seq(), 9);
-        crash(db);
-    }
+    run_crash(&path, "families", true, false);
     let db = open(&path, true);
     let a = db.get_column_family("a").unwrap();
     let b = db.get_column_family("b").unwrap();
@@ -769,7 +1155,7 @@ fn a_per_family_commit_across_families_is_refused() {
     db.close().unwrap();
 }
 
-/// The catalog records how far admission got whenever it is written, so a
+/// The catalog records how far admission got when the floor moves, so a
 /// floor is never above what a reopen calls visible — even when the commit
 /// that carried the visible sequence there wrote no record. Without a catalog
 /// write, an empty commit's advance is in memory only, and its sequence may
@@ -780,16 +1166,8 @@ fn the_last_admitted_commit_rides_with_the_floor() {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
         let label = format!("unified={unified} edit_log={edit_log}");
-        {
-            let (db, cf) = create(&path, unified);
-            if edit_log {
-                db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
-            }
-            put_at(&db, &cf, b"k", b"v", 5);
-            db.begin().commit_at(9).unwrap(); // empty
-            db.set_discard_seq(9).unwrap();
-            crash(db);
-        }
+        run_crash(&path, "empty_recorded", unified, edit_log);
+        assert_eq!(catalog(&path).last_managed_commit, 9, "{label}");
         {
             let db = open(&path, unified);
             let cf = db.get_column_family("c").unwrap();
@@ -803,19 +1181,151 @@ fn the_last_admitted_commit_rides_with_the_floor() {
             let mut t = db.begin();
             t.put(&cf, b"k", b"w", Duration::ZERO).unwrap();
             assert_eq!(kind(t.commit_at(9)), "sequence_rejected", "{label}");
-            put_at(&db, &cf, b"k", b"w", 10);
-            // An empty commit with no catalog write behind it.
-            db.begin().commit_at(15).unwrap();
-            assert_eq!(db.visible_seq(), 15);
-            crash(db);
+            db.close().unwrap();
         }
+        run_crash(&path, "empty_lost", unified, edit_log);
         let db = open(&path, unified);
-        // 10 is the last commit that wrote a record. 15 survives only if a
-        // catalog write happened to follow it (the flush of what the reopen
-        // replayed runs in the background).
-        let visible = db.visible_seq();
-        assert!(visible == 10 || visible == 15, "{label}: {visible}");
+        let cf = db.get_column_family("c").unwrap();
+        // 10 is the last commit that wrote a record; nothing recorded 15.
+        assert_eq!(db.visible_seq(), 10, "{label}");
         assert_eq!(db.discard_seq(), Some(9), "{label}");
+        assert_eq!(at(&db, &cf, b"k", 10).as_deref(), Some(&b"w"[..]), "{label}");
+        // The lost empty commit's sequence is free again.
+        put_at(&db, &cf, b"k", b"x", 15);
+        db.close().unwrap();
+    }
+}
+
+// ----- what the catalog may claim ------------------------------------------
+
+/// A catalog write never records a commit whose WAL frame is not durable:
+/// before the snapshot (or the floor's edit) that carries the last admitted
+/// commit is written, every WAL stream is flushed and fsynced. Here the two
+/// newest commits sit in the WAL's user-space buffer when the catalog is
+/// written and the process dies right after; without the sync the catalog
+/// would vouch for sequence 7 over a log that ends at 5.
+#[test]
+fn the_catalog_never_names_a_commit_the_wal_does_not_hold() {
+    for scenario in ["buffered_snapshot", "buffered_floor"] {
+        for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = path_of(&dir);
+            let label = format!("{scenario} unified={unified} edit_log={edit_log}");
+            run_crash(&path, scenario, unified, edit_log);
+            assert_eq!(catalog(&path).last_managed_commit, 7, "{label}");
+            let (db, cf) = reopen_buffered(&path, unified);
+            assert_eq!(db.visible_seq(), 7, "{label}");
+            for seq in 1..=7u8 {
+                let key = if seq <= 5 {
+                    vec![b'k', seq]
+                } else {
+                    format!("k{seq}").into_bytes()
+                };
+                assert!(
+                    at(&db, &cf, &key, 7).is_some(),
+                    "{label}: the commit at {seq} is below the visible sequence and gone"
+                );
+            }
+            db.close().unwrap();
+        }
+    }
+}
+
+/// An unsynced tail is lost whole, and the catalog does not remember it: a
+/// catalog write that had no reason to sync the WAL records only what an
+/// earlier sync covered. The lost commit's sequence is admitted again.
+#[test]
+fn a_lost_wal_tail_is_not_in_the_catalog() {
+    for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        let label = format!("unified={unified} edit_log={edit_log}");
+        run_crash(&path, "buffered_tail", unified, edit_log);
+        let on_disk = catalog(&path);
+        assert!(
+            on_disk.last_managed_commit <= 5 && on_disk.global_seq <= 5,
+            "{label}: the catalog names {} / {}, and the log ends at 5",
+            on_disk.last_managed_commit,
+            on_disk.global_seq
+        );
+        let (db, cf) = reopen_buffered(&path, unified);
+        assert_eq!(db.visible_seq(), 5, "{label}");
+        assert_eq!(at(&db, &cf, b"k6", 5), None, "{label}");
+        assert!(db.get_column_family("other").is_some(), "{label}");
+        put_at(&db, &cf, b"k6", b"again", 6);
+        assert_eq!(at(&db, &cf, b"k6", 6).as_deref(), Some(&b"again"[..]));
+        db.close().unwrap();
+    }
+}
+
+/// A commit that failed after admission is skipped in this process — the
+/// next admission must exceed it — but it is not a commit: no catalog write
+/// may record its sequence, on a clean close, on a drop, or on a handle that
+/// has fail-stopped. A reopen finds the last commit that returned `Ok`.
+#[test]
+fn a_failed_commit_is_never_recorded_as_admitted() {
+    for (edit_log, ending) in [
+        (false, "close"),
+        (true, "close"),
+        (false, "drop"),
+        (true, "drop"),
+        (false, "poisoned"),
+        (true, "poisoned"),
+        (false, "resumed"),
+        (true, "resumed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        let label = format!("edit_log={edit_log} ending={ending}");
+        {
+            let (db, cf) = create(&path, true);
+            if edit_log {
+                db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+            }
+            put_at(&db, &cf, b"k", b"v5", 5);
+            // The WAL fails underneath the next commit: admitted, not applied.
+            db.close_unified_wal_for_tests();
+            let mut t = db.begin();
+            t.put(&cf, b"k", b"never", Duration::ZERO).unwrap();
+            assert_eq!(kind(t.commit_at(7)), "invalid_db", "{label}");
+            assert_eq!(db.visible_seq(), 7, "{label}: 7 is skipped");
+            assert_eq!(at(&db, &cf, b"k", 7).as_deref(), Some(&b"v5"[..]), "{label}");
+            assert_eq!(kind(db.begin().commit_at(7)), "sequence_rejected", "{label}");
+            // A floor names a commit, and neither 6 nor 7 is one.
+            assert_eq!(kind(db.set_discard_seq(7)), "sequence_rejected", "{label}");
+            assert_eq!(kind(db.set_discard_seq(6)), "sequence_rejected", "{label}");
+            db.set_discard_seq(5).unwrap();
+            assert_eq!(db.stats().managed_commits, 1, "{label}");
+            match ending {
+                "close" => db.close().unwrap(),
+                "drop" => drop(db),
+                "poisoned" => {
+                    db.fail_stop_for_tests("after the failed commit");
+                    drop(db);
+                }
+                "resumed" => {
+                    // A working WAL again: admission resumes above the skip.
+                    db.rotate_unified_for_tests();
+                    put_at(&db, &cf, b"k", b"v9", 9);
+                    db.close().unwrap();
+                }
+                other => unreachable!("{other}"),
+            }
+        }
+        let want = if ending == "resumed" { 9 } else { 5 };
+        assert_eq!(catalog(&path).last_managed_commit, want, "{label}");
+        let db = open(&path, true);
+        let cf = db.get_column_family("c").unwrap();
+        assert_eq!(db.visible_seq(), want, "{label}");
+        assert_eq!(db.discard_seq(), Some(5), "{label}");
+        assert_eq!(at(&db, &cf, b"k", 5).as_deref(), Some(&b"v5"[..]), "{label}");
+        if ending == "resumed" {
+            assert_eq!(at(&db, &cf, b"k", 7).as_deref(), Some(&b"v5"[..]), "{label}");
+            assert_eq!(at(&db, &cf, b"k", 9).as_deref(), Some(&b"v9"[..]), "{label}");
+        } else {
+            // Nothing was applied at 7, so the sequencer may use it.
+            put_at(&db, &cf, b"k", b"v7", 7);
+        }
         db.close().unwrap();
     }
 }
@@ -973,3 +1483,55 @@ fn a_copy_carries_the_mode_the_floor_and_the_sequence() {
         }
     }
 }
+
+/// A table says nothing about the floor its history was collapsed under, so
+/// a part may only bring in history this database has itself declared
+/// unreadable: every sequence in it at or below the discard floor. Anything
+/// else could answer a read between the two floors from a collapsed chain,
+/// with no `HistoryDiscarded` to say so.
+#[test]
+fn a_part_is_attached_only_below_the_floor() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    // A database whose floor is 50: `k` had two versions below it, and
+    // compaction kept the one a reader at the floor sees.
+    let part = {
+        let (db, cf) = create(&path_of(&source), false);
+        put_at(&db, &cf, b"k", b"v1", 20);
+        flush(&db, &cf, false);
+        put_at(&db, &cf, b"k", b"v2", 40);
+        flush(&db, &cf, false);
+        put_at(&db, &cf, b"other", b"o", 50);
+        flush(&db, &cf, false);
+        db.set_discard_seq(50).unwrap();
+        db.compact(&cf).unwrap();
+        assert_eq!(cf.stats().num_entries, 2, "v1 is reclaimed");
+        db.close().unwrap();
+        format!(
+            "{}/{}",
+            path_of(&source),
+            ondadb::format::cf_dir_name("c")
+        )
+    };
+
+    let (db, cf) = create(&path_of(&target), false);
+    put_at(&db, &cf, b"mine", b"m", 10);
+    put_at(&db, &cf, b"mine", b"n", 70);
+    db.set_discard_seq(10).unwrap();
+    // 30 is readable here, and the part cannot answer it: `k` was `v1` then.
+    assert_eq!(kind(db.attach_part(&cf, &part)), "managed_mode");
+    assert_eq!(at(&db, &cf, b"k", 30), None, "nothing was attached");
+    assert_eq!(at(&db, &cf, b"k", 70), None);
+    let tables: usize = cf.stats().levels.iter().map(|level| level.0).sum();
+    assert_eq!(tables, 0, "and no table is left behind");
+
+    // Past everything the part holds, a collapsed chain and a whole one read
+    // the same.
+    db.set_discard_seq(60).unwrap();
+    db.attach_part(&cf, &part).unwrap();
+    assert_eq!(at(&db, &cf, b"k", 60).as_deref(), Some(&b"v2"[..]));
+    assert_eq!(at(&db, &cf, b"other", 70).as_deref(), Some(&b"o"[..]));
+    assert_eq!(kind(db.get_at_seq(&cf, b"k", 30)), "history_discarded");
+    db.close().unwrap();
+}
+

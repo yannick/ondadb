@@ -1035,24 +1035,48 @@ impl DbInner {
     }
 
     /// Pin a snapshot at exactly `seq`, a sequence the caller chose (managed
-    /// mode's historical readers).
+    /// mode's historical readers), unless `floor()` is above it: `Err` with
+    /// that floor, and nothing registered.
     ///
     /// Unlike [`acquire_visible_snapshot`](Self::acquire_visible_snapshot)
-    /// this cannot read and register in one step, because `seq` is not the
-    /// watermark. What closes the window instead is the discard floor: the
-    /// caller validates `seq` against it, registers here, and validates
-    /// **again** (`managed::DbInner::pin_at`). Compaction's floor in managed
-    /// mode is `min(discard floor, oldest pin)`, read in that order
-    /// ([`retention_floor`](Self::retention_floor)), so a floor that passed
-    /// `seq` is caught by the second check and one that did not cannot let
-    /// compaction collect what this pin reads.
-    pub(crate) fn acquire_snapshot_at(&self, seq: u64) {
-        *self.snapshots.lock().entry(seq).or_insert(0) += 1;
+    /// this cannot read the watermark and register in one step, because
+    /// `seq` is not the watermark. What it reads under the registry lock
+    /// instead is the discard floor readers are held to, which
+    /// `set_discard_seq` raises under this same lock and only when no pin
+    /// is below ([`unless_pinned_below`](Self::unless_pinned_below)). So of
+    /// a reader and a floor that cross, exactly one is refused, and
+    /// compaction's floor — `min(discard floor, oldest pin)`
+    /// ([`retention_floor`](Self::retention_floor)) — never has a pin
+    /// below its discard half.
+    pub(crate) fn acquire_snapshot_at(
+        &self,
+        seq: u64,
+        floor: impl FnOnce() -> u64,
+    ) -> std::result::Result<(), u64> {
+        let mut s = self.snapshots.lock();
+        let floor = floor();
+        if seq < floor {
+            return Err(floor);
+        }
+        *s.entry(seq).or_insert(0) += 1;
+        Ok(())
     }
 
-    /// The lowest registered pin below `seq`, if any.
-    pub(crate) fn snapshot_below(&self, seq: u64) -> Option<u64> {
-        self.snapshots.lock().keys().next().copied().filter(|&s| s < seq)
+    /// Run `raise` unless a pin below `seq` is registered, in one critical
+    /// section of the registry; `Err` with the lowest such pin otherwise.
+    pub(crate) fn unless_pinned_below(
+        &self,
+        seq: u64,
+        raise: impl FnOnce(),
+    ) -> std::result::Result<(), u64> {
+        let s = self.snapshots.lock();
+        match s.keys().next().copied().filter(|&pin| pin < seq) {
+            Some(pin) => Err(pin),
+            None => {
+                raise();
+                Ok(())
+            }
+        }
     }
 
     /// The id the next allocated file will get, without allocating it: every
@@ -1357,6 +1381,12 @@ impl DbInner {
         if self.opts.read_only {
             return Ok(());
         }
+        // A managed catalog names the last commit, and may only name a
+        // durable one: the WAL is synced here, before `manifest_mu`, and the
+        // snapshot records what that sync covered. Best effort — a sync that
+        // fails has fail-stopped the database, and the snapshot below then
+        // repeats the last value that was true (a close still persists).
+        let _ = self.sync_admitted();
         // Serialize the whole rebuild+write so concurrent callers (flush workers,
         // the compaction worker, CF create/drop) can never race on the temp file
         // or publish an inconsistent manifest.
@@ -1723,12 +1753,13 @@ impl DbInner {
         let edits_enabled =
             self.caps_durable.load(Ordering::SeqCst) & crate::format::CAP_MANIFEST_EDITS != 0;
         let cfs = self.cfs.read();
-        // One reading for both sequence fields. The staged floor is read
-        // first: it never exceeds the visible sequence it was validated
-        // against, and the visible sequence only rises.
+        // In managed mode both sequence fields are the last **durable**
+        // commit, not the visible sequence: a reopen starts from what the
+        // catalog says, and what is visible here may still be a frame in a
+        // WAL buffer, or the skipped sequence of a commit that failed.
         let caps_durable = self.caps_durable.load(Ordering::SeqCst);
-        let (discard_seq, managed) = self.managed.catalog_state(caps_durable);
-        let visible = self.visible_seq();
+        let managed = self.managed.catalog_state(caps_durable);
+        let visible = managed.map_or_else(|| self.visible_seq(), |(_, commit)| commit);
         let mut m = Manifest {
             next_file_id: self.next_file_id.load(Ordering::SeqCst),
             global_seq: visible,
@@ -1745,11 +1776,11 @@ impl DbInner {
             applied_through: st.applied_through,
             next_edit_id: st.next_edit_id,
             wal_floor: self.wal_floor.load(Ordering::SeqCst),
-            // Managed mode's floor and the visible sequence it is at or
+            // Managed mode's floor and the durable commit it is at or
             // below, on every catalog write (a copy included: they describe
             // the data's history). Both 0, and no section, otherwise.
-            discard_seq,
-            last_managed_commit: if managed { visible } else { 0 },
+            discard_seq: managed.map_or(0, |(discard, _)| discard),
+            last_managed_commit: managed.map_or(0, |(_, commit)| commit),
         };
         for cf in cfs.values() {
             m.cfs.push(CfManifest {
@@ -2724,6 +2755,7 @@ fn build_db_inner(
         sst_sync_follows_wal: opts.sst_sync_follows_wal,
         unified_sync_mode: opts.unified_memtable_sync_mode,
         table_syncs: Arc::default(),
+        one_wal_stream: opts.managed_mode,
         block_reads: Arc::new(crate::util::Semaphore::new(opts.max_concurrent_block_reads)),
         caps: caps.clone(),
         clock: clock.clone(),
@@ -2798,6 +2830,7 @@ fn build_db_inner(
             format == crate::format::FormatProfile::Epoch1
                 && manifest.caps & crate::format::CAP_MANAGED_MODE != 0,
             manifest.discard_seq,
+            manifest.last_managed_commit,
         ),
         read_lease: Mutex::new(read_lease),
         local_cache,
@@ -4038,6 +4071,11 @@ impl DB {
     /// [`poisoned`](Self::poisoned)).
     pub fn sync_wal(&self) -> Result<()> {
         self.inner.poison.check()?;
+        // A managed database's sync point is the same sync, and it also
+        // lets the next catalog write name the commits it covered.
+        if self.inner.managed() {
+            return self.inner.sync_admitted().map(|_| ());
+        }
         if let Some(u) = &self.inner.unified {
             u.sync_wal()?;
         }

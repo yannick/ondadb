@@ -449,6 +449,16 @@ impl DB {
     /// way it is copied in under fresh file ids (so the block cache, keyed by id,
     /// can never collide with an evicted file's blocks).
     ///
+    /// On a **managed-sequence** database every table must lie at or below
+    /// the discard floor as well ([`ManagedMode`](OndaError::ManagedMode)
+    /// otherwise). A table does not say which floor its history was
+    /// collapsed under: a part detached or frozen where the floor was 50
+    /// holds one version of a key that had two below 50, and attached under
+    /// a floor of 10 it would answer a read at 30 from that collapsed chain,
+    /// with no `HistoryDiscarded` to say so. At or below this database's own
+    /// floor there is nothing left to tell apart — every read is at or above
+    /// it and sees each key's newest version, which any collapse keeps.
+    ///
     /// Validation and copy happen for the whole directory before anything is
     /// installed: if any file is rejected, no partial state is published and the
     /// copies made so far are cleaned up.
@@ -476,6 +486,12 @@ impl DB {
         }
 
         let visible = self.inner.visible_seq();
+        // Read once: the floor only rises, so a table at or below this
+        // reading stays at or below the floor.
+        let discard_floor = self
+            .inner
+            .managed()
+            .then(|| self.inner.managed.discard_seq());
         let default_storage = cf.tiers().storage_for(None);
         // (handle, at_bottom). Built and validated before anything is installed.
         let mut staged: Vec<(Arc<SstHandle>, bool)> = Vec::new();
@@ -518,6 +534,14 @@ impl DB {
                         "attach rejected: table max_seq {top_seq} exceeds visible sequence \
                          {visible} (foreign lineage; cross-database attach is not yet \
                          supported)"
+                    )));
+                }
+                if let Some(floor) = discard_floor.filter(|&floor| reader.max_seq() > floor) {
+                    return Err(OndaError::ManagedMode(format!(
+                        "attach rejected: table max_seq {} is above the discard floor \
+                         {floor}, and a part's history may have been collapsed under \
+                         another floor; raise the floor past the part first",
+                        reader.max_seq()
                     )));
                 }
 
@@ -644,7 +668,7 @@ impl DB {
         // a managed database's sequences come from one sequencer only.
         self.inner.refuse_if_managed(
             "DB::attach_part_by_ref (it adopts the part's sequence lineage)",
-            "attach a copy with DB::attach_part, whose sequences must already be visible",
+            "attach a copy with DB::attach_part, once the discard floor has passed its sequences",
         )?;
         let _parts_op = self.inner.begin_parts_op();
         let is_shared = self
@@ -912,9 +936,10 @@ impl DB {
             .inner
             .caps_durable
             .load(std::sync::atomic::Ordering::SeqCst);
-        // The floor before the visible sequence it is at or below.
-        let (discard_seq, managed) = self.inner.managed.catalog_state(caps);
-        let visible = self.inner.visible_seq();
+        // A managed slice names the last durable commit, as every catalog
+        // of that database does (`write_snapshot`); the floor is read first.
+        let managed = self.inner.managed.catalog_state(caps);
+        let visible = managed.map_or_else(|| self.inner.visible_seq(), |(_, commit)| commit);
         let manifest = Manifest {
             next_file_id: max_id + 1,
             global_seq: visible,
@@ -928,8 +953,8 @@ impl DB {
             // A managed database's slice is a managed database: its tables
             // hold sequences only that sequencer assigned, and the floor says
             // which of them are still whole.
-            discard_seq,
-            last_managed_commit: if managed { visible } else { 0 },
+            discard_seq: managed.map_or(0, |(discard, _)| discard),
+            last_managed_commit: managed.map_or(0, |(_, commit)| commit),
             // A frozen slice is a standalone database with no shared tiers;
             // it mints its own nonce if it ever configures one.
             instance_nonce: None,

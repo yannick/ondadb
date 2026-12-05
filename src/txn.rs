@@ -1846,29 +1846,67 @@ impl Txn {
         Ok(())
     }
 
-    /// Refuse a managed commit whose read sequence predates what the span
+    /// Validate a managed commit whose read sequence predates what the span
     /// index records.
     ///
     /// The index is pruned at the oldest live snapshot and starts empty at
     /// every open, which is enough for a transaction that began at the
     /// visible sequence: everything it could conflict with committed while
     /// its pin held the index. A transaction begun at a *historical* sequence
-    /// ([`DB::begin_at`](crate::DB::begin_at)) can read below that record, and
-    /// then neither span check above can tell whether a range delete landed
-    /// in between. Conservative in the one safe direction, as the overflow
-    /// watermark is. Nothing to check until CAP_RANGE_DELETES.
-    fn check_span_horizon(&self) -> Result<()> {
+    /// ([`DB::begin_at`](crate::DB::begin_at)) can read below that record —
+    /// after a restart every transaction a sequencer replays does — and then
+    /// neither span check above has seen the range deletes in between.
+    ///
+    /// The tree has. A range delete above this transaction's read sequence
+    /// is above its pin, hence above the retention floor, and compaction has
+    /// dropped none of it: so each **point** key is checked against the
+    /// tombstones themselves ([`ColumnFamily::peek_range_seq`]), exactly as
+    /// `peek_seq` checks it against point versions. What the tree cannot
+    /// answer cheaply is the question a **range delete** of this transaction
+    /// asks — did anything in the span change — so that one still conflicts,
+    /// conservative in the one safe direction, as the overflow watermark is.
+    /// Nothing to check until CAP_RANGE_DELETES.
+    fn check_span_horizon(&self, prepared: &PreparedCommit) -> Result<()> {
         let Some(index) = self.db.span_index() else {
             return Ok(());
         };
         let horizon = index.horizon();
-        if self.read_seq < horizon {
-            return Err(OndaError::Conflict(format!(
-                "this transaction reads at sequence {}, below {horizon}, where the \
-                 committed-span index no longer records what changed, so a range delete \
-                 in between cannot be ruled out; retry from a newer read sequence",
-                self.read_seq
-            )));
+        if self.read_seq >= horizon {
+            return Ok(());
+        }
+        let covered = |cf: &Arc<ColumnFamily>, key: &[u8]| -> Result<Option<u64>> {
+            Ok(cf.peek_range_seq(key)?.filter(|&seq| seq > self.read_seq))
+        };
+        for &i in &prepared.order {
+            let w = &self.writes[i];
+            if w.is_range() {
+                return Err(OndaError::Conflict(format!(
+                    "this transaction reads at sequence {}, below {horizon}, where the \
+                     committed-span index no longer records what changed, so a write inside \
+                     its range delete cannot be ruled out; retry from a newer read sequence",
+                    self.read_seq
+                )));
+            }
+            let key = buf_slice(&self.buf, w.key);
+            if let Some(seq) = covered(&w.cf, key)? {
+                return Err(OndaError::Conflict(format!(
+                    "write to key {key:?} is covered by a range delete committed at \
+                     sequence {seq}, after this transaction's snapshot"
+                )));
+            }
+        }
+        if self.isolation == IsolationLevel::Serializable {
+            for (id, key) in &self.read_set {
+                let Some(cf) = self.read_cfs.get(id) else {
+                    continue;
+                };
+                if let Some(seq) = covered(cf, key)? {
+                    return Err(OndaError::Conflict(format!(
+                        "read of key {key:?} is covered by a range delete committed at \
+                         sequence {seq}, after this transaction's snapshot"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -2097,15 +2135,21 @@ impl Txn {
     ///
     /// An **empty** transaction consumes its sequence — the visible sequence
     /// advances to `seq` with nothing written. That advance is in memory
-    /// until the catalog is next written (which records the visible sequence
-    /// of that moment): after a crash the visible sequence is at least the
+    /// until the catalog is next written after a WAL sync (a
+    /// [`set_discard_seq`](crate::DB::set_discard_seq), a
+    /// [`sync_wal`](crate::DB::sync_wal) followed by any catalog write, a
+    /// close): after a crash the visible sequence is at least the
     /// last commit that wrote a record, and a lost empty commit's `seq` may
     /// be admitted again.
     ///
     /// The transaction is finished whatever the outcome, exactly as
     /// [`commit`](Self::commit) leaves it. After a failure *past* admission
-    /// (a WAL error, which also fail-stops the database) `seq` is skipped:
-    /// the next commit must still exceed it.
+    /// (a WAL error) `seq` is skipped in this process — the next commit must
+    /// still exceed it — but it is not a commit: the catalog never records
+    /// it, [`set_discard_seq`](crate::DB::set_discard_seq) refuses a floor
+    /// above the last commit that succeeded, and a reopen recovers a visible
+    /// sequence below `seq` unless the failed commit's frame had reached
+    /// the log.
     ///
     /// Refused with:
     ///
@@ -2227,6 +2271,7 @@ impl Txn {
                     return Err(error);
                 }
                 db.observe_seq(seq);
+                db.managed.note_committed(seq);
                 db.note_thread_commit(seq);
                 drop(guard);
             }
@@ -2322,7 +2367,7 @@ impl Txn {
             }
         }
         if managed.is_some() {
-            if let Err(error) = self.check_span_horizon() {
+            if let Err(error) = self.check_span_horizon(&prepared) {
                 self.release();
                 return Err(error);
             }
@@ -2361,6 +2406,12 @@ impl Txn {
             drop(_guard);
             self.release();
             return Err(error);
+        }
+        // The commit is applied: only now is its sequence one the catalog may
+        // record. A failure above left it skipped — published, so the next
+        // admission exceeds it, and never named as a commit.
+        if let Some(seq) = managed {
+            self.db.managed.note_committed(seq);
         }
         // Markers go in only after full installation, and still under
         // `commit_mu`, so a concurrent range writer either sees this commit or

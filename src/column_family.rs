@@ -245,6 +245,9 @@ pub(crate) struct CfCtx {
     /// DB-wide counter of tables synced by a flush or compaction (see
     /// [`crate::DB::table_sync_count`]).
     pub table_syncs: Arc<std::sync::atomic::AtomicU64>,
+    /// One stripe per WAL segment whatever the sync mode: set for a
+    /// managed-sequence database (see [`Wal::open_ordered`]).
+    pub one_wal_stream: bool,
     /// The database-wide bound on parallel data-block reads of batched point
     /// reads ([`Options::max_concurrent_block_reads`](crate::Options::max_concurrent_block_reads)).
     pub block_reads: Arc<crate::util::Semaphore>,
@@ -750,6 +753,9 @@ pub struct ColumnFamily {
     cmp: ComparatorRef,
 
     state: RwLock<CfState>,
+    /// Closed WAL segments [`sync_every_segment`](Self::sync_every_segment)
+    /// has already fsynced.
+    closed_syncs: wal::ClosedSegmentSyncs,
     rot: Mutex<RotState>,
     cond: Condvar,
 
@@ -947,12 +953,13 @@ impl ColumnFamily {
         let wal = if ctx.read_only {
             None
         } else {
-            let w = Wal::open_buffered(
+            let w = Wal::open_ordered(
                 &wal0,
                 opts.sync_mode,
                 opts.sync_interval,
                 crate::wal::SegmentId::per_cf(0),
                 ctx.wal_write_buffer_size,
+                ctx.one_wal_stream,
             )?;
             w.set_poison(ctx.poison.clone());
             w.set_sync_counter(ctx.wal_syncs.clone());
@@ -975,6 +982,7 @@ impl ColumnFamily {
                 imm: Vec::new(),
                 levels: vec![Vec::new()],
             }),
+            closed_syncs: wal::ClosedSegmentSyncs::default(),
             rot: Mutex::new(RotState {
                 active_writers: 0,
                 rotating: false,
@@ -1138,12 +1146,13 @@ impl ColumnFamily {
             (None, replay_paths)
         } else {
             let p = format!("{dir}/wal-{next_gen}.log");
-            let w = Wal::open_buffered(
+            let w = Wal::open_ordered(
                 &p,
                 opts.sync_mode,
                 opts.sync_interval,
                 crate::wal::SegmentId::per_cf(next_gen),
                 ctx.wal_write_buffer_size,
+                ctx.one_wal_stream,
             )?;
             w.set_poison(ctx.poison.clone());
             w.set_sync_counter(ctx.wal_syncs.clone());
@@ -1170,6 +1179,7 @@ impl ColumnFamily {
                 imm: Vec::new(),
                 levels,
             }),
+            closed_syncs: wal::ClosedSegmentSyncs::default(),
             rot: Mutex::new(RotState {
                 active_writers: 0,
                 rotating: false,
@@ -1479,12 +1489,13 @@ impl ColumnFamily {
             let opened = crate::util::fault::check(crate::util::fault::Call::WalOpen)
                 .map_err(OndaError::from)
                 .and_then(|()| {
-                    Wal::open_buffered(
+                    Wal::open_ordered(
                         &new_path,
                         self.opts.sync_mode,
                         self.opts.sync_interval,
                         crate::wal::SegmentId::per_cf(new_gen),
                         self.ctx.wal_write_buffer_size,
+                        self.ctx.one_wal_stream,
                     )
                 });
             match opened {
@@ -3025,6 +3036,17 @@ impl ColumnFamily {
         Ok(best)
     }
 
+    /// The newest range delete covering `user_key`, at any sequence: what
+    /// [`peek_seq`](Self::peek_seq) is for point versions, for the
+    /// tombstones it cannot see. A commit that can no longer be validated
+    /// against the committed-span index asks the tree instead
+    /// (`Txn::check_span_horizon`). `None`, and free, for a family that
+    /// holds no range tombstone.
+    pub(crate) fn peek_range_seq(&self, user_key: &[u8]) -> Result<Option<u64>> {
+        let sources = self.point_read_sources(user_key);
+        self.covering_range_seq(&sources, user_key, u64::MAX)
+    }
+
     /// Does `[meta.min_key, meta.max_key]` overlap the declared key bounds?
     fn sst_in_bounds(
         th: &SstHandle,
@@ -3359,6 +3381,34 @@ impl ColumnFamily {
             }
         }
         out
+    }
+
+    /// Make every frame appended to this family's WAL durable: the active
+    /// segment through its handle, and every closed segment that still backs
+    /// an unflushed memtable by path. The per-family twin of
+    /// [`UnifiedStore::sync_every_segment`](crate::unified::UnifiedStore::sync_every_segment),
+    /// with the same reading of the set under `rot`.
+    pub(crate) fn sync_every_segment(&self) -> Result<()> {
+        let (wal, active, mut closed) = {
+            let _rot = self.rot.lock();
+            let s = self.state.read();
+            let active = self.wal_path(s.wal_gen);
+            let closed: Vec<String> = s
+                .imm
+                .iter()
+                .flat_map(|imm| imm.wal_paths.iter())
+                .chain(s.pending_wals.iter())
+                .filter(|path| **path != active)
+                .cloned()
+                .collect();
+            (s.wal.clone(), active, closed)
+        };
+        match wal.map(|w| w.sync()) {
+            Some(Ok(())) => {}
+            Some(Err(OndaError::InvalidDb(_))) | None => closed.push(active),
+            Some(Err(e)) => return Err(e),
+        }
+        self.closed_syncs.sync(&closed)
     }
 
     /// fsync this CF's active WAL (no-op when read-only / WAL-less).

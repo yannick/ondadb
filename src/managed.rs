@@ -46,6 +46,17 @@
 //! validation through publication, is the admission order. The discard floor
 //! has its own small mutex, `ManagedState::discard_mu`, taken **before**
 //! `manifest_mu` and never with `commit_mu`.
+//!
+//! # What the catalog may claim
+//!
+//! `last_managed_commit` is the catalog's word for how far admission got,
+//! and a reopen believes it: the visible sequence is at least that. So it is
+//! never the in-memory visible sequence. It is the highest commit that
+//! **returned `Ok`** (a commit that failed after admission leaves its
+//! sequence skipped in this process, not applied) and whose WAL frame is
+//! **durable** — `ManagedState::committed_durable`, which only
+//! `DbInner::sync_admitted` raises, to a value it read *before* flushing
+//! and fsyncing every WAL stream.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -66,15 +77,33 @@ pub(crate) struct ManagedState {
     /// Whether this handle is in managed mode. Set at open from the catalog,
     /// or once at creation after the bit is durable; never cleared.
     enabled: AtomicBool,
-    /// The floor reads and compaction honour. Raised only **after** the
-    /// catalog carrying it is durable: compaction reclaiming below a floor a
-    /// crash could take back would leave readable sequences with holes.
+    /// The floor compaction honours. Raised only **after** the catalog
+    /// carrying it is durable: compaction reclaiming below a floor a crash
+    /// could take back would leave readable sequences with holes.
     discard: AtomicU64,
     /// The floor a catalog snapshot carries: staged under `manifest_mu`
     /// before the edit that records it is appended, because that append may
     /// fold the edit into a fresh snapshot in the same critical section.
     /// At or above `discard`, never below.
     discard_durable: AtomicU64,
+    /// The floor historical readers are refused below. Raised **first**, in
+    /// the same critical section of the snapshot registry that found no pin
+    /// below it (`DbInner::raise_reader_floor`), and put back if the catalog
+    /// write then fails; a reader registers under that same lock
+    /// (`DbInner::pin_at`). So a pin is either seen by the floor, which is
+    /// then refused, or sees the floor, and is refused itself. At or above
+    /// `discard`, never below.
+    discard_readers: AtomicU64,
+    /// The highest sequence whose commit returned `Ok`, an empty one
+    /// included; after an open, the recovered visible sequence. Written
+    /// under `commit_mu`, so it only rises. Below the visible sequence
+    /// exactly when the last admitted commit failed.
+    committed: AtomicU64,
+    /// What a catalog write records as `last_managed_commit`: a reading of
+    /// `committed` taken before a sync of every WAL stream that then
+    /// succeeded (`DbInner::sync_admitted`). At or above `discard_durable`,
+    /// never below, and never lowered.
+    committed_durable: AtomicU64,
     /// Serializes [`DB::set_discard_seq`].
     discard_mu: Mutex<()>,
     pub(crate) commits: AtomicU64,
@@ -85,11 +114,17 @@ pub(crate) struct ManagedState {
 }
 
 impl ManagedState {
-    pub(crate) fn new(enabled: bool, discard_seq: u64) -> ManagedState {
+    /// `last_managed_commit` is the recovered catalog's: what it already
+    /// claims is where the next catalog write starts from, even one made
+    /// before the open has finished.
+    pub(crate) fn new(enabled: bool, discard_seq: u64, last_managed_commit: u64) -> ManagedState {
         ManagedState {
             enabled: AtomicBool::new(enabled),
             discard: AtomicU64::new(discard_seq),
             discard_durable: AtomicU64::new(discard_seq),
+            discard_readers: AtomicU64::new(discard_seq),
+            committed: AtomicU64::new(last_managed_commit),
+            committed_durable: AtomicU64::new(last_managed_commit),
             discard_mu: Mutex::new(()),
             commits: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -99,19 +134,46 @@ impl ManagedState {
         }
     }
 
-    /// The floor reads and compaction honour.
+    /// The floor in effect: what compaction honours, and what
+    /// [`DB::discard_seq`] reports.
     pub(crate) fn discard_seq(&self) -> u64 {
         self.discard.load(Ordering::SeqCst)
     }
 
-    /// What a catalog written under `caps_durable` records: the staged floor,
-    /// and whether the catalog is a managed one at all. Called under
-    /// `manifest_mu`.
-    pub(crate) fn catalog_state(&self, caps_durable: u64) -> (u64, bool) {
+    /// The floor a read at a sequence is refused below: `discard`, or the
+    /// floor a `set_discard_seq` in flight is about to make it.
+    pub(crate) fn reader_floor(&self) -> u64 {
+        self.discard_readers.load(Ordering::SeqCst)
+    }
+
+    /// The highest sequence whose commit returned `Ok`.
+    pub(crate) fn committed(&self) -> u64 {
+        self.committed.load(Ordering::SeqCst)
+    }
+
+    /// Record that the commit admitted at `seq` returned `Ok`. Under
+    /// `commit_mu`, which is what makes a plain store monotonic.
+    pub(crate) fn note_committed(&self, seq: u64) {
+        self.committed.store(seq, Ordering::SeqCst);
+    }
+
+    /// The highest commit a catalog write may name.
+    pub(crate) fn committed_durable(&self) -> u64 {
+        self.committed_durable.load(Ordering::SeqCst)
+    }
+
+    /// What a catalog written under `caps_durable` records — the staged floor
+    /// and the last durable commit — or `None` for a catalog that is not a
+    /// managed one. Called under `manifest_mu`.
+    ///
+    /// The floor is read first: it was staged at or below the durable commit
+    /// of that moment, and the durable commit only rises.
+    pub(crate) fn catalog_state(&self, caps_durable: u64) -> Option<(u64, u64)> {
         if caps_durable & CAP_MANAGED_MODE == 0 {
-            return (0, false);
+            return None;
         }
-        (self.discard_durable.load(Ordering::SeqCst), true)
+        let discard = self.discard_durable.load(Ordering::SeqCst);
+        Some((discard, self.committed_durable()))
     }
 }
 
@@ -184,6 +246,12 @@ pub(crate) fn finish_open(inner: &DbInner, manifest: &Manifest, open: ManagedOpe
             // last admitted commit wrote no record.
             inner.observe_seq(manifest.last_managed_commit);
             let (floor, visible) = (manifest.discard_seq, inner.visible_seq());
+            // Everything recovery found is applied, whatever became of the
+            // call that wrote it: a commit whose frame survived is a commit.
+            // It is not yet *durable* in the catalog's sense — a replayed
+            // frame may still be in the page cache — so the durable word
+            // stays where the catalog left it until the next sync point.
+            inner.managed.note_committed(visible);
             if floor > visible {
                 return Err(OndaError::Corruption(format!(
                     "managed mode: discard floor {floor} is above the recovered visible \
@@ -252,13 +320,13 @@ impl DbInner {
     /// holding a snapshot, so nothing above the floor may be collapsed — and
     /// with no floor ever set (0), nothing at all.
     ///
-    /// The floor is read **before** the snapshot registry. A historical
-    /// reader registers its pin and then re-checks the floor
-    /// ([`pin_at`](Self::pin_at)), and is refused if the floor has passed
-    /// it; so a floor read here that is above some live reader was stored
-    /// after that reader re-checked, hence after it registered, and the
-    /// registry read that follows sees it. The other order has a window in
-    /// which neither read covers the reader.
+    /// No pin is ever below the floor read here. `set_discard_seq` moves it
+    /// only after the readers' floor went up in a critical section of the
+    /// snapshot registry that found no pin below
+    /// ([`raise_reader_floor`](Self::raise_reader_floor)), and a historical
+    /// reader registers under that same lock, refused once the readers' floor
+    /// has passed it ([`pin_at`](Self::pin_at)). The floor is still read
+    /// before the registry, so each half is a lower bound of its own moment.
     pub(crate) fn retention_floor(&self) -> u64 {
         if !self.managed() {
             return self.oldest_snapshot();
@@ -267,11 +335,18 @@ impl DbInner {
         self.oldest_snapshot().min(discard)
     }
 
-    /// Validate a caller-chosen read sequence: above the visible sequence the
-    /// history does not exist yet, and below the discard floor it may already
-    /// be gone — answering from a partly reclaimed version chain would be
-    /// silent corruption, so it is refused.
-    fn check_read_at(&self, seq: u64) -> Result<()> {
+    /// Pin a snapshot at exactly `seq` for a historical reader. The pin is
+    /// released with [`release_snapshot`](Self::release_snapshot).
+    ///
+    /// Above the visible sequence the history does not exist yet. Below the
+    /// discard floor it may already be gone — answering from a partly
+    /// reclaimed version chain would be silent corruption — so the floor is
+    /// read and the pin registered in **one** critical section of the
+    /// registry, the one `set_discard_seq` decides in: a pin that got in is
+    /// one the floor will not pass, and a floor on its way up refuses the
+    /// readers below it from the moment it found none.
+    pub(crate) fn pin_at(&self, seq: u64, what: &str) -> Result<()> {
+        self.require_managed(what)?;
         let visible = self.visible_seq();
         if seq > visible {
             self.managed.reads_rejected.fetch_add(1, Ordering::Relaxed);
@@ -279,12 +354,7 @@ impl DbInner {
                 "read sequence {seq} is above the visible sequence {visible}"
             )));
         }
-        self.check_floor(seq)
-    }
-
-    fn check_floor(&self, seq: u64) -> Result<()> {
-        let floor = self.managed.discard_seq();
-        if seq < floor {
+        if let Err(floor) = self.acquire_snapshot_at(seq, || self.managed.reader_floor()) {
             self.managed
                 .history_discarded
                 .fetch_add(1, Ordering::Relaxed);
@@ -295,19 +365,67 @@ impl DbInner {
         Ok(())
     }
 
-    /// Pin a snapshot at exactly `seq` for a historical reader. The pin is
-    /// released with [`release_snapshot`](Self::release_snapshot).
+    /// Turn historical readers away from below `seq`, unless one is already
+    /// there: `Err` with the lowest pin below `seq`, and nothing changed.
+    /// One critical section of the snapshot registry, shared with
+    /// [`pin_at`](Self::pin_at), so no reader can register below a floor
+    /// that has been decided.
+    fn raise_reader_floor(&self, seq: u64) -> std::result::Result<(), u64> {
+        self.unless_pinned_below(seq, || {
+            self.managed.discard_readers.store(seq, Ordering::SeqCst);
+        })
+    }
+
+    /// Make every commit that has returned `Ok` durable, and let the catalog
+    /// name it: flush and fsync every WAL stream, then raise
+    /// `committed_durable` to the last commit **as read before the sync**. A
+    /// commit that lands while the sync runs may or may not be covered by
+    /// it, so the visible sequence read afterwards is not what was synced.
+    /// Returns the durable commit.
     ///
-    /// Register, **then** re-validate the floor: `set_discard_seq` refuses to
-    /// pass a registered pin, so once the pin is in and the floor is still at
-    /// or below `seq`, the history cannot be discarded under this reader.
-    pub(crate) fn pin_at(&self, seq: u64, what: &str) -> Result<()> {
-        self.require_managed(what)?;
-        self.check_read_at(seq)?;
-        self.acquire_snapshot_at(seq);
-        if let Err(e) = self.check_floor(seq) {
-            self.release_snapshot(seq);
+    /// Called with no lock that a commit or a rotation takes, and before
+    /// `manifest_mu` rather than under it: the fsyncs are the slow part, and
+    /// the catalog write only needs a value that was true when they
+    /// finished. A catalog write that did not come through here (a flush's
+    /// or a compaction's edit folding into a snapshot) records the value of
+    /// the last call that did.
+    ///
+    /// On a fail-stopped database nothing is raised: a failed fsync may have
+    /// dropped the very pages a later one reports clean. A failure here is a
+    /// durability failure like any other, and fail-stops.
+    pub(crate) fn sync_admitted(&self) -> Result<u64> {
+        let state = &self.managed;
+        let durable = state.committed_durable();
+        if !self.managed() || self.opts.read_only {
+            return Ok(durable);
+        }
+        let committed = state.committed();
+        if committed <= durable {
+            return Ok(durable);
+        }
+        self.poison.check()?;
+        if let Err(e) = self.sync_every_wal() {
+            self.fail_stop(format!("wal sync before a catalog write failed: {e}"));
             return Err(e);
+        }
+        // A WAL's interval thread fail-stops on its own; checked again so a
+        // failure that raced this sync is not papered over by it.
+        self.poison.check()?;
+        Ok(state
+            .committed_durable
+            .fetch_max(committed, Ordering::SeqCst)
+            .max(committed))
+    }
+
+    /// Flush and fsync every WAL segment that backs an unflushed memtable,
+    /// in either layout.
+    fn sync_every_wal(&self) -> Result<()> {
+        if let Some(unified) = &self.unified {
+            unified.sync_every_segment()?;
+        }
+        let cfs: Vec<Arc<ColumnFamily>> = self.cfs.read().values().cloned().collect();
+        for cf in &cfs {
+            cf.sync_every_segment()?;
         }
         Ok(())
     }
@@ -353,16 +471,24 @@ impl DB {
     /// Managed mode only ([`ManagedMode`](OndaError::ManagedMode) otherwise),
     /// and refused on a read-only handle ([`ReadOnly`](OndaError::ReadOnly)).
     /// The floor is monotonic: `seq` equal to the current floor is a no-op,
-    /// and a `seq` below it, above the visible sequence, or above a live
-    /// reader's sequence (a transaction, a [`SnapshotHandle`], an iterator
-    /// being built — retry once it finishes) is
-    /// [`SequenceRejected`](OndaError::SequenceRejected).
+    /// and a `seq` below it, above the last commit that succeeded (which is
+    /// the visible sequence, unless the last admitted commit failed and left
+    /// its sequence skipped), or above a live reader's sequence (a
+    /// transaction, a [`SnapshotHandle`], an iterator being built — retry
+    /// once it finishes) is [`SequenceRejected`](OndaError::SequenceRejected).
     ///
-    /// The catalog edit carrying the new floor is fsynced **before** the
-    /// floor takes effect, so compaction never reclaims history whose discard
-    /// a crash could take back. If the write fails the database fail-stops,
-    /// like any durability failure, and the floor a reopen finds is either
-    /// the old one or the new one; nothing was reclaimed under the new one.
+    /// Three things happen in order. Every WAL stream is flushed and
+    /// **fsynced**, because the catalog is about to name the last commit and
+    /// may only name one that is durable. Readers are turned away from below
+    /// `seq` — from here a read below it is
+    /// [`HistoryDiscarded`](OndaError::HistoryDiscarded), and no reader that
+    /// got in before is below it. Then the catalog edit carrying the new
+    /// floor is fsynced, and only after that does the floor take effect for
+    /// compaction and in [`DB::discard_seq`], so history is never reclaimed
+    /// under a floor a crash could take back. If the catalog write fails the
+    /// database fail-stops, like any durability failure, and the floor a
+    /// reopen finds is either the old one or the new one; nothing was
+    /// reclaimed under the new one.
     ///
     /// [`SnapshotHandle`]: crate::snapshot::SnapshotHandle
     pub fn set_discard_seq(&self, seq: u64) -> Result<()> {
@@ -390,7 +516,21 @@ impl DB {
                 "discard floor {seq} is above the visible sequence {visible}"
             )));
         }
-        if let Some(reader) = db.snapshot_below(seq) {
+        // A sequence a failed commit skipped is visible here and applied
+        // nowhere: the catalog will not name it as a commit, so a floor above
+        // the last real one would be above what a reopen recovers.
+        let committed = db.managed.committed();
+        if seq > committed {
+            return Err(OndaError::SequenceRejected(format!(
+                "discard floor {seq} is above {committed}, the last commit that succeeded; \
+                 the sequences after it were skipped by a failed commit"
+            )));
+        }
+        // The edit below records the last commit beside the floor, and a
+        // reopen will call that sequence visible: it has to be on disk first.
+        let durable = db.sync_admitted()?;
+        debug_assert!(seq <= durable, "{seq} <= {committed} <= {durable}");
+        if let Err(reader) = db.raise_reader_floor(seq) {
             return Err(OndaError::SequenceRejected(format!(
                 "a live reader at sequence {reader} holds history the floor {seq} would \
                  discard; retry once it finishes"
@@ -400,19 +540,18 @@ impl DB {
         // staged floor is set inside the transaction, under `manifest_mu`:
         // the append may fold this very edit into a fresh snapshot, and that
         // snapshot has to carry it. Nothing is published by the transaction;
-        // the floor readers and compaction consult moves only once it
-        // returned `Ok`.
+        // the floor compaction consults moves only once it returned `Ok`.
         //
         // The last-commit half is read there too, not out here: a snapshot
-        // written by a concurrent catalog transaction records the visible
-        // sequence of its own moment, and an edit built from an older reading
+        // written by a concurrent catalog transaction records the durable
+        // commit of its own moment, and an edit built from an older reading
         // would then lower it — which the edit's own validation refuses.
         let res = db.catalog_txn_built(
             || {
                 db.managed.discard_durable.store(seq, Ordering::SeqCst);
                 Ok(VersionEdit::new(vec![Op::SetManagedState {
                     discard_seq: Some(seq),
-                    last_managed_commit: Some(db.visible_seq()),
+                    last_managed_commit: Some(db.managed.committed_durable()),
                 }]))
             },
             |_| {},
@@ -422,8 +561,10 @@ impl DB {
             // The database has fail-stopped (or refused before staging, in
             // which case this restores what was there). No later catalog
             // write happens on this handle either way; the staged word goes
-            // back so nothing in memory claims a floor that was not reached.
+            // back so nothing in memory claims a floor that was not reached,
+            // and readers are let back in below it.
             db.managed.discard_durable.store(current, Ordering::SeqCst);
+            db.managed.discard_readers.store(current, Ordering::SeqCst);
             return Err(e);
         }
         db.managed.discard.store(seq, Ordering::SeqCst);
@@ -565,11 +706,23 @@ mod tests {
 
     #[test]
     fn a_catalog_records_the_staged_floor_only_under_the_bit() {
-        let s = ManagedState::new(true, 7);
-        assert_eq!(s.catalog_state(CAP_MANAGED_MODE), (7, true));
-        assert_eq!(s.catalog_state(0), (0, false));
+        let s = ManagedState::new(true, 7, 12);
+        assert_eq!(s.catalog_state(CAP_MANAGED_MODE), Some((7, 12)));
+        assert_eq!(s.catalog_state(0), None);
         s.discard_durable.store(9, Ordering::SeqCst);
-        assert_eq!(s.catalog_state(CAP_MANAGED_MODE), (9, true));
+        assert_eq!(s.catalog_state(CAP_MANAGED_MODE), Some((9, 12)));
         assert_eq!(s.discard_seq(), 7, "the effective floor moves separately");
+        assert_eq!(s.reader_floor(), 7, "and so does the readers' floor");
+    }
+
+    /// The catalog names the last commit a sync covered, never the last one
+    /// admitted: a commit raises `committed` alone.
+    #[test]
+    fn a_commit_is_not_durable_until_a_sync_says_so() {
+        let s = ManagedState::new(true, 0, 12);
+        assert_eq!((s.committed(), s.committed_durable()), (12, 12));
+        s.note_committed(20);
+        assert_eq!((s.committed(), s.committed_durable()), (20, 12));
+        assert_eq!(s.catalog_state(CAP_MANAGED_MODE), Some((0, 12)));
     }
 }

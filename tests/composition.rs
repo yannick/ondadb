@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ondadb::format::CAP_RANGE_DELETES;
-use ondadb::{ColumnFamily, ColumnFamilyConfig, MergeOperator, Options, DB};
+use ondadb::{ColumnFamily, ColumnFamilyConfig, IsolationLevel, MergeOperator, Options, DB};
 
 /// Appends operands to the base, `|`-separated; a missing base renders as the
 /// empty string, so "masked base" and "no base" are the same observable and a
@@ -1119,11 +1119,13 @@ fn a_managed_commit_never_writes_under_its_own_span() {
 }
 
 /// The committed-span index is what validates a commit against range deletes,
-/// and it is pruned at the oldest live reader. A transaction begun at a
-/// sequence the index no longer reaches cannot be validated, so it conflicts
-/// — while one whose pin predates the pruning commits as usual.
+/// and it is pruned at the oldest live reader and empty after every open. A
+/// transaction begun at a sequence the index no longer reaches is validated
+/// against the range tombstones themselves when it holds point writes only —
+/// they are all still there above its pin — and conflicts outright when it
+/// holds a range delete, which only the index could clear.
 #[test]
-fn a_historical_writer_below_the_span_index_conflicts() {
+fn a_historical_writer_below_the_span_index_is_validated_against_the_tables() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap().to_string();
     let (db, cf) = create_managed(&path, true);
@@ -1145,22 +1147,131 @@ fn a_historical_writer_below_the_span_index_conflicts() {
     assert_eq!(inside.commit_at(43).unwrap_err().kind(), "conflict");
 
     // Begun at 10 now, after the commits above pruned the index past it.
+    // Nothing touched `e` since, and no range delete covers it.
     let mut stale = db.begin_at(10).unwrap();
     stale.put(&cf, b"e", b"5", Duration::ZERO).unwrap();
-    assert_eq!(stale.commit_at(43).unwrap_err().kind(), "conflict");
-    assert_eq!(db.visible_seq(), 42, "a conflict consumes nothing");
+    stale.commit_at(43).unwrap();
+    // Under a range delete that landed after its view (30, then 42).
+    for key in [&b"xx"[..], b"pp"] {
+        let mut covered = db.begin_at(10).unwrap();
+        covered.put(&cf, key, b"late", Duration::ZERO).unwrap();
+        assert_eq!(covered.commit_at(44).unwrap_err().kind(), "conflict", "{key:?}");
+    }
+    // Over a point written after its view: the ordinary conflict.
+    let mut overwritten = db.begin_at(10).unwrap();
+    overwritten.put(&cf, b"c", b"late", Duration::ZERO).unwrap();
+    assert_eq!(overwritten.commit_at(44).unwrap_err().kind(), "conflict");
+    // A range delete of its own: whether anything in the span changed since
+    // 10 is a question only the index answers.
+    let mut ranged = db.begin_at(10).unwrap();
+    ranged.delete_range(&cf, b"f", b"g").unwrap();
+    assert_eq!(ranged.commit_at(44).unwrap_err().kind(), "conflict");
+    // A serializable reader of a key a later range delete covers.
+    let mut reader = db
+        .begin_at_with_isolation(10, IsolationLevel::Serializable)
+        .unwrap();
+    assert_eq!(reader.get(&cf, b"xz").unwrap_err().kind(), "not_found");
+    reader.put(&cf, b"r", b"6", Duration::ZERO).unwrap();
+    assert_eq!(reader.commit_at(44).unwrap_err().kind(), "conflict");
+    assert_eq!(db.visible_seq(), 43, "a conflict consumes nothing");
 
-    // The index starts empty at every open: the same holds across a restart.
+    // The index starts empty at every open, and the same holds across a
+    // restart — which is where a sequencer replays commits whose read
+    // sequences predate what recovery found.
     db.close().unwrap();
     let db = open_managed(&path, true);
     let cf = db.get_column_family("m").unwrap();
     let mut stale = db.begin_at(41).unwrap();
-    stale.put(&cf, b"e", b"5", Duration::ZERO).unwrap();
-    assert_eq!(stale.commit_at(43).unwrap_err().kind(), "conflict");
-    let mut current = db.begin_at(42).unwrap();
-    current.put(&cf, b"e", b"5", Duration::ZERO).unwrap();
-    current.commit_at(43).unwrap();
+    stale.put(&cf, b"h", b"6", Duration::ZERO).unwrap();
+    stale.commit_at(44).unwrap();
+    let mut covered = db.begin_at(41).unwrap();
+    covered.put(&cf, b"pp", b"late", Duration::ZERO).unwrap();
+    assert_eq!(covered.commit_at(45).unwrap_err().kind(), "conflict");
+    let mut ranged = db.begin_at(41).unwrap();
+    ranged.delete_range(&cf, b"f", b"g").unwrap();
+    assert_eq!(ranged.commit_at(45).unwrap_err().kind(), "conflict");
+    let mut current = db.begin_at(44).unwrap();
+    current.delete_range(&cf, b"f", b"g").unwrap();
+    current.commit_at(45).unwrap();
+    assert_eq!(read_at(&db, &cf, b"e", 43).as_deref(), Some("5"));
+    assert_eq!(read_at(&db, &cf, b"h", 43), None);
+    assert_eq!(read_at(&db, &cf, b"h", 44).as_deref(), Some("6"));
     db.close().unwrap();
+}
+
+/// Managed mode × a comparator that ignores a difference (`case_insensitive`).
+/// "One record per key" needs no comparator of its own: a comparator may
+/// call two keys equal only when they are the same bytes (the contract every
+/// point read already depends on), so two spellings are two keys, each with
+/// its one record at the commit's sequence — and the same bytes twice are
+/// collapsed or refused exactly as under `memcmp`.
+#[test]
+fn a_managed_commit_keys_its_records_as_the_comparator_does() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let db = open_managed(&path, unified);
+        let cf = db
+            .create_column_family(
+                "ci",
+                ColumnFamilyConfig {
+                    comparator_name: "case_insensitive".to_string(),
+                    merge_operator_name: Some(Concat.name().to_string()),
+                    ..ColumnFamilyConfig::default()
+                },
+            )
+            .unwrap();
+        db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+        let label = format!("unified={unified}");
+        assert!(
+            ondadb::comparator::comparator_by_name("case_insensitive")
+                .unwrap()
+                .compare(b"Key", b"KEY")
+                .is_ne(),
+            "equal means byte-identical"
+        );
+
+        // Two spellings in one commit: two keys, one sequence, no order
+        // needed between them. The same spelling twice collapses.
+        admit(&db, 5, |t| {
+            t.put(&cf, b"Key", b"stale", Duration::ZERO).unwrap();
+            t.put(&cf, b"KEY", b"upper", Duration::ZERO).unwrap();
+            t.put(&cf, b"Key", b"mixed", Duration::ZERO).unwrap();
+        });
+        assert_eq!(read_at(&db, &cf, b"Key", 5).as_deref(), Some("mixed"), "{label}");
+        assert_eq!(read_at(&db, &cf, b"KEY", 5).as_deref(), Some("upper"), "{label}");
+        assert_eq!(read_at(&db, &cf, b"key", 5), None, "{label}");
+        flush_managed(&db, &cf, unified);
+        assert_eq!(cf.stats().num_entries, 2, "{label}: one record per key");
+
+        // An operand per spelling is one operand per key; two for one
+        // spelling, or one after a put of it, need a sequence each.
+        admit(&db, 6, |t| {
+            t.merge(&cf, b"Key", b"x").unwrap();
+            t.merge(&cf, b"KEY", b"y").unwrap();
+        });
+        assert_eq!(read_at(&db, &cf, b"Key", 6).as_deref(), Some("mixed|x"), "{label}");
+        assert_eq!(read_at(&db, &cf, b"KEY", 6).as_deref(), Some("upper|y"), "{label}");
+        let mut t = db.begin();
+        t.merge(&cf, b"Key", b"x").unwrap();
+        t.merge(&cf, b"Key", b"y").unwrap();
+        assert_eq!(t.commit_at(7).unwrap_err().kind(), "sequence_rejected", "{label}");
+        let mut t = db.begin();
+        t.put(&cf, b"KEY", b"base", Duration::ZERO).unwrap();
+        t.merge(&cf, b"KEY", b"x").unwrap();
+        assert_eq!(t.commit_at(7).unwrap_err().kind(), "sequence_rejected", "{label}");
+        assert_eq!(db.visible_seq(), 6, "{label}: a refusal consumes nothing");
+
+        // A point write under the transaction's own span is found by the
+        // comparator's order, which puts every spelling of `key` in [k, l).
+        for spelling in [&b"key"[..], b"KEY"] {
+            let mut t = db.begin();
+            t.delete_range(&cf, b"k", b"l").unwrap();
+            t.put(&cf, spelling, b"under", Duration::ZERO).unwrap();
+            assert_eq!(t.commit_at(7).unwrap_err().kind(), "invalid_args", "{label}");
+        }
+        db.close().unwrap();
+    }
 }
 
 /// Managed mode × prepared transactions (3.2). A commit decision installs its

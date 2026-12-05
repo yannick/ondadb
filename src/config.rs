@@ -359,6 +359,20 @@ pub struct Options {
     /// creating one through a read-only open is refused with `InvalidArgs`
     /// before anything is written. See `docs/concurrency-and-safety.md`
     /// § Managed sequence mode for what the mode refuses.
+    ///
+    /// **What survives a crash.** A managed database writes each WAL segment
+    /// as one stream (no stripes, in every [`SyncMode`]), so a log that loses
+    /// its tail loses a *suffix* of the commits admitted to it: the recovered
+    /// visible sequence has no missing commit below it. That holds per log.
+    /// Under the unified layout ([`unified_memtable`](Self::unified_memtable))
+    /// there is one log and it holds for the database. Under the per-family
+    /// layout each family has its own log and loses its own tail, so after a
+    /// crash one family may hold the commit at 12 while another lost the one
+    /// at 11, and nothing in the engine can tell the sequencer so. **A
+    /// sequencer that needs the recovered history to be a prefix across
+    /// families must use the unified layout, or `SyncMode::Full` on every
+    /// family** (an acknowledged commit is then durable before the next is
+    /// admitted).
     pub managed_mode: bool,
     /// Named storage tiers, in addition to the implicit `"ssd"` tier (the
     /// database directory). A bottom-level part may be moved to a tier; its
