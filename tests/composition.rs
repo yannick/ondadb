@@ -2592,3 +2592,51 @@ fn drop_and_clear_are_refused_under_a_reserved_span() {
     db.drop_column_family("other").expect("resolved: the drop is free");
     db.close().unwrap();
 }
+
+/// A range delete rolled back to a savepoint is not in the writeset: the
+/// prepare writes no kind-5 record, takes no capability and reserves no span.
+#[test]
+fn a_rolled_back_range_delete_is_not_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let db = open_ranged_2pc(&path);
+    let cf = seed_span_family(&db);
+    let mut t = db.begin();
+    t.put(&cf, b"a", b"n", Duration::ZERO).unwrap();
+    t.set_savepoint("s").unwrap();
+    t.delete_range(&cf, b"b", b"d").unwrap();
+    t.rollback_to_savepoint("s").unwrap();
+    t.put(&cf, b"c", b"n", Duration::ZERO).unwrap();
+    t.prepare(&[1; 16]).unwrap();
+    assert_eq!(db.format_capabilities() & CAP_PREPARED_RANGE_DELETES, 0);
+    assert_eq!(durable_caps(&path) & CAP_PREPARED_RANGE_DELETES, 0);
+    db.put(&cf, b"b", b"free", Duration::ZERO).expect("no span is held");
+    db.commit_prepared(&[1; 16]).unwrap();
+    assert_eq!(
+        family(&db, &cf, &SPAN_KEYS),
+        rows(&[("a", "n"), ("b", "free"), ("c", "n"), ("d", "old")])
+    );
+    db.close().unwrap();
+}
+
+/// 3.3 with 3.2 and 1.2: a pessimistic transaction holding a range delete
+/// prepares like any other. Its range delete took no lock (3.3 is point locks
+/// only), so the span's protection begins at the prepare, where it becomes a
+/// reservation beside the one its locked key turns into.
+#[test]
+fn a_pessimistic_transaction_prepares_a_range_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_ranged_2pc(dir.path().to_str().unwrap());
+    let cf = seed_span_family(&db);
+    let mut t = db.begin_pessimistic();
+    t.put(&cf, b"x", b"px", Duration::ZERO).unwrap();
+    t.delete_range(&cf, b"b", b"d").unwrap();
+    t.prepare(&[1; 16]).unwrap();
+    for key in ["c", "x"] {
+        let err = db.put(&cf, key.as_bytes(), b"v", Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), "conflict", "{key}: {err}");
+    }
+    db.commit_prepared(&[1; 16]).unwrap();
+    assert_eq!(family(&db, &cf, &SPAN_KEYS), rows(&[("a", "old"), ("d", "old"), ("x", "px")]));
+    db.close().unwrap();
+}
