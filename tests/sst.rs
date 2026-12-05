@@ -1468,3 +1468,128 @@ fn fragments_require_an_extended_table() {
         .expect_err("a legacy table cannot carry fragments");
     assert_eq!(err.kind(), "invalid_args");
 }
+
+// ---- fragments cut in byte order (the unified flush of 0.9.0-0.20.x) --------
+//
+// That flush fragmented a family's range tombstones in byte order whatever the
+// family's comparator. A writer here stands in for it by being handed a
+// comparator other than the reader's: the list is then well formed in the
+// writer's order and judged in the reader's, which is the whole defect.
+
+fn write_fragments_under(
+    klog: &std::path::Path,
+    cmp: ondadb::ComparatorRef,
+    frags: Vec<Fragment>,
+) {
+    let mut w = Writer::new(
+        klog.to_str().unwrap(),
+        WriterOptions {
+            cmp,
+            ..extended_opts(false, true)
+        },
+    )
+    .unwrap();
+    w.set_range_fragments(frags);
+    w.finish().unwrap();
+}
+
+fn open_klog_under(klog: &std::path::Path, comparator: &str) -> ondadb::Result<Arc<Reader>> {
+    Reader::open(
+        klog.to_str().unwrap(),
+        LocalStorage::new(Arc::new(FileCache::new(4)), cfg!(feature = "mmap-reads")),
+        Arc::new(BlockCache::new(1 << 20)),
+        1,
+        ondadb::comparator::comparator_by_name(comparator).unwrap(),
+        0,
+    )
+}
+
+/// A byte-order list in a table of a family that is not ordered by bytes is
+/// rebuilt at open into the family's order, and says so.
+#[test]
+fn a_byte_order_fragment_list_is_rebuilt_under_the_family_comparator() {
+    let dir = tempfile::tempdir().unwrap();
+    let klog = dir.path().join("old-flush.klog");
+    // `[a, c)@1` and `[B, d)@2`, cut where byte order puts their bounds.
+    let stored = vec![
+        frag("B", "a", &[2]),
+        frag("a", "c", &[2, 1]),
+        frag("c", "d", &[2]),
+    ];
+    write_fragments_under(&klog, default_comparator(), stored.clone());
+
+    let r = open_klog_under(&klog, "case_insensitive").unwrap();
+    assert!(r.range_fragments_salvaged());
+    assert_eq!(
+        r.range_fragments(),
+        [
+            frag("a", "B", &[1]),
+            frag("B", "c", &[2, 1]),
+            frag("c", "d", &[2]),
+        ]
+    );
+    for (key, want) in [("A", None), ("Aa", Some(1)), ("B", Some(2)), ("D", Some(2)), ("d", None)] {
+        assert_eq!(r.covering_seq(key.as_bytes(), u64::MAX), want, "{key}");
+    }
+
+    // A byte-ordered family reads the same bytes as they are: nothing to
+    // rebuild, and nothing rebuilt.
+    let r = open_klog(&klog).unwrap();
+    assert!(!r.range_fragments_salvaged());
+    assert_eq!(r.range_fragments(), stored.as_slice());
+    // And so does any family the stored list happens to be well formed for.
+    let klog = dir.path().join("sound.klog");
+    let sound = vec![frag("a", "c", &[1]), frag("c", "d", &[2])];
+    write_fragments_under(&klog, default_comparator(), sound.clone());
+    let r = open_klog_under(&klog, "case_insensitive").unwrap();
+    assert!(!r.range_fragments_salvaged());
+    assert_eq!(r.range_fragments(), sound.as_slice());
+}
+
+/// The accommodation is for one writer's output and nothing wider. A list that
+/// is well formed in neither the family's order nor byte order stays
+/// `Corruption`; a byte-ordered family is never rebuilt, because for it
+/// failing the check and being in byte order are the same test; and a list in
+/// byte order that names no possible set of spans is refused, not guessed at.
+#[test]
+fn only_a_byte_order_list_of_another_order_is_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let reverse = ondadb::comparator::comparator_by_name("reverse").unwrap();
+    let klog = dir.path().join("reverse.klog");
+    // Well formed for a `reverse` family: descending bytes.
+    write_fragments_under(
+        &klog,
+        reverse,
+        vec![frag("k9", "k7", &[3]), frag("k5", "k3", &[4])],
+    );
+    assert!(open_klog_under(&klog, "reverse").is_ok());
+    for comparator in ["case_insensitive", "int64", "memcmp", "lexicographic", "uint64"] {
+        let e = open_klog_under(&klog, comparator).expect_err(comparator);
+        assert_eq!(e.kind(), "corruption", "{comparator}: {e}");
+        assert!(e.to_string().contains("unsorted, overlapping or empty"), "{comparator}: {e}");
+    }
+
+    // A first fragment whose bounds are inverted under the comparator used to
+    // pass (the check compared each fragment only with its successor). Here
+    // the list is inverted in byte order too, so nothing explains it.
+    let klog = dir.path().join("inverted-first.klog");
+    write_fragments_under(
+        &klog,
+        ondadb::comparator::comparator_by_name("reverse").unwrap(),
+        vec![frag("k9", "k7", &[3])],
+    );
+    let e = open_klog_under(&klog, "case_insensitive").unwrap_err();
+    assert_eq!(e.kind(), "corruption", "{e}");
+
+    // In byte order, yet one sequence over two intervals that do not touch:
+    // no single `delete_range` wrote that.
+    let klog = dir.path().join("two-runs.klog");
+    write_fragments_under(
+        &klog,
+        default_comparator(),
+        vec![frag("B", "C", &[7]), frag("a", "b", &[7])],
+    );
+    let e = open_klog_under(&klog, "case_insensitive").unwrap_err();
+    assert_eq!(e.kind(), "corruption", "{e}");
+    assert!(e.to_string().contains("do not rebuild"), "{e}");
+}

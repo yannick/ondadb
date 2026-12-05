@@ -139,15 +139,21 @@
   bytes (`memcmp`, `lexicographic`, and `uint64`, which is byte order for
   every key). The shared memtable keeps each family's keys behind an 8-byte
   family id and ordered its range tombstones by the bytes of those prefixed
-  bounds. What that did depended on the comparator:
+  bounds. A range delete was therefore either ignored or applied to the keys
+  byte order puts between its bounds, which under most orders is a different
+  set: keys inside the range stayed and **keys outside it were deleted**.
+  Which of the two depended on the comparator and the bounds:
   - A span that is an empty interval in byte order was **acknowledged and
-    ignored**: every `delete_range` of a `reverse` family, an `int64` span
-    across zero, `[k9, k12)` under a shorter-first comparator. `delete_range`
-    returned `Ok`, every read kept returning the keys, and the next flush
-    dropped the span for good.
-  - Any other span covered the keys byte order puts between its bounds for as
-    long as it was in the memtable: under `case_insensitive`, `[a, c)` left
-    `B` and `Ab` readable and `[B, d)` hid `Z` and `a`, which are outside it.
+    ignored**: every `delete_range` of a `reverse` family (its order is byte
+    order turned round, so every valid interval is empty in bytes), an `int64`
+    span across zero, `[k9, k12)` under a shorter-first comparator.
+    `delete_range` returned `Ok`, every read kept returning the keys, and the
+    next flush dropped the span for good.
+  - Any other span **deleted the wrong keys** for as long as it was in the
+    memtable: under `case_insensitive`, `[a, c)` left `B` and `Ab` readable,
+    and `[B, d)` hid `Z` and `a`, which are outside it; under a shorter-first
+    comparator `[k1, k8)` hid `k10`, `k11`, `k12` and `k100`. Those keys read
+    as deleted, and a compaction was free to drop them.
     A scan with bounds could miss the span altogether, because the bounds
     were placed in byte order too: an `int64` scan starting at a negative key
     returned the keys a span of positive keys had deleted. A flush of a
@@ -189,10 +195,70 @@
     span when it is upgraded.
   - A range delete the old version ignored and has since flushed is gone:
     its frame was released with the WAL. Issue it again.
-  - A table the old version wrote with misordered fragments is read as
-    before. This release does not repair it: the family that fails with the
-    `Corruption` above keeps failing, compaction included, and the other
-    kind keeps hiding the same keys, also after a compaction.
+  - A table the old version wrote with misordered fragments is read in the
+    family's order from this release on; see the next entry.
+  - Keys the old version hid although they were outside the range come back
+    with the corrected span (in the WAL or in such a table), unless a
+    compaction had already dropped them.
+
+- **A table whose range fragments an older unified flush cut in byte order is
+  read in the family's order.** This is the on-disk half of the entry above:
+  the tables that flush wrote when two or more spans of one family shared a
+  memtable. The spans they were cut from can be recovered exactly — a flush
+  writes whole spans, each sequence names one `delete_range`, so every
+  sequence's run of byte-abutting fragments is its span — and the reader now
+  does that when it opens such a table, then fragments the spans in the
+  family's order with the function a flush uses
+  (`range_tombstone::salvage_byte_order_fragments`).
+  - The family whose reads failed with `Corruption: sst: range fragments are
+    unsorted, overlapping or empty` reads again, the points flushed beside
+    the spans included.
+  - The table that was accepted and misread is read as the two deletes meant.
+  - The catalog's range summary of such a table was derived from the byte
+    order list too (`int64`: "from 1 to -1"), and the read path trusts it to
+    decide whether a table is asked at all. It is corrected when the table is
+    loaded; without that the rebuilt fragments would not have been consulted
+    for most keys.
+
+  The rebuild is in memory: nothing is rewritten at open. A compaction of the
+  family rewrites the table with the fragments in the family's order
+  (`DB::compact`), and the first time a process loads such a table it says so
+  in one line on stderr. The corrected summary reaches the catalog with its
+  next snapshot.
+
+  It applies to exactly this shape: a table ondaDB wrote (the epoch-1 format,
+  or a 0.9 table read through the 0.9 decoders; never a wavesdb table), a
+  family whose comparator is not byte order, a fragment list that is well
+  formed in byte order and not in the family's. Everything else stays
+  `Corruption`,
+  including a list in byte order that no set of spans explains. And the check
+  itself is now complete, which is a fix of its own: it compared each fragment
+  with its successor and never looked at the first fragment's own bounds, so
+  a list starting with an inverted fragment passed. Every fragment must now
+  be a non-empty interval in the family's order, in every format the reader
+  opens.
+
+  A **0.9 directory** can hold the same tables: 0.9.x had the same flush. It
+  is read the same way. A read-only open (`FormatUpgrade::ReadOnlyLegacy`)
+  answers as the deletes meant, and the format upgrade, on `DB::open` or by
+  `yolodb upgrade`, transcodes the rebuilt lists, so the epoch-1 directory it
+  writes holds them in the family's order and needs no rebuilding. Before,
+  the upgrade failed on a table of the first kind with the `Corruption`
+  above, and carried one of the second kind over as it was.
+
+  What it cannot bring back: a table of the misread kind that an older
+  release has already compacted (the output is well formed and wrong, and the
+  keys it hid may be gone), and the spans the old flush dropped.
+
+- **A flush that panicked hung `DB::close`.** A panic in a flush worker (a
+  comparator of the caller's, a failed assertion) unwound out of the worker
+  with the job's bookkeeping undone: `DB::close` and `flush_memtable` waited
+  for a flush count nothing would lower, and a later drop of the family
+  waited for a flush claim nobody held. The worker now catches the panic and
+  treats it as a failed flush: the database fail-stops with the panic's
+  message, the calls return, the sealed memtable stays readable and its WAL
+  stays for the next open. Found through the entry above, where a debug
+  build's assertion fired in the flush thread.
 
 - **A table published across the enabling of `CAP_PERIODIC_AGE` had no age.**
   Enabling the capability stamps every table in the level set. A flush, an

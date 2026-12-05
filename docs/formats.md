@@ -711,17 +711,53 @@ because the read path's binary search and its monotonic scan cursor both depend
 on those properties. Tables with no fragments carry no aux block at all
 (`aux_off = aux_len = 0` in the footer).
 
+All three properties are stated **in the order of the table's comparator**,
+never in byte order, and hold for every fragment: `start` sorts strictly
+before `end`, and each fragment's `end` at or before its successor's `start`.
+A `reverse` family's list is descending bytes. (Until the release after
+0.20.1 the reader compared each fragment with its successor only, and so
+never examined the first fragment's own bounds.)
+
+**One accommodation: byte-order lists of ondaDB 0.9.0 to 0.20.x.** The unified
+flush of those releases cut every family's fragments in byte order
+(CHANGELOG). For a family whose comparator is not byte order it dropped each
+span that is an empty interval in byte order and split the others at
+byte-order boundaries, so its table can hold a list that breaks the rule
+above: unsorted (`int64`, `[1, 300)` and `[-300, -1)` are stored in that
+order), or starting with an inverted fragment (`case_insensitive`, `[a, c)@1`
+and `[B, d)@2` are stored as `[B, a){2} [a, c){2,1} [c, d){2}`). The catalog's
+range summary of such a table (§ Manifest, `range_min_key`/`range_max_key`)
+was taken from the same list: the least `start` and greatest `end` in byte
+order.
+
+A reader MAY accept such a table, and ondaDB does, under exactly these
+conditions: ondaDB wrote the table (the epoch-1 format with ondaDB bodies, or
+the 0.9 format, whose reader applies the same rule on the way into the
+upgrade); its comparator is not byte order; the list is not well formed in
+the comparator's order; the same list **is** well formed in byte order. It
+then rebuilds the list instead of using it:
+
+1. Every sequence names one range delete, and a flush writes whole spans, so
+   the fragments carrying a sequence are one run in which each `end` equals
+   the next `start` byte for byte. That run, first `start` to last `end`, is
+   the span. A sequence with two runs is `Corruption`.
+2. A span that is not a non-empty interval in the comparator's order is
+   `Corruption` (no `delete_range` accepted it).
+3. The spans are fragmented in the comparator's order, as a flush does.
+
+The rebuilt list replaces the stored one for every use, and the range summary
+is derived from it rather than read from the catalog. The file is not
+rewritten; a compaction writes the table in the comparator's order, and so
+does the format upgrade of a 0.9 directory, which transcodes and verifies the
+rebuilt list. Any list that fits none of this stays `Corruption`.
+
 **Where fragments come from.** A flush emits its memtable's range tombstones
 fragmented over the whole keyspace — one L0 file, one owned interval — in the
 order of the table's comparator. A unified flush does the same per family: the
 shared memtable keeps each family's spans in that family's order behind its id
-(`docs/architecture.md` § Write path), and the flush strips the id. (A unified
-flush of ondaDB 0.9.0 to 0.20.1 fragmented in byte order. For a family whose
-comparator is not byte order it dropped every span that is an empty interval
-in byte order, and split two or more spans of one memtable at byte-order
-boundaries: such a table's section can be unsorted under its comparator, which
-the rule above refuses as `Corruption`, or start with a fragment whose `start`
-sorts after its `end`. See the CHANGELOG entry of the release after 0.20.1.) A
+(`docs/architecture.md` § Write path), and the flush strips the id. (The
+unified flush of ondaDB 0.9.0 to 0.20.x fragmented in byte order instead; the
+accommodation above is for the tables it wrote.) A
 compaction merges its inputs' fragments over the job span and **clips** each
 output's copy to the interval that output owns:
 

@@ -2495,6 +2495,91 @@ fn unified_txn_range_delete_follows_the_family_comparator() {
     ordered_range_stages(true, true);
 }
 
+/// Where a family's order is not simply byte order reversed, the keys byte
+/// order puts between two bounds are another, non-empty set: reading a span in
+/// byte order did not ignore it, it deleted keys **outside** the requested
+/// range. `[B, d)` under `case_insensitive` holds `B b C c D`, and in byte
+/// order `Z` and `a` as well; `[k1, k8)` under a shorter-first order holds
+/// `k1 k2`, and in byte order every longer key starting `k1`.
+fn range_delete_spares_keys_outside(unified: bool) {
+    struct Outside {
+        comparator: &'static str,
+        keys: &'static [&'static str],
+        range: (&'static str, &'static str),
+        inside: &'static [&'static str],
+    }
+    let scenarios = [
+        Outside {
+            comparator: "case_insensitive",
+            keys: &["A", "a", "Ab", "B", "b", "C", "c", "D", "d", "Z", "z"],
+            range: ("B", "d"),
+            inside: &["B", "b", "C", "c", "D"],
+        },
+        Outside {
+            comparator: "shortlex",
+            keys: &["k1", "k2", "k8", "k9", "k10", "k11", "k12", "k100"],
+            range: ("k1", "k8"),
+            inside: &["k1", "k2"],
+        },
+    ];
+    for Outside {
+        comparator,
+        keys,
+        range: (start, end),
+        inside,
+    } in scenarios
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(order_opts(dir.path(), unified)).unwrap();
+        db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+        let r = db
+            .create_column_family(
+                "r",
+                ColumnFamilyConfig {
+                    comparator_name: comparator.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for k in keys {
+            db.put(&r, k.as_bytes(), b"v", Duration::ZERO).unwrap();
+        }
+        db.delete_range(&r, start.as_bytes(), end.as_bytes()).unwrap();
+        for stage in ["memtable", "flushed"] {
+            let ctx = format!("{comparator}, unified={unified}, [{start}, {end}), {stage}");
+            // The keys outside first: losing one of them is the worse half.
+            for k in keys.iter().filter(|k| !inside.contains(k)) {
+                assert_eq!(
+                    db.get(&r, k.as_bytes()).ok(),
+                    Some(b"v".to_vec()),
+                    "{ctx}: {k} is outside the range and was deleted"
+                );
+            }
+            for k in inside {
+                assert!(db.get(&r, k.as_bytes()).is_err(), "{ctx}: {k} is inside");
+            }
+            let want: Vec<Vec<u8>> = keys
+                .iter()
+                .filter(|k| !inside.contains(k))
+                .map(|k| k.as_bytes().to_vec())
+                .collect();
+            assert_eq!(scan_forward(&db, &r), want, "{ctx}: scan");
+            db.flush_memtable(&r).unwrap();
+        }
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn range_delete_spares_keys_outside_the_family_interval() {
+    range_delete_spares_keys_outside(false);
+}
+
+#[test]
+fn unified_range_delete_spares_keys_outside_the_family_interval() {
+    range_delete_spares_keys_outside(true);
+}
+
 /// Every span of a scenario in **one** memtable generation, so one flush
 /// fragments them together: the fragments it writes must be sorted and
 /// disjoint in the family's order (`Writer::set_range_fragments` asserts it,

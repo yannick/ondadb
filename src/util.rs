@@ -174,11 +174,14 @@ pub fn now_nanos() -> i64 {
 /// Report a recovery-time anomaly the caller cannot be handed as an error.
 ///
 /// The engine has no logging framework and deliberately does not grow one: this
-/// is the single case where an open *succeeds* with state the operator must
+/// is for the few cases where an open *succeeds* with state the operator must
 /// know about — prepared transactions recovered past
-/// [`Options::max_prepared_bytes`](crate::Options::max_prepared_bytes).
-/// Refusing the open instead would leave no way to inspect, let alone resolve,
-/// the durable state causing it. At most one line per open.
+/// [`Options::max_prepared_bytes`](crate::Options::max_prepared_bytes), a 0.9
+/// directory read through its deprecated decoders, a table whose range
+/// fragments an old release wrote in byte order. Refusing the open instead
+/// would leave no way to inspect, let alone resolve, the durable state causing
+/// it. At most one line per open, or per process where the remedy is the same
+/// for every database.
 pub(crate) fn log_warn(message: &str) {
     eprintln!("ondadb: {message}");
 }

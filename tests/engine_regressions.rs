@@ -1528,3 +1528,73 @@ fn open_iterator_survives_compaction_unlinking_its_tables() {
 fn open_iterator_survives_retirement_after_reader_eviction() {
     iterator_survives_retirement(true);
 }
+
+// ---- a flush worker that panics ----------------------------------------------
+
+/// A flush that panics must not hang the database: `close` waits for the
+/// flush queue to drain, and a worker that unwound out of its job used to
+/// take the job's count with it, so `close` (and `flush_memtable`) never
+/// returned. Seen in a debug build, where an assertion in the table writer
+/// fired in the flush thread; any panic there does it — here, a registered
+/// comparator. The panic is a failed flush: the database fail-stops, the
+/// calls return, and the data is still in the WAL for the next open.
+#[test]
+fn a_panicking_flush_fail_stops_instead_of_hanging_close() {
+    use ondadb::comparator::FnComparator;
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let trip = Arc::new(AtomicBool::new(false));
+        let opts = |trip: &Arc<AtomicBool>| {
+            let trip = trip.clone();
+            let mut o = Options::new(dir.path().to_str().unwrap());
+            o.unified_memtable = unified;
+            o.comparators = vec![Arc::new(FnComparator::new("tripwire", move |a, b| {
+                assert!(!trip.load(Ordering::SeqCst), "the comparator was asked to fail");
+                a.cmp(b)
+            }))];
+            o
+        };
+        let db = DB::open(opts(&trip)).unwrap();
+        let cf = db
+            .create_column_family(
+                "c",
+                ColumnFamilyConfig {
+                    comparator_name: "tripwire".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for k in ["a", "b", "c"] {
+            db.put(&cf, k.as_bytes(), b"v", Duration::ZERO).unwrap();
+        }
+
+        // Everything from here runs on another thread, so a hang fails the
+        // test instead of hanging it.
+        trip.store(true, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            let flushed = db.flush_memtable(&cf);
+            let put = db.put(&cf, b"d", b"v", Duration::ZERO);
+            drop(cf);
+            let closed = db.close();
+            tx.send((flushed.is_ok(), put, closed.is_ok())).unwrap();
+        });
+        let (_, put, _) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("unified={unified}: close hung behind a panicked flush"));
+        closer.join().unwrap();
+        let e = put.expect_err("a write after the failed flush was accepted");
+        assert_eq!(e.kind(), "poisoned", "unified={unified}: {e}");
+        assert!(e.to_string().contains("flush panicked"), "unified={unified}: {e}");
+
+        // Nothing was lost: the memtable never reached a table, its WAL did
+        // not go, and the next open replays it.
+        trip.store(false, Ordering::SeqCst);
+        let db = DB::open(opts(&trip)).unwrap();
+        let cf = db.get_column_family("c").unwrap();
+        for k in ["a", "b", "c"] {
+            assert_eq!(db.get(&cf, k.as_bytes()).unwrap(), b"v", "unified={unified}: {k}");
+        }
+        db.close().unwrap();
+    }
+}
