@@ -54,6 +54,14 @@ pub mod fault {
         /// crash between the durable catalog edit and the unlink leaves behind
         /// (`excise_crash_before_unlink`).
         Unlink,
+        /// A memtable rotation opening its next WAL segment
+        /// (`ColumnFamily::prepare_rotation`, `UnifiedStore::prepare_rotation`).
+        /// The open fails before it touches the filesystem, which is what a
+        /// full disk or an exhausted descriptor table does to it. The rotation
+        /// runs on the thread that asked for it — a commit past the size
+        /// threshold, `flush_memtable`, a checkpoint — so the thread-local
+        /// plan reaches it.
+        WalOpen,
     }
 
     thread_local! {

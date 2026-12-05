@@ -1394,11 +1394,17 @@ impl DbInner {
         // Step 0. The family's own memtable is all of its writes in the
         // per-family layout, and whatever it took before a switch to the
         // unified one.
-        let prepared: Vec<_> = cfs.iter().map(|cf| cf.prepare_rotation(true)).collect();
-        let prepared_unified = self
-            .unified
-            .as_ref()
-            .and_then(|unified| unified.prepare_rotation(true));
+        // A segment that cannot be opened ends the cut here (and has
+        // fail-stopped the database): the rotations prepared so far are
+        // dropped, which gives their claims back.
+        let prepared = cfs
+            .iter()
+            .map(|cf| cf.prepare_rotation(true))
+            .collect::<Result<Vec<_>>>()?;
+        let prepared_unified = match &self.unified {
+            Some(unified) => unified.prepare_rotation(true)?,
+            None => None,
+        };
         let commit = self.commit_mu.lock();
         // Before the seals, not after them: taken afterwards it is waited for
         // behind the catalog edits of the very memtables just sealed, whose
@@ -1408,7 +1414,7 @@ impl DbInner {
         for (cf, next) in cfs.iter().zip(prepared) {
             match next {
                 Some(next) => cf.complete_rotation(next),
-                None => cf.rotate_memtable(true),
+                None => cf.rotate_memtable(true)?,
             }
             // Test-only rendezvous between two families' seals, inside the
             // critical section (debug builds only).
@@ -1418,7 +1424,7 @@ impl DbInner {
         if let Some(unified) = &self.unified {
             match prepared_unified {
                 Some(next) => unified.complete_rotation(next),
-                None => unified.rotate(true),
+                None => unified.rotate(true)?,
             }
         }
         // Per-family memtables first: where a family has both, its own hold
@@ -3688,10 +3694,10 @@ impl DB {
         let _io = crate::ioctrl::scoped(crate::ioctrl::IoClass::Flush);
         // The family's own memtable still holds whatever it took before the
         // database switched to the unified layout.
-        cf.rotate_memtable(true);
+        cf.rotate_memtable(true)?;
         if let Some(unified) = &self.inner.unified {
             if !self.inner.opts.read_only {
-                unified.rotate(true);
+                unified.rotate(true)?;
             }
         }
         let pending = || {
@@ -4163,7 +4169,7 @@ impl DB {
     #[doc(hidden)]
     pub fn rotate_unified_for_tests(&self) {
         if let Some(u) = &self.inner.unified {
-            u.rotate(true);
+            let _ = u.rotate(true);
         }
     }
 
@@ -4304,12 +4310,18 @@ impl DB {
         self.inner.cancel_background_io();
         // Enqueue final flushes for every column family (and the unified store).
         let cfs: Vec<Arc<ColumnFamily>> = self.inner.cfs.read().values().cloned().collect();
+        // A memtable that could not be sealed stays in its WAL, which the next
+        // open replays; the failure has fail-stopped the database and is the
+        // caller's, reported once the rest of the shutdown has run.
+        let mut sealed = Ok(());
         if !self.inner.opts.read_only {
             for cf in &cfs {
-                cf.rotate_memtable(true);
+                let rotated = cf.rotate_memtable(true);
+                sealed = sealed.and(rotated);
             }
             if let Some(u) = &self.inner.unified {
-                u.rotate(true);
+                let rotated = u.rotate(true);
+                sealed = sealed.and(rotated);
             }
             // Wait for the flush queue to drain.
             while self.inner.pending_flush.load(Ordering::SeqCst) > 0 {
@@ -4343,7 +4355,7 @@ impl DB {
         // Release the directory lock last, once all state is durable, so a
         // concurrent open never sees a half-closed database.
         *self.inner.lock_file.lock() = None;
-        persist
+        sealed.and(persist)
     }
 }
 

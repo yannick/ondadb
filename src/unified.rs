@@ -180,6 +180,8 @@ impl Drop for PreparedUnifiedRotation {
         // The segment first, the claim last: see `PreparedRotation`'s drop.
         if let Some(w) = new_wal {
             let _ = w.close();
+        }
+        if !self.store.read_only {
             wal::remove_wal_files(&new_path);
         }
         let mut g = self.store.rot.lock();
@@ -547,7 +549,13 @@ impl UnifiedStore {
                 start = end;
             }
 
-            if let Some(w) = &wal {
+            // No WAL means a read-only handle or a closed store. A commit is
+            // refused there, as the per-CF apply refuses it: inserting into
+            // the memtable alone would acknowledge a write that is in no log.
+            let Some(w) = &wal else {
+                return Err(crate::error::OndaError::ReadOnly("wal unavailable".into()));
+            };
+            {
                 // Same split as the per-CF WAL: only a batch carrying a
                 // non-point kind — 1.1's operand, or a 1.2 range fragment —
                 // needs the kind-bearing envelope, so ordinary unified commits
@@ -577,7 +585,9 @@ impl UnifiedStore {
         }
         res?;
         if mem.approx_size() >= self.write_buffer_size as i64 {
-            self.rotate(false);
+            // Not this commit's error: it is durable in the segment it was
+            // written to, and a failed rotation has fail-stopped the database.
+            let _ = self.rotate(false);
         }
         Ok(())
     }
@@ -679,7 +689,7 @@ impl UnifiedStore {
         Self::insert_at(&mem, items, start);
         self.exit_writer();
         if mem.approx_size() >= self.write_buffer_size as i64 {
-            self.rotate(false);
+            let _ = self.rotate(false);
         }
         Ok(())
     }
@@ -726,7 +736,7 @@ impl UnifiedStore {
         }
         self.exit_writer();
         if res.is_ok() && mem.approx_size() >= self.write_buffer_size as i64 {
-            self.rotate(false);
+            let _ = self.rotate(false);
         }
         (res, gen)
     }
@@ -917,21 +927,30 @@ impl UnifiedStore {
     }
 
     /// Seal the active memtable and enqueue a split flush.
-    pub(crate) fn rotate(self: &Arc<Self>, force: bool) {
-        if let Some(next) = self.prepare_rotation(force) {
+    ///
+    /// `Err` when the next WAL segment could not be opened: nothing was
+    /// rotated and the database has fail-stopped, as for
+    /// `ColumnFamily::rotate_memtable`.
+    pub(crate) fn rotate(self: &Arc<Self>, force: bool) -> Result<()> {
+        if let Some(next) = self.prepare_rotation(force)? {
             self.complete_rotation(next);
         }
+        Ok(())
     }
 
     /// The first half of a rotation: claim it (`preparing`) and open the next
-    /// WAL segment, without gating commits. `None` when there is nothing to
-    /// rotate. The caller owes [`complete_rotation`](Self::complete_rotation).
+    /// WAL segment, without gating commits. `Ok(None)` when there is nothing
+    /// to rotate. The caller owes [`complete_rotation`](Self::complete_rotation).
     /// Split from the swap for a checkpoint's cut, as
-    /// `ColumnFamily::prepare_rotation` is.
+    /// `ColumnFamily::prepare_rotation` is, and with its rule for a segment
+    /// that cannot be opened: the rotation does not happen, the claim is given
+    /// back and the database fail-stops. Here a rotation completed without a
+    /// WAL was worse than a family stuck "read-only": every later commit
+    /// skipped its log append and was acknowledged.
     pub(crate) fn prepare_rotation(
         self: &Arc<Self>,
         force: bool,
-    ) -> Option<PreparedUnifiedRotation> {
+    ) -> Result<Option<PreparedUnifiedRotation>> {
         let mut g = self.rot.lock();
         if g.rotating || g.preparing {
             // A rotation is already in flight, and a size-triggered caller
@@ -940,7 +959,7 @@ impl UnifiedStore {
             // is a committer holding `commit_mu`, and a checkpoint's cut keeps
             // its prepared rotation while it waits for that very lock.
             if !force {
-                return None;
+                return Ok(None);
             }
             while g.rotating || g.preparing {
                 self.cond.wait(&mut g);
@@ -951,10 +970,10 @@ impl UnifiedStore {
             // Range tombstones alone are enough to rotate: they are not
             // point entries, so `is_empty` would drop them on the floor.
             if s.mem.is_empty_including_ranges() {
-                return None;
+                return Ok(None);
             }
             if !force && s.mem.approx_size() < self.write_buffer_size as i64 {
-                return None;
+                return Ok(None);
             }
         }
         g.preparing = true;
@@ -966,27 +985,38 @@ impl UnifiedStore {
         let new_gen = self.state.read().wal_gen + 1;
         let new_path = wal_path(&self.dir, new_gen);
         drop(g);
-        let new_wal = if self.read_only {
-            None
-        } else {
-            Wal::open_buffered(
-                &new_path,
-                self.sync_mode,
-                self.sync_interval,
-                wal::SegmentId::unified(new_gen),
-                self.wal_buffer,
-            )
-            .ok()
-            .map(|w| {
-                w.set_poison(self.poison.clone());
-                w.set_sync_counter(self.wal_syncs.clone());
-                Arc::new(w)
-            })
-        };
-        Some(PreparedUnifiedRotation {
+        // From here the claim is the guard's, as in the per-CF rotation.
+        let mut prepared = PreparedUnifiedRotation {
             store: self.clone(),
-            next: Some((new_gen, new_path, new_wal)),
-        })
+            next: Some((new_gen, new_path.clone(), None)),
+        };
+        if !self.read_only {
+            let opened = crate::util::fault::check(crate::util::fault::Call::WalOpen)
+                .map_err(crate::error::OndaError::from)
+                .and_then(|()| {
+                    Wal::open_buffered(
+                        &new_path,
+                        self.sync_mode,
+                        self.sync_interval,
+                        wal::SegmentId::unified(new_gen),
+                        self.wal_buffer,
+                    )
+                });
+            match opened {
+                Ok(w) => {
+                    w.set_poison(self.poison.clone());
+                    w.set_sync_counter(self.wal_syncs.clone());
+                    prepared.next = Some((new_gen, new_path, Some(Arc::new(w))));
+                }
+                Err(error) => {
+                    self.poison.set(format!(
+                        "unified memtable rotation could not open WAL segment {new_gen}: {error}"
+                    ));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Some(prepared))
     }
 
     /// The second half of a rotation: gate commits, swap the memtable for an
@@ -1348,7 +1378,7 @@ mod tests {
         }
         let store = test_store_with(&dir, &[(7, reverse.clone()), (8, default_comparator())]);
         check(&store);
-        store.rotate(true);
+        store.rotate(true).unwrap();
         let imm = store.sealed().pop().expect("the rotation sealed the replayed memtable");
         assert_eq!(
             split_ranges_by_cf(&imm),
@@ -1389,7 +1419,7 @@ mod tests {
         assert_eq!(store.covering_seq(7, b"k5", 10), None);
         assert!(store.holds_cf(7));
         assert!(!store.holds_cf(8));
-        store.rotate(true);
+        store.rotate(true).unwrap();
         let imm = store.sealed().pop().unwrap();
         assert!(split_ranges_by_cf(&imm).is_empty(), "an empty interval is no fragment");
     }
@@ -1404,9 +1434,9 @@ mod tests {
         let gen = |s: &UnifiedStore| s.state.read().wal_gen;
         let first = gen(&store);
         store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
-        store.rotate(true);
+        store.rotate(true).unwrap();
         store.apply_with_ranges(&[(7, record(b"b", 2))], &[]).unwrap();
-        store.rotate(true);
+        store.rotate(true).unwrap();
         let (older, newer) = {
             let s = store.state.read();
             assert_eq!(s.imm.len(), 2);
@@ -1462,7 +1492,7 @@ mod tests {
         let mut old = crate::range_tombstone::RangeMask::default();
         store.add_range_sources(&mut old, 7, &default_comparator(), None, None, &registry);
         let old_bytes = registry.stats().0;
-        store.rotate(true);
+        store.rotate(true).unwrap();
         assert_eq!(store.state.read().imm.len(), 1);
         store
             .apply_with_ranges(
@@ -1534,13 +1564,13 @@ mod tests {
         let store = test_store(&dir);
         let first = store.state.read().wal_gen;
         store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
-        let next = store.prepare_rotation(true).expect("a non-empty memtable");
+        let next = store.prepare_rotation(true).unwrap().expect("a non-empty memtable");
         assert!(store.rot.lock().preparing);
         assert_eq!(store.state.read().wal_gen, first, "nothing is swapped yet");
 
         store.apply_with_ranges(&[(7, record(b"b", 2))], &[]).unwrap();
         assert!(
-            store.prepare_rotation(false).is_none(),
+            store.prepare_rotation(false).unwrap().is_none(),
             "a size-triggered rotation must return while one is in flight"
         );
 
@@ -1563,7 +1593,7 @@ mod tests {
         store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
         let unused = wal_path(dir.path().to_str().unwrap(), first + 1);
 
-        let next = store.prepare_rotation(true).expect("a non-empty memtable");
+        let next = store.prepare_rotation(true).unwrap().expect("a non-empty memtable");
         assert!(std::path::Path::new(&unused).exists(), "the segment is open");
         drop(next);
         assert!(!store.rot.lock().preparing, "the claim was given back");
@@ -1575,7 +1605,7 @@ mod tests {
 
         // Not waiting for ever on the abandoned claim, and at the generation
         // the abandoned rotation had taken.
-        store.rotate(true);
+        store.rotate(true).unwrap();
         let s = store.state.read();
         assert_eq!(s.wal_gen, first + 1);
         assert_eq!(s.imm.len(), 1);
@@ -1593,10 +1623,10 @@ mod tests {
             let store = test_store(&dir);
             let first = store.state.read().wal_gen;
             store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
-            let next = store.prepare_rotation(true).expect("a non-empty memtable");
+            let next = store.prepare_rotation(true).unwrap().expect("a non-empty memtable");
             let waiter = {
                 let store = store.clone();
-                std::thread::spawn(move || store.rotate(true))
+                std::thread::spawn(move || store.rotate(true).unwrap())
             };
             // Let the forced rotation reach its wait for the claim.
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1659,7 +1689,7 @@ mod tests {
         let rotator = store.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
-            rotator.rotate(true);
+            rotator.rotate(true).unwrap();
             tx.send(()).unwrap();
         });
         assert!(

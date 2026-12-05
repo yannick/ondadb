@@ -381,12 +381,12 @@ impl DB {
         let (mut manifest, cfs) = if self.inner.opts.read_only {
             let cfs: Vec<Arc<ColumnFamily>> = self.inner.cfs.read().values().cloned().collect();
             for cf in &cfs {
-                cf.rotate_memtable(true);
+                cf.rotate_memtable(true)?;
             }
             // The unified store's replayed data as well, so that
             // `write_sealed_memtables` sees all of it.
             if let Some(u) = &self.inner.unified {
-                u.rotate(true);
+                u.rotate(true)?;
             }
             // `recover_catalog`, not `Manifest::load`: with 2.2's edit log the
             // snapshot on disk is only the whole catalog once the log has been
