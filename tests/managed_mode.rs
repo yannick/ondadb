@@ -153,6 +153,7 @@ fn reopen_buffered(path: &str, unified: bool) -> (DB, Arc<ColumnFamily>) {
 /// environment names a scenario.
 #[test]
 fn managed_crash_helper() {
+    let _forks = no_forks();
     let (Ok(path), Ok(scenario)) = (
         std::env::var(CRASH_DIR_ENV),
         std::env::var(CRASH_SCENARIO_ENV),
@@ -281,6 +282,25 @@ fn managed_crash_helper() {
 }
 
 /// Run `scenario` against `path` in a child that dies with the database open.
+/// Keeps the tests that spawn a child process apart from every other test in
+/// this binary, as `tests/format_upgrade.rs` does and for the same reason: a
+/// child is forked with a copy of every descriptor the process has open and
+/// keeps the copies until it execs, so a `LOCK` another test had open at the
+/// fork stays held for a moment after that test closed its database, and its
+/// next open of the same directory finds it taken. A property of forking in
+/// a threaded process, not of the engine.
+static FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Held by a test that spawns no process, for its whole body.
+fn no_forks() -> std::sync::RwLockReadGuard<'static, ()> {
+    FORKS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by a test that spawns a child, for its whole body.
+fn forking() -> std::sync::RwLockWriteGuard<'static, ()> {
+    FORKS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn run_crash(path: &str, scenario: &str, unified: bool, edit_log: bool) {
     let layout = if unified { "unified" } else { "per_cf" };
     let catalog = if edit_log { "edits" } else { "snapshot" };
@@ -304,6 +324,7 @@ fn catalog(path: &str) -> ondadb::manifest::Manifest {
 /// good, and the visible sequence passes them in one step.
 #[test]
 fn admission_is_strictly_increasing_and_closes_gaps() {
+    let _forks = no_forks();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (db, cf) = create(&path_of(&dir), unified);
@@ -341,6 +362,7 @@ fn admission_is_strictly_increasing_and_closes_gaps() {
 /// Every record of one commit carries the commit's sequence.
 #[test]
 fn a_commit_is_one_sequence_however_many_records() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     put_at(&db, &cf, b"gone", b"x", 3);
@@ -366,6 +388,7 @@ fn a_commit_is_one_sequence_however_many_records() {
 /// the next transaction.
 #[test]
 fn a_conflict_consumes_no_sequence() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     put_at(&db, &cf, b"k", b"0", 5);
@@ -388,6 +411,7 @@ fn a_conflict_consumes_no_sequence() {
 /// commit there whether or not it wrote anything.
 #[test]
 fn an_empty_commit_consumes_its_sequence() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), true);
     let mut t = db.begin();
@@ -405,6 +429,7 @@ fn an_empty_commit_consumes_its_sequence() {
 /// some order, and the visible sequence ends at the highest admitted.
 #[test]
 fn concurrent_admission_never_admits_out_of_order() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), true);
     let db = Arc::new(db);
@@ -450,6 +475,7 @@ fn concurrent_admission_never_admits_out_of_order() {
 /// Everything that would allocate a sequence refuses with `ManagedMode`.
 #[test]
 fn allocating_paths_are_refused() {
+    let _forks = no_forks();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (db, cf) = create(&path_of(&dir), unified);
@@ -492,6 +518,7 @@ fn allocating_paths_are_refused() {
 /// The managed API on a database that allocates its own sequences.
 #[test]
 fn managed_apis_need_a_managed_database() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let db = DB::open(Options::new(path_of(&dir))).unwrap();
     let cf = db
@@ -524,6 +551,7 @@ fn managed_apis_need_a_managed_database() {
 
 #[test]
 fn reads_at_a_sequence_see_exactly_that_history() {
+    let _forks = no_forks();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (db, cf) = create(&path_of(&dir), unified);
@@ -592,6 +620,7 @@ fn reads_at_a_sequence_see_exactly_that_history() {
 /// writes against everything admitted since.
 #[test]
 fn a_transaction_at_a_sequence_validates_from_there() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     put_at(&db, &cf, b"k", b"v1", 10);
@@ -633,6 +662,7 @@ fn a_transaction_at_a_sequence_validates_from_there() {
 /// enforced on every read at a sequence with its own error.
 #[test]
 fn the_floor_is_monotonic_and_enforced_on_reads() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     assert_eq!(db.discard_seq(), Some(0));
@@ -679,6 +709,7 @@ fn the_floor_is_monotonic_and_enforced_on_reads() {
 /// a reader registering during it used to slip in below the new floor.)
 #[test]
 fn the_floor_never_passes_a_reader_that_got_in() {
+    let _forks = no_forks();
     use std::sync::atomic::{AtomicBool, Ordering};
     const TOP: u64 = 100;
     let dir = tempfile::tempdir().unwrap();
@@ -749,6 +780,7 @@ fn the_floor_never_passes_a_reader_that_got_in() {
 /// catalog that carries it names a last commit the directory really holds.
 #[test]
 fn the_floor_survives_a_crash_and_a_clean_close() {
+    let _forks = forking();
     for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -810,6 +842,7 @@ fn the_floor_survives_a_crash_and_a_clean_close() {
 /// could tell apart is reclaimed.
 #[test]
 fn compaction_keeps_what_the_floor_still_names() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     for (i, seq) in [10u64, 20, 30, 40].into_iter().enumerate() {
@@ -885,6 +918,7 @@ fn compaction_keeps_what_the_floor_still_names() {
 /// the floor is the lower of the two.
 #[test]
 fn a_live_reader_and_the_floor_bound_compaction_together() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     for (i, seq) in [10u64, 20, 30].into_iter().enumerate() {
@@ -909,6 +943,7 @@ fn a_live_reader_and_the_floor_bound_compaction_together() {
 /// shadowed — which the floor is still holding.
 #[test]
 fn an_expired_version_above_the_floor_keeps_masking() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let (db, cf) = create(&path_of(&dir), false);
     put_at(&db, &cf, b"k", b"forever", 10);
@@ -938,6 +973,7 @@ fn an_expired_version_above_the_floor_keeps_masking() {
 /// between the two.
 #[test]
 fn replay_readmits_at_the_recorded_sequences() {
+    let _forks = forking();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -999,6 +1035,7 @@ fn replay_readmits_at_the_recorded_sequences() {
 /// the catalog names no sequence, and the visible one is the last frame's.
 #[test]
 fn the_visible_sequence_is_recovered_from_the_wal_alone() {
+    let _forks = forking();
     for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -1051,6 +1088,7 @@ fn wal_files(path: &str) -> Vec<std::path::PathBuf> {
 /// from a sequence the sequencer skipped.
 #[test]
 fn a_managed_database_writes_one_wal_stream() {
+    let _forks = no_forks();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -1085,6 +1123,7 @@ fn a_managed_database_writes_one_wal_stream() {
 /// segment's first stripe into its third.
 #[test]
 fn replay_reads_every_stripe_a_managed_segment_has() {
+    let _forks = forking();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -1128,6 +1167,7 @@ fn replay_reads_every_stripe_a_managed_segment_has() {
 /// replay brings all of it back or none.
 #[test]
 fn a_unified_commit_spans_families_at_one_sequence() {
+    let _forks = forking();
     let dir = tempfile::tempdir().unwrap();
     let path = path_of(&dir);
     run_crash(&path, "families", true, false);
@@ -1146,6 +1186,7 @@ fn a_unified_commit_spans_families_at_one_sequence() {
 /// not; the refusal consumes nothing.
 #[test]
 fn a_per_family_commit_across_families_is_refused() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let db = open(&path_of(&dir), false);
     let a = db
@@ -1170,6 +1211,7 @@ fn a_per_family_commit_across_families_is_refused() {
 /// be admitted again.
 #[test]
 fn the_last_admitted_commit_rides_with_the_floor() {
+    let _forks = forking();
     for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -1214,6 +1256,7 @@ fn the_last_admitted_commit_rides_with_the_floor() {
 /// would vouch for sequence 7 over a log that ends at 5.
 #[test]
 fn the_catalog_never_names_a_commit_the_wal_does_not_hold() {
+    let _forks = forking();
     for scenario in ["buffered_snapshot", "buffered_floor"] {
         for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
@@ -1244,6 +1287,7 @@ fn the_catalog_never_names_a_commit_the_wal_does_not_hold() {
 /// earlier sync covered. The lost commit's sequence is admitted again.
 #[test]
 fn a_lost_wal_tail_is_not_in_the_catalog() {
+    let _forks = forking();
     for (unified, edit_log) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -1272,6 +1316,7 @@ fn a_lost_wal_tail_is_not_in_the_catalog() {
 /// has fail-stopped. A reopen finds the last commit that returned `Ok`.
 #[test]
 fn a_failed_commit_is_never_recorded_as_admitted() {
+    let _forks = no_forks();
     for (edit_log, ending) in [
         (false, "close"),
         (true, "close"),
@@ -1460,6 +1505,7 @@ fn check_overlap(db: &DB, cf: &Arc<ColumnFamily>, from: u64, when: &str) {
 /// a commit has a sequence of its own.)
 #[test]
 fn overlapping_range_deletes_in_one_commit_delete_their_union() {
+    let _forks = forking();
     for unified in [false, true] {
         let label = |when: &str| format!("unified={unified} {when}");
         let dir = tempfile::tempdir().unwrap();
@@ -1519,6 +1565,7 @@ fn overlapping_range_deletes_in_one_commit_delete_their_union() {
 /// catalog, and every later open must ask for what the catalog says.
 #[test]
 fn the_open_mode_must_match_the_catalog() {
+    let _forks = no_forks();
     for unified in [false, true] {
         // A database with history cannot become managed.
         let dir = tempfile::tempdir().unwrap();
@@ -1567,6 +1614,7 @@ fn the_open_mode_must_match_the_catalog() {
 /// An existing database that never held anything is still "being created".
 #[test]
 fn an_empty_database_may_become_managed() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let path = path_of(&dir);
     DB::open(Options::new(&path)).unwrap().close().unwrap();
@@ -1586,6 +1634,7 @@ fn an_empty_database_may_become_managed() {
 /// and moves nothing.
 #[test]
 fn a_read_only_handle_reads_history_and_moves_nothing() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let path = path_of(&dir);
     {
@@ -1615,6 +1664,7 @@ fn a_read_only_handle_reads_history_and_moves_nothing() {
 /// keeps.
 #[test]
 fn managed_mode_and_layout_migration_do_not_combine() {
+    let _forks = no_forks();
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(&path_of(&dir), true);
     opts.migrate_to_unified = true;
@@ -1627,6 +1677,7 @@ fn managed_mode_and_layout_migration_do_not_combine() {
 /// and the admission point they were taken at.
 #[test]
 fn a_copy_carries_the_mode_the_floor_and_the_sequence() {
+    let _forks = no_forks();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&dir);
@@ -1674,6 +1725,7 @@ fn a_copy_carries_the_mode_the_floor_and_the_sequence() {
 /// no table records — and nothing made after it.
 #[test]
 fn a_copy_names_the_last_commit_of_its_cut() {
+    let _forks = no_forks();
     for unified in [false, true] {
         for edit_log in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1716,6 +1768,7 @@ fn a_copy_names_the_last_commit_of_its_cut() {
 /// back, which is the one thing a managed catalog never does.
 #[test]
 fn a_managed_database_refuses_unsynced_tables() {
+    let _forks = no_forks();
     for unified in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options(&path_of(&dir), unified);
@@ -1737,6 +1790,7 @@ fn a_managed_database_refuses_unsynced_tables() {
 /// with no `HistoryDiscarded` to say so.
 #[test]
 fn a_part_is_attached_only_below_the_floor() {
+    let _forks = no_forks();
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();
     // A database whose floor is 50: `k` had two versions below it, and
