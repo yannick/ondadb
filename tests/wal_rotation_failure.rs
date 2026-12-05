@@ -98,7 +98,11 @@ fn forced_rotation_fails(unified: bool) {
         db.poisoned().is_some(),
         "the failed rotation did not fail-stop the database"
     );
-    assert_eq!(acknowledged.len(), 1, "a fail-stopped database took a write");
+    assert_eq!(
+        acknowledged.len(),
+        1,
+        "a fail-stopped database took a write"
+    );
 }
 
 #[test]
@@ -157,7 +161,11 @@ fn size_triggered_rotation_fails(unified: bool) {
         db.poisoned().is_some(),
         "the failed rotation did not fail-stop the database"
     );
-    assert_eq!(acknowledged.len(), 1, "a fail-stopped database took a write");
+    assert_eq!(
+        acknowledged.len(),
+        1,
+        "a fail-stopped database took a write"
+    );
 }
 
 #[test]
