@@ -161,6 +161,7 @@ the two unexamined candidates.
 | `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: flush workers take it holding nothing, and the unlinking itself happens after it is dropped |
 | `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for the capacity reservation |
 | `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after. Also held by a checkpoint or backup from before its cut until the memtables it sealed are flushed (`DB::plan_snapshot`), so no family is created, dropped or cleared in between; it is then taken **before** `commit_mu`, and no commit path takes it |
+| `DbInner::enable_mu` | the capability word against concurrent `enable_capability` calls | one enable: staging → snapshot write → switch, taking `manifest_mu` under it. Also held by a checkpoint or backup, after `cf_lifecycle_mu` and before `commit_mu`, from before its cut until the cut's flushes are in (`DbInner::hold_capabilities`): those flushes read the live word. No commit, flush or compaction path takes it |
 | `DbInner::manifest_mu` | manifest rebuild + save; under `CAP_MANIFEST_EDITS` also the edit append, the publish step and the snapshot-compaction trigger | whole `persist_manifest`, a whole `catalog_txn`, or a whole capability enable (`enable_capability`: staging, snapshot write and the switch of the capability word, so no transaction lands between them); a checkpoint's cut holds it across its seals, the snapshot write and the catalog load |
 | `DbInner::publish` (Mutex) | publish cursor | short |
 | `DbInner::file_deletion.paused` | pause counter + deferred-delete list | short; `pause_deletions` returns an RAII guard. Never held across the unlink or the channel send |
@@ -188,7 +189,7 @@ Order among the four that meet: `cf_lifecycle_mu` → `manifest_mu` → `cfs` �
 the registry lock they used before 2.2.
 
 A checkpoint's cut takes the longest chain in the engine, all of it in that
-direction: `cf_lifecycle_mu` → `commit_mu` → `manifest_mu` →
+direction: `cf_lifecycle_mu` → `enable_mu` → `commit_mu` → `manifest_mu` →
 `ColumnFamily::rot` → `state` (§ Checkpoint cut).
 
 Other safe patterns used: rotation drops `rot` while opening the next WAL file;
@@ -738,7 +739,24 @@ swaps memtable+WAL under `state.write()`, closes the old WAL, clears
 `rotating`, notifies, and enqueues the flush job. `rotate_memtable` (unified:
 `rotate`) runs one after the other; only the cut runs every family's first
 half before any second half. A prepared rotation that is dropped instead of
-completed gives its claim back and removes the segment it opened.
+completed closes and unlinks the segment it opened and **then** gives its
+claim back: a forced rotation waiting for the claim opens the same
+generation's path, and let in first it adopted the files about to be unlinked
+as the active WAL.
+
+**A rotation that cannot open its next segment does not happen.**
+`prepare_rotation` returns the error, gives the claim back, leaves the memtable
+and its WAL as they are, and fail-stops the database, as a failed WAL append or
+fsync does. `flush_memtable`, a checkpoint's cut and `close` return it; a commit
+whose size asked for the rotation stays acknowledged (it is durable in the
+segment it was written to) and the next commit is refused as `Poisoned`. Through
+0.20.1 the failed open was swallowed and the rotation completed with
+`wal = None`: in the per-family layout every later write to the family failed
+with `ReadOnly("wal unavailable")`, and in the unified store every later
+commit skipped its log append and was acknowledged anyway. The unified apply
+now refuses a commit when the store has no WAL, as the per-family one always
+did. Injected through `util::fault::Call::WalOpen`; tests in
+`tests/wal_rotation_failure.rs`.
 
 Consequences agents rely on:
 - An imm memtable has no writers, ever. `FlushMerge`/`ShardCursor` and
@@ -811,7 +829,8 @@ every family and one catalog edit publishes the split.
 
 The protocol, in `DB::plan_snapshot`:
 
-1. `cf_lifecycle_mu`, held to the end of step 5.
+1. `cf_lifecycle_mu`, then `enable_mu` (`DbInner::hold_capabilities`), both
+   held to the end of step 5.
 2. No commit excluded yet: `prepare_rotation` on every memtable that holds
    writes (each family's own, and the unified store's). This is the half of a
    rotation that creates a WAL segment and fsyncs it.
@@ -844,10 +863,12 @@ are published, which is why the slot and not the queue decides. A flush that
 ends without publishing (a failed write, a fail-stop, workers gone) marks its
 slot abandoned, and the checkpoint fails rather than copy a catalog without it.
 
-**Why it cannot deadlock.** The chain is `cf_lifecycle_mu` → `commit_mu` →
-`manifest_mu` → `rot` → `state`: the documented direction throughout
-(`publish_flush` takes `rot` then `state` under `manifest_mu`), and no commit
-path takes `cf_lifecycle_mu`. What the critical section waits for needs none
+**Why it cannot deadlock.** The chain is `cf_lifecycle_mu` → `enable_mu` →
+`commit_mu` → `manifest_mu` → `rot` → `state`: the documented direction
+throughout (`publish_flush` takes `rot` then `state` under `manifest_mu`;
+`enable_capability` takes `enable_mu` holding nothing and `manifest_mu` under
+it), and no commit, flush or compaction path takes `cf_lifecycle_mu` or
+`enable_mu`. What the critical section waits for needs none
 of its locks: `active_writers` to drain (writers hold a slot only inside their
 commit, so none is active), or another thread's rotation in flight (`rot` and
 `state` only). What the cut holds while it *waits for* `commit_mu` is its
@@ -871,18 +892,45 @@ every fsync is `F_FULLFSYNC`; a `--release` build, one writer, a
 checkpoint every 100 ms): 55–150 ms for 2 families and 180–370 ms for 8 in the
 per-family layout, 27–54 ms for 8 families in the unified layout. Sealing with
 the segment created under the lock measured 290–460 ms and 730–1500 ms.
-Creating, dropping and clearing a family wait for the whole of steps 1–5.
+Creating, dropping and clearing a family, and enabling a format capability,
+wait for the whole of steps 1–5.
 
-Two things changed with it. A **fail-stopped** database refuses a checkpoint
-(`Poisoned`): its memtables will never be flushed, and the old code copied the
-catalog without them. And `recover_catalog` runs under `manifest_mu`; read
-outside it, a snapshot compaction between its two file reads left a snapshot
-older than the log's base, which it reports as `Corruption`.
+**Why the capability word is held.** The cut's catalog declares the word as it
+stood at the cut, and the cut's memtables are flushed afterwards by writers
+that read the **live** word (`ColumnFamily::writer_opts`). A capability
+enabled in between — prefix-delta blocks, say — was used by a table of the
+copy whose `MANIFEST` did not declare it, the one thing a capability exists to
+rule out. Declaring the later word in the copy would not be the database at
+the cut either: an enable may carry a catalog change (`prepare_capability`
+stamps every table for `CAP_PERIODIC_AGE`) that the copy would then hold by
+halves. So no capability is taken between the cut and its last flush.
 
-Not covered: a family dropped or cleared while the files are being **copied**
-(step 6, after `cf_lifecycle_mu` is released) removes its directory, and the
-copy then fails on a missing file. It fails before its `MANIFEST` is written,
-so no copy is left that claims to be whole.
+**The copy's files (step 6).** `cf_lifecycle_mu` is released before the files
+are copied, so the source's catalog moves on while they are read: compaction
+retires tables of the cut, a family is dropped or cleared, a part is detached.
+The copy is unaffected because every one of those retires its table files
+through `remove_sst_file`, which the copy's `pause_deletions` defers
+(invariant 6). Through 0.20.1 three paths went around it: a drop and a clear
+removed the family's directory outright, and `detach_part` renamed the part's
+files away; a copy cut with those tables in it failed on a missing file
+(before its `MANIFEST`, so nothing claimed to be whole). Now a drop or clear
+under a pause hands the family's default-tier tables to the deferred list and
+removes the rest of the directory at once — the old WAL must not be found by
+a family re-created under the name — and a detach links each file into
+`detached/<partition>` and retires the old name. None of them waits for the
+copy. A family dropped under a pause leaves its directory behind, empty once
+the pause ends, unless the name is reused: removing it later would race a
+family created into it, and an open ignores the directory of a family its
+catalog does not name. (`DbInner::remove_family_files` reads the pause once,
+which is exact for a snapshot: the drop holds `cf_lifecycle_mu`, the snapshot
+takes it for its cut and pauses before that.)
+
+Two more things changed with the cut. A **fail-stopped** database refuses a
+checkpoint (`Poisoned`): its memtables will never be flushed, and the old code
+copied the catalog without them. And `recover_catalog` runs under
+`manifest_mu`; read outside it, a snapshot compaction between its two file
+reads left a snapshot older than the log's base, which it reports as
+`Corruption`.
 
 Tests: `tests/checkpoint_cut.rs`.
 

@@ -315,7 +315,10 @@ impl DB {
     /// started after the call returned is not. No WAL is copied: every
     /// memtable is sealed at that instant and flushed, and commits wait only
     /// for the seal (see `docs/concurrency-and-safety.md` § Checkpoint cut).
-    /// Creating, dropping and clearing a column family wait for those flushes.
+    /// Creating, dropping and clearing a column family, and enabling a format
+    /// capability, wait for those flushes. Dropping or clearing a family or
+    /// detaching a part while the files are copied does not disturb the copy:
+    /// it holds them as they were at that instant.
     ///
     /// A database that has fail-stopped refuses with
     /// [`OndaError::Poisoned`]: its memtables can no longer be flushed.

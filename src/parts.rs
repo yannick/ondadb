@@ -340,7 +340,9 @@ pub trait MovePhaseObserver: Send + Sync {
 impl DB {
     /// Detach the bottom-level part for `partition`: remove its tables from the
     /// catalog in one atomic manifest record and move their file pairs to
-    /// `<cf-dir>/detached/<partition>`. New reads no longer see the range;
+    /// `<cf-dir>/detached/<partition>` (linked there, the old names then
+    /// retired like any obsolete table — at once, or when a checkpoint or
+    /// backup that still names them is done). New reads no longer see the range;
     /// iterators opened beforehand are unaffected (see the [module
     /// docs](crate::parts) — this is **not** snapshot-consistent).
     ///

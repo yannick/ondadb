@@ -1085,7 +1085,10 @@ commit order across every family**: every memtable is sealed inside one
 `commit_mu` critical section, the catalog is persisted and loaded back as it
 stands there, and the copy is that catalog plus the tables those sealed
 memtables flush to — each flush reports them in its memtable's `FlushSlot` —
-whatever else the live catalog gains while they are written. Flushing the
+whatever else the live catalog gains while they are written. No capability is
+enabled between the cut and those flushes, and a drop, a clear or a detach
+while the files are copied retires its tables through the deletion pause like
+any compaction, so the copy keeps them. Flushing the
 families one after another, as 0.20.1 and earlier did, put a later commit in
 the copy without an earlier one to another family. Protocol, deadlock argument
 and cost: `docs/concurrency-and-safety.md` § Checkpoint cut.
