@@ -1,14 +1,15 @@
 # Upgrading ondaDB
 
 This guide covers moving an application and its databases from ondaDB
-**0.9.x** to **0.20.x**, the yoloDB parity line. It is about what you have to
+**0.9.x** to **0.23.x**, the yoloDB parity line. It is about what you have to
 do; `CHANGELOG.md` has the full list of what changed and why.
 
 | From | To | On-disk format | What you do |
 |---|---|---|---|
-| 0.9.x | 0.20.x | 0.9 → yoloDB epoch 1 (breaking) | Plan the one-time upgrade below; fix the API breaks |
-| 0.10.x | 0.20.x | unchanged, plus one capability bit taken at open | Read [Rollback](#rollback-and-mixed-versions) before you deploy |
-| 0.20.x | 0.20.y | unchanged | Nothing |
+| 0.9.x | 0.23.x | 0.9 → yoloDB epoch 1 (breaking) | Plan the one-time upgrade below; fix the API breaks. Upgrade before 0.28.0, which no longer reads 0.9 |
+| 0.10.x | 0.23.x | unchanged, plus one capability bit taken at open | Read [Rollback](#rollback-and-mixed-versions) before you deploy |
+| 0.20.x | 0.23.x | unchanged; two new one-way bits, taken only by features you use | Add arms for three new `OndaError` variants and the new `DbStats` fields ([API changes](#2-api-changes)); read [Range deletes in the unified layout](#range-deletes-in-the-unified-layout-0230) if it applies |
+| 0.23.x | 0.23.y | unchanged | Nothing |
 
 ## In short
 
@@ -133,8 +134,8 @@ None changes behaviour silently.
 | a family could name only a built-in comparator | `Options::comparators` registers custom ones by name. A name that is neither built-in nor registered refuses the open (`InvalidArgs`), before anything is written | 0.10.2 |
 | `flush_memtable` under the unified layout flushed nothing | it seals the shared memtable and waits for its flush | 0.20.0 |
 | `close` on a read-only handle with unresolved prepares returned `Busy` | it closes; the prepares stay on disk for the next writer | 0.20.0 |
-| — | new error variants `OndaError::ManagedMode` (`-19`), `SequenceRejected` (`-20`) and `HistoryDiscarded` (`-21`), returned only by the managed-sequence API. An exhaustive `match` on `OndaError` needs arms | unreleased |
-| — | `DbStats` gained five `managed_*` counters. A struct literal without `..Default::default()` needs them | unreleased |
+| — | new error variants `OndaError::ManagedMode` (`-19`), `SequenceRejected` (`-20`) and `HistoryDiscarded` (`-21`), returned only by the managed-sequence API. An exhaustive `match` on `OndaError` needs arms | 0.23.0 |
+| — | `DbStats` gained five `managed_*` counters. A struct literal without `..Default::default()` needs them | 0.23.0 |
 
 A family with a custom comparator must register it in `Options::comparators`
 under the same name on **every** open, as with `Options::merge_fns`.
@@ -243,7 +244,7 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
   prepare holding range deletes too (`CAP_PREPARED_RANGE_DELETES`; both
   engines must implement the bit before either writes one).
 
-## Range deletes in the unified layout (after 0.20.1)
+## Range deletes in the unified layout (0.23.0)
 
 Read this if you open databases with `Options::unified_memtable`, have a
 column family whose comparator is not byte order (`reverse`, `int64`,
@@ -255,7 +256,7 @@ Releases 0.9.0 to 0.20.1 read such a range delete in byte order. Depending on
 the comparator and the bounds, the delete was acknowledged and did nothing, or
 it deleted the keys byte order puts between its bounds, which leaves keys
 inside the range readable and deletes keys **outside** it. `CHANGELOG.md` has
-the cases. The release after 0.20.1 reads every range delete in the family's
+the cases. 0.23.0 reads every range delete in the family's
 order. What you see when you upgrade depends on where the delete was when the
 old version last touched it:
 
