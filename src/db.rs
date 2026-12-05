@@ -2000,6 +2000,12 @@ impl DbInner {
         // staging and the switch slipped past both: under `CAP_PERIODIC_AGE`
         // its table kept no age and was never eligible for the periodic
         // trigger (`stamp_for_install` is the other half).
+        //
+        // The snapshot names a managed database's last durable commit, so the
+        // WAL is synced first, outside `manifest_mu`, as `persist_manifest`
+        // does (best effort for the same reason: a failed sync fail-stops,
+        // and the snapshot then repeats the last value that was true).
+        let _ = self.sync_admitted();
         let _manifest = self.manifest_mu.lock();
         let previous = self.caps_durable.load(Ordering::SeqCst);
         self.caps_durable.store(previous | bits, Ordering::SeqCst);
