@@ -396,7 +396,10 @@ impl DB {
     /// cleared, no edit log), so a restored prefix is an ordinary database
     /// directory.
     ///
-    /// Memtables are flushed first and obsolete-file deletion is paused for the
+    /// The checkpoint is the source at one instant, cut as a local
+    /// [`checkpoint`](Self::checkpoint) is: the commits it holds are a prefix
+    /// of commit order across every column family. Memtables are sealed at
+    /// that instant and flushed, and obsolete-file deletion is paused for the
     /// whole upload, so no table the catalog names can vanish mid-copy. A
     /// table on any tier — local or S3 — is read where it lives. A read-only
     /// source is accepted: its WAL-replayed memtables are written, into a local
@@ -424,6 +427,10 @@ impl DB {
         }
         let _pause = self.inner.pause_deletions();
         let mut plan = self.plan_snapshot()?;
+        #[cfg(debug_assertions)]
+        for cf in &plan.cfs {
+            crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::SnapshotBeforeCopy);
+        }
         let scratch = ScratchDir::new("objckpt")?;
         let staged_before: HashSet<(String, u64)> = plan
             .manifest

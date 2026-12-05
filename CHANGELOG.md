@@ -143,6 +143,65 @@
   a read-only source set its sequence from the points alone. Nothing on disk
   changes. Found by the review of managed sequence mode.
 
+- **A checkpoint or backup could hold a later commit without an earlier
+  one.** `DB::checkpoint`, `DB::backup` and `DB::checkpoint_to_object_store`
+  copy no WAL: they flush, then copy the tables. They flushed the column
+  families one after another while commits went on, so with more than one
+  family in the per-family layout (`unified_memtable = false`, the default)
+  the copy held each family at a different moment. A commit to the family
+  flushed first could be missing from the copy while a commit made after it,
+  to a family flushed later, was there: a copy the source never looked like,
+  for example an index entry whose row is absent. Each family on its own was
+  always whole, a single-family database was not affected, and neither was the
+  unified layout, whose one rotation seals every family together. The copy is
+  now one instant of the source: every memtable is sealed inside one
+  `commit_mu` critical section, the catalog is taken there, and the copy is
+  that catalog plus the tables those memtables flush to, whatever the source
+  writes, ingests or compacts while they are written. The commits in a copy
+  are a prefix of commit order across all families. What it costs: commits
+  wait while the memtables are sealed, one WAL segment close per family
+  written since its last flush (one in all under the unified layout), and no
+  longer than that — the flushes are not waited for under the lock. Measured
+  on macOS, where every fsync is a full device flush: 30 to 50 ms per such
+  family. Creating, dropping and clearing a family, and enabling a format
+  capability, wait for the checkpoint's flushes (a capability enabled while
+  they run would be used by a table of the copy whose catalog does not declare
+  it). A fail-stopped database now refuses a checkpoint with `Poisoned`
+  instead of copying a catalog without its unflushed memtables, and a
+  checkpoint can no longer fail with a spurious `Corruption` when a manifest
+  snapshot compaction ran while it read the catalog. Nothing on disk changes.
+  See `docs/concurrency-and-safety.md` § Checkpoint cut; tests in
+  `tests/checkpoint_cut.rs`.
+- **A memtable rotation that could not open its next WAL segment went on
+  without a log.** When the open failed (a full disk, no file descriptors
+  left) the error was dropped and the rotation completed with no WAL behind
+  the new memtable. Under the unified layout (`unified_memtable = true`) every
+  commit after that skipped the log and was acknowledged all the same, and
+  nothing was fail-stopped: those writes were in no log, and a crash before
+  their memtable was flushed lost them. In the per-family layout every later write to that family failed with
+  `ReadOnly("wal unavailable")` until the database was reopened. A rotation
+  that cannot open its segment now does not happen: the memtable and its WAL
+  stay as they are and the database fail-stops, as it does for a failed WAL
+  write or fsync. `flush_memtable`, a checkpoint and `close` return the error;
+  the commit whose size asked for the rotation stays acknowledged (it is
+  durable in the segment it was written to) and the next one is refused with
+  `Poisoned`. Reopen to recover; nothing acknowledged is lost. See
+  `docs/concurrency-and-safety.md` § Rotation protocol; tests in
+  `tests/wal_rotation_failure.rs`.
+- **Dropping or clearing a column family, or detaching a part, made a running
+  checkpoint or backup fail.** A copy pauses the deletion of obsolete tables
+  so that every file its catalog names stays on disk while it is read.
+  `drop_column_family` and `clear_column_family` removed the family's
+  directory regardless, and `detach_part` renamed the part's files away, so a
+  copy that had been cut with those tables in it failed with a missing file
+  (before its `MANIFEST` was written: no partial copy was left). All three now
+  go through the pause like a compaction does: the tables stay until the copy
+  is done and are removed then, the copy holds the family or part as it was at
+  the cut, and the drop, clear or detach does not wait. A detach now links the
+  files into `detached/<partition>` and unlinks the old names instead of
+  renaming them (a copy where a hard link cannot be made). A family dropped
+  while a copy runs leaves its empty directory behind.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

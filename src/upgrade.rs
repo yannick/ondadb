@@ -1115,7 +1115,7 @@ mod rebuild {
             legacy.flush_memtable(cf)?;
         }
         if let Some(u) = &legacy.inner.unified {
-            u.rotate(true);
+            u.rotate(true)?;
         }
         // Per family, oldest first.
         let mut added: Vec<(String, SstMeta, Vec<Entry>, Vec<Fragment>)> = Vec::new();

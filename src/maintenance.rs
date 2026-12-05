@@ -305,14 +305,30 @@ impl DB {
         }
     }
 
-    /// Flush all column families and create a checkpoint: a directory of
-    /// hard-linked SSTables plus a copy of the manifest.
+    /// Create a checkpoint: a directory of hard-linked SSTables plus a copy of
+    /// the manifest, openable as a database of its own.
+    ///
+    /// The checkpoint is the source at **one instant**: the commits it holds
+    /// are a prefix of commit order across every column family, so a commit is
+    /// never in it without the commits made before it, whichever families
+    /// they wrote. A commit that returned before the call is in it; one that
+    /// started after the call returned is not. No WAL is copied: every
+    /// memtable is sealed at that instant and flushed, and commits wait only
+    /// for the seal (see `docs/concurrency-and-safety.md` § Checkpoint cut).
+    /// Creating, dropping and clearing a column family, and enabling a format
+    /// capability, wait for those flushes. Dropping or clearing a family or
+    /// detaching a part while the files are copied does not disturb the copy:
+    /// it holds them as they were at that instant.
+    ///
+    /// A database that has fail-stopped refuses with
+    /// [`OndaError::Poisoned`]: its memtables can no longer be flushed.
     pub fn checkpoint(&self, dir: impl AsRef<Path>) -> Result<()> {
         self.snapshot_to(dir.as_ref(), true)
     }
 
     /// Like [`checkpoint`](Self::checkpoint) but copies file bytes instead of
-    /// hard-linking, producing a standalone backup.
+    /// hard-linking, producing a standalone backup. The same one instant of
+    /// the source: the cut is taken first, the bytes are copied afterwards.
     pub fn backup(&self, dir: impl AsRef<Path>) -> Result<()> {
         self.snapshot_to(dir.as_ref(), false)
     }
@@ -322,6 +338,10 @@ impl DB {
         // SSTable that the snapshot's manifest still references. Held until return.
         let _pause = self.inner.pause_deletions();
         let mut plan = self.plan_snapshot()?;
+        #[cfg(debug_assertions)]
+        for cf in &plan.cfs {
+            crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::SnapshotBeforeCopy);
+        }
 
         std::fs::create_dir_all(dir)?;
         for cfm in &plan.manifest.cfs {
@@ -343,46 +363,59 @@ impl DB {
     /// `pause_deletions` guard (which must outlive every use of the plan: it is
     /// what keeps the listed source files on disk).
     ///
-    /// Flushes every family (on a read-only source this only seals the
-    /// replayed memtables — the caller writes them with
-    /// `write_sealed_memtables`), persists the catalog, and loads it back with
-    /// `recover_catalog`. The returned manifest already names every table at
-    /// its snapshot-relative place (tier and object cleared), and `files` lists
+    /// The copy is **one instant of the source**: the commits it holds are a
+    /// prefix of commit order across every family, never one family as of now
+    /// and another as of a moment ago. `DbInner::cut_for_snapshot` seals every
+    /// memtable inside one `commit_mu` critical section and captures the
+    /// catalog there; this then waits, with no commit excluded, for exactly
+    /// those memtables to flush and adds the tables they published. What the
+    /// live catalog gains meanwhile — a later memtable's table, an ingestion,
+    /// a compaction's output — is not in the copy; with deletions paused every
+    /// file the cut names is still on disk whatever compaction retired since.
+    /// `cf_lifecycle_mu` is held throughout, so no family is created, dropped
+    /// or cleared between the cut and the last of its flushes, and so is the
+    /// capability word (`DbInner::hold_capabilities`): a flush of the cut
+    /// never writes a table using a capability the copy does not declare.
+    ///
+    /// A read-only source has no writer to cut against: its replayed memtables
+    /// are only sealed here, and the caller writes them with
+    /// `write_sealed_memtables`.
+    ///
+    /// The returned manifest already names every table at its
+    /// snapshot-relative place (tier and object cleared), and `files` lists
     /// each `.klog` / non-empty `.vlog` with the backend and path it is read
     /// from — so a local checkpoint and an object-store checkpoint copy the
     /// exact same set.
     pub(crate) fn plan_snapshot(&self) -> Result<SnapshotPlan> {
-        let cfs: Vec<Arc<ColumnFamily>> = self.inner.cfs.read().values().cloned().collect();
-        // Flush memtables so all data lives in SSTables, then persist manifest.
-        for cf in &cfs {
-            match self.flush_memtable(cf) {
-                // Dropped since the list was taken: the catalog persisted
-                // below no longer names it either.
-                Err(OndaError::NotFound) => {}
-                other => other?,
+        let (mut manifest, cfs) = if self.inner.opts.read_only {
+            let cfs: Vec<Arc<ColumnFamily>> = self.inner.cfs.read().values().cloned().collect();
+            for cf in &cfs {
+                cf.rotate_memtable(true)?;
             }
-        }
-        let read_only = self.inner.opts.read_only;
-        if read_only {
-            // Same effect as the per-family rotations above: seal the unified
-            // store's replayed data so `write_sealed_memtables` sees all of it.
+            // The unified store's replayed data as well, so that
+            // `write_sealed_memtables` sees all of it.
             if let Some(u) = &self.inner.unified {
-                u.rotate(true);
+                u.rotate(true)?;
             }
-        }
-        self.inner.persist_manifest()?;
-
-        // Load the manifest and link exactly the files it references. With deletions
-        // paused, every file any persisted manifest lists still exists on disk, so
-        // the copied catalog and the copied files are guaranteed consistent — even if
-        // a compaction rewrote the live manifest after our persist above.
-        // `recover_catalog`, not `Manifest::load`: with 2.2's edit log the
-        // snapshot on disk is only the whole catalog once the log has been
-        // replayed into it. A read-only source cannot force a compaction
-        // (`persist_manifest` returns early), so loading the bare snapshot there
-        // would silently drop every edit since the last one — which is what
-        // would make the "read-only-capable backup" claim false.
-        let mut manifest = crate::manifest_edit::recover_catalog(&self.inner.dir)?;
+            // `recover_catalog`, not `Manifest::load`: with 2.2's edit log the
+            // snapshot on disk is only the whole catalog once the log has been
+            // replayed into it, and a read-only source cannot force a
+            // compaction — loading the bare snapshot would silently drop every
+            // edit since the last one, which is what would make the
+            // "read-only-capable backup" claim false.
+            (
+                crate::manifest_edit::recover_catalog(&self.inner.dir)?,
+                cfs,
+            )
+        } else {
+            let _lifecycle = self.inner.cf_lifecycle_mu.lock();
+            // The cut's flushes write under the capability word its catalog
+            // declares, so the word may not move until they are in.
+            let _capabilities = self.inner.hold_capabilities();
+            let cut = self.inner.cut_for_snapshot()?;
+            let manifest = self.add_cut_flushes(cut.manifest, &cut.pending, cut.seq)?;
+            (manifest, cut.cfs)
+        };
         let mut files = Vec::new();
         for cfm in &mut manifest.cfs {
             let source_cf = cfs
@@ -417,6 +450,80 @@ impl DB {
             files,
             cfs,
         })
+    }
+
+    /// Wait for the memtables a cut sealed and add the tables they flushed to
+    /// to its catalog: the second half of `DbInner::cut_for_snapshot`.
+    ///
+    /// Each flush's tables are replayed as the `AddTable` ops its own catalog
+    /// transaction appended, oldest memtable first, so every family's L0 ends
+    /// in the order the source's had with nothing else published in between.
+    /// None of them is in `manifest` yet: the cut left out every memtable
+    /// whose flush had published.
+    ///
+    /// Fails rather than copy short: on a fail-stopped database, on a flush
+    /// that ended without publishing, and when the workers stop under it.
+    fn add_cut_flushes(
+        &self,
+        manifest: crate::manifest::Manifest,
+        pending: &[Arc<crate::column_family::FlushSlot>],
+        cut_seq: u64,
+    ) -> Result<crate::manifest::Manifest> {
+        let mut edit = crate::manifest_edit::VersionEdit::default();
+        for slot in pending {
+            let tables = loop {
+                match slot.outcome() {
+                    Some(Some(tables)) => break tables,
+                    Some(None) => {
+                        // The usual reason is a fail-stop, and its message is
+                        // the useful one.
+                        self.inner.poison.check()?;
+                        return Err(OndaError::Busy(
+                            "snapshot: a memtable sealed for it was not flushed (its family \
+                             was dropped, or the database is closing); nothing was copied"
+                                .into(),
+                        ));
+                    }
+                    None => {}
+                }
+                self.inner.poison.check()?;
+                if self.inner.workers_stopped() && slot.outcome().is_none() {
+                    return Err(OndaError::Busy(
+                        "snapshot: the database closed before the memtables sealed for it \
+                         were flushed; nothing was copied"
+                            .into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            for (cf, meta) in tables {
+                edit.push(crate::manifest_edit::Op::AddTable {
+                    cf: cf.clone(),
+                    meta: meta.clone(),
+                });
+            }
+        }
+        // Checked once more with every flush in: in the pre-2.2 catalog path a
+        // flush publishes before its manifest rewrite, and one whose rewrite
+        // then failed has fail-stopped the database with its slot filled.
+        self.inner.poison.check()?;
+        // The cut's own sequence, not the one the snapshot was persisted with a
+        // moment later: commits made since are not in the copy.
+        let mut global_seq = cut_seq;
+        let mut next_file_id = manifest.next_file_id;
+        let mut replayer = crate::manifest_edit::CatalogReplayer::new(manifest);
+        replayer.apply(&edit)?;
+        let mut manifest = replayer.finish();
+        // As recovery reconciles them (rule r7): both dominate everything the
+        // catalog names, a table's range tombstones included (`top_seq`). A
+        // flush takes its file id when it runs, which is after the cut.
+        for sst in manifest.cfs.iter().flat_map(|cfm| &cfm.sstables) {
+            global_seq = global_seq.max(sst.top_seq());
+            next_file_id = next_file_id.max(sst.id + 1);
+        }
+        manifest.global_seq = global_seq;
+        manifest.next_file_id = next_file_id;
+        Ok(manifest)
     }
 
     /// Carry a read-only database's memtable data into a snapshot.

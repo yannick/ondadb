@@ -111,6 +111,83 @@ impl SstHandle {
 pub struct ImmMemtable {
     pub mem: Arc<Memtable>,
     pub wal_paths: Vec<String>,
+    /// What its flush published; see [`FlushSlot`].
+    pub(crate) flushed: Arc<FlushSlot>,
+}
+
+/// What became of one sealed memtable's flush, for a checkpoint's cut.
+///
+/// A checkpoint seals every memtable at one instant and copies the catalog as
+/// it stood then, plus the tables those memtables flush to — whatever the
+/// catalog has turned into by the time they land (`DbInner::cut_for_snapshot`).
+/// Reading them back out of the live catalog cannot work: a later memtable's
+/// table, an ingestion or a compaction's output may be in it by then. So each
+/// sealed memtable carries this slot, and its flush says here exactly which
+/// tables it published.
+///
+/// Written once: `published` by the catalog transaction's publish step, under
+/// `manifest_mu` and so after the durable edit (a cut reads the catalog and
+/// the slots under that lock, and must never find a table in both or in
+/// neither), or `abandoned` by any flush that ends without one (a failed
+/// write, a fail-stopped database, a family dropped under it, a worker that
+/// is gone).
+#[derive(Debug, Default)]
+pub(crate) struct FlushSlot(std::sync::OnceLock<Option<Vec<(String, SstMeta)>>>);
+
+impl FlushSlot {
+    /// The flush is in the catalog: `tables` is each `(family, table)` it
+    /// added, empty for a memtable that held nothing.
+    pub(crate) fn published(&self, tables: Vec<(String, SstMeta)>) {
+        let _ = self.0.set(Some(tables));
+    }
+
+    /// The flush ended without a catalog transaction. A no-op once published.
+    pub(crate) fn abandoned(&self) {
+        let _ = self.0.set(None);
+    }
+
+    /// `None` while the flush is still ahead; then `Some(None)` for an
+    /// abandoned flush and `Some(Some(tables))` for a published one.
+    pub(crate) fn outcome(&self) -> Option<Option<&[(String, SstMeta)]>> {
+        self.0.get().map(|tables| tables.as_deref())
+    }
+}
+
+/// A rotation between its two halves: `preparing` is claimed and the next WAL
+/// segment is open ([`ColumnFamily::prepare_rotation`]), to be handed to
+/// [`ColumnFamily::complete_rotation`]. Dropped instead (an error or a panic
+/// between the halves), it gives the claim back and removes the unused
+/// segment, as a rotation that finds its family retiring does: a claim left
+/// behind would stop the family from ever rotating again.
+#[must_use = "complete the rotation; dropping it abandons the segment it opened"]
+pub(crate) struct PreparedRotation {
+    cf: Arc<ColumnFamily>,
+    /// `(generation, path, segment)`; taken by `complete_rotation`.
+    next: Option<(u64, String, Option<Arc<Wal>>)>,
+}
+
+impl Drop for PreparedRotation {
+    fn drop(&mut self) {
+        let Some((_, new_path, new_wal)) = self.next.take() else {
+            return;
+        };
+        // The segment goes first and the claim last. A forced rotation
+        // waiting for the claim opens this same generation's path: let in
+        // while the files were still there it adopted them as the active WAL,
+        // and the unlink below then removed the log under every later commit.
+        // Without a segment (a failed open, which may have created some of
+        // its stripes) the files go all the same; a read-only handle never
+        // creates one and never unlinks.
+        if let Some(w) = new_wal {
+            let _ = w.close();
+        }
+        if !self.cf.ctx.read_only {
+            crate::wal::remove_wal_files(&new_path);
+        }
+        let mut g = self.cf.rot.lock();
+        g.preparing = false;
+        self.cf.cond.notify_all();
+    }
 }
 
 /// What a flush produced, before anything is published (2.2).
@@ -1293,80 +1370,144 @@ impl ColumnFamily {
         res?;
 
         if mem.approx_size() >= self.opts.write_buffer_size as i64 {
-            self.rotate_memtable(false);
+            // Not this commit's error: it is durable in the segment it was
+            // written to. A rotation that failed has fail-stopped the
+            // database, and the next commit is the one refused.
+            let _ = self.rotate_memtable(false);
         }
         Ok(())
     }
 
     /// Seal the active memtable and enqueue it for flush.  `force` rotates even a
     /// small (but non-empty) memtable, used on close.
-    pub(crate) fn rotate_memtable(self: &Arc<Self>, force: bool) {
-        let imm = {
-            let mut g = self.rot.lock();
-            if g.rotating || g.preparing {
-                // A rotation is already in flight. Size-triggered callers can
-                // simply return (every committer past the threshold calls this;
-                // making the losers wait just serializes them behind the swap).
-                // `force` callers (flush/close) must still ensure one happens.
-                if !force {
-                    return;
-                }
-                while g.rotating || g.preparing {
-                    self.cond.wait(&mut g);
-                }
-            }
-            // A family being dropped is not rotated: its memtable goes with it,
-            // and the next WAL would be created in a directory the drop is
-            // about to remove (or that a re-created family of the same name
-            // already owns).
-            if g.retiring {
-                return;
-            }
-            {
-                let s = self.state.read();
-                // Range tombstones alone are enough to rotate: they are not
-                // point entries, so `is_empty` would drop them on the floor.
-                if s.mem.is_empty_including_ranges() {
-                    return;
-                }
-                if !force && s.mem.approx_size() < self.opts.write_buffer_size as i64 {
-                    return;
-                }
-            }
-            g.preparing = true;
+    ///
+    /// `Err` when the next WAL segment could not be opened: nothing was
+    /// rotated, the memtable and its WAL are as they were, and the database
+    /// has fail-stopped (see [`prepare_rotation`](Self::prepare_rotation)).
+    pub(crate) fn rotate_memtable(self: &Arc<Self>, force: bool) -> Result<()> {
+        if let Some(next) = self.prepare_rotation(force)? {
+            self.complete_rotation(next);
+        }
+        Ok(())
+    }
 
-            // Open the next WAL before gating commits: creating a segment
-            // fsyncs a header per stripe and the directory, and commits keep
-            // landing in the current memtable meanwhile instead of stalling
-            // behind those syncs. Rotations are serialized by `preparing`, so
-            // the next generation is stable.
-            let (new_gen, new_path) = {
-                let s = self.state.read();
-                (s.wal_gen + 1, self.wal_path(s.wal_gen + 1))
-            };
-            drop(g);
-            #[cfg(debug_assertions)]
-            crate::db::cf_park::park_if_armed(
-                self,
-                crate::db::cf_park::Point::RotationBeforeWalOpen,
-            );
-            let new_wal = if self.ctx.read_only {
-                None
-            } else {
-                Wal::open_buffered(
-                    &new_path,
-                    self.opts.sync_mode,
-                    self.opts.sync_interval,
-                    crate::wal::SegmentId::per_cf(new_gen),
-                    self.ctx.wal_write_buffer_size,
-                )
-                .ok()
-                .map(|w| {
+    /// The first half of a rotation: claim it (`preparing`) and open the next
+    /// WAL segment. `Ok(None)` when there is nothing to rotate. Commits are not
+    /// gated: they keep landing in the current memtable until
+    /// [`complete_rotation`](Self::complete_rotation), which the caller owes —
+    /// until then every other rotation of this family waits (or, when
+    /// size-triggered, returns).
+    ///
+    /// Split from the swap for a checkpoint's cut (`DbInner::cut_for_snapshot`),
+    /// which opens every family's segment first and only then, under
+    /// `commit_mu`, swaps them all: the segment's fsyncs are the expensive part
+    /// of a rotation and must not be what every writer waits for.
+    ///
+    /// **A rotation that cannot open its segment does not happen.** The claim
+    /// is given back, the memtable keeps taking commits into the WAL it has,
+    /// and the database fail-stops, as it does for any other failure on the
+    /// write path: the error is returned to a caller that asked for the
+    /// rotation by name (`flush_memtable`, a checkpoint, `close`), and a
+    /// commit whose size triggered it stays acknowledged — it is durable in
+    /// the current segment — while the next one is refused as `Poisoned`.
+    /// Completing the rotation with no WAL, as this once did, left a family
+    /// that refused every write as "read-only" until the next open; in the
+    /// unified store it acknowledged commits that were in no log at all.
+    pub(crate) fn prepare_rotation(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Result<Option<PreparedRotation>> {
+        let mut g = self.rot.lock();
+        if g.rotating || g.preparing {
+            // A rotation is already in flight. Size-triggered callers can
+            // simply return (every committer past the threshold calls this;
+            // making the losers wait just serializes them behind the swap).
+            // `force` callers (flush/close) must still ensure one happens.
+            if !force {
+                return Ok(None);
+            }
+            while g.rotating || g.preparing {
+                self.cond.wait(&mut g);
+            }
+        }
+        // A family being dropped is not rotated: its memtable goes with it,
+        // and the next WAL would be created in a directory the drop is
+        // about to remove (or that a re-created family of the same name
+        // already owns).
+        if g.retiring {
+            return Ok(None);
+        }
+        {
+            let s = self.state.read();
+            // Range tombstones alone are enough to rotate: they are not
+            // point entries, so `is_empty` would drop them on the floor.
+            if s.mem.is_empty_including_ranges() {
+                return Ok(None);
+            }
+            if !force && s.mem.approx_size() < self.opts.write_buffer_size as i64 {
+                return Ok(None);
+            }
+        }
+        g.preparing = true;
+
+        // Open the next WAL before gating commits: creating a segment
+        // fsyncs a header per stripe and the directory, and commits keep
+        // landing in the current memtable meanwhile instead of stalling
+        // behind those syncs. Rotations are serialized by `preparing`, so
+        // the next generation is stable.
+        let (new_gen, new_path) = {
+            let s = self.state.read();
+            (s.wal_gen + 1, self.wal_path(s.wal_gen + 1))
+        };
+        drop(g);
+        #[cfg(debug_assertions)]
+        crate::db::cf_park::park_if_armed(self, crate::db::cf_park::Point::RotationBeforeWalOpen);
+        // From here the claim is the guard's: every way out gives it back,
+        // after whatever the open left behind is gone.
+        let mut prepared = PreparedRotation {
+            cf: self.clone(),
+            next: Some((new_gen, new_path.clone(), None)),
+        };
+        if !self.ctx.read_only {
+            let opened = crate::util::fault::check(crate::util::fault::Call::WalOpen)
+                .map_err(OndaError::from)
+                .and_then(|()| {
+                    Wal::open_buffered(
+                        &new_path,
+                        self.opts.sync_mode,
+                        self.opts.sync_interval,
+                        crate::wal::SegmentId::per_cf(new_gen),
+                        self.ctx.wal_write_buffer_size,
+                    )
+                });
+            match opened {
+                Ok(w) => {
                     w.set_poison(self.ctx.poison.clone());
                     w.set_sync_counter(self.ctx.wal_syncs.clone());
-                    Arc::new(w)
-                })
-            };
+                    prepared.next = Some((new_gen, new_path, Some(Arc::new(w))));
+                }
+                Err(error) => {
+                    self.ctx.poison.set(format!(
+                        "memtable rotation of column family {:?} could not open WAL \
+                         segment {new_gen}: {error}",
+                        self.name()
+                    ));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Some(prepared))
+    }
+
+    /// The second half of a rotation: gate commits, swap the memtable for an
+    /// empty one over the segment [`prepare_rotation`](Self::prepare_rotation)
+    /// opened, and enqueue the sealed one for flush.
+    pub(crate) fn complete_rotation(self: &Arc<Self>, mut next: PreparedRotation) {
+        debug_assert!(Arc::ptr_eq(self, &next.cf), "another family's rotation");
+        let Some((new_gen, new_path, new_wal)) = next.next.take() else {
+            return;
+        };
+        let imm = {
             let mut g = self.rot.lock();
             g.preparing = false;
             if g.retiring {
@@ -1394,6 +1535,7 @@ impl ColumnFamily {
                 imm = Arc::new(ImmMemtable {
                     mem: old_mem,
                     wal_paths: s.pending_wals.clone(),
+                    flushed: Arc::default(),
                 });
                 s.imm.push(imm.clone());
                 old_wal = s.wal.take();
@@ -1412,6 +1554,7 @@ impl ColumnFamily {
         // Enqueue for the flush worker (which drains the queue on shutdown).
         self.ctx.pending_flush.fetch_add(1, Ordering::SeqCst);
         self.pending_flushes.fetch_add(1, Ordering::SeqCst);
+        let flushed = imm.flushed.clone();
         if self
             .ctx
             .flush_tx
@@ -1423,7 +1566,17 @@ impl ColumnFamily {
         {
             self.ctx.pending_flush.fetch_sub(1, Ordering::SeqCst);
             self.pending_flushes.fetch_sub(1, Ordering::SeqCst);
+            // No worker will ever take it: a checkpoint waiting for this
+            // memtable must hear that rather than wait for ever.
+            flushed.abandoned();
         }
+    }
+
+    /// The flush slots of this family's sealed memtables, oldest first: what a
+    /// checkpoint's cut still has to wait for (`DbInner::cut_for_snapshot`).
+    pub(crate) fn sealed_slots(&self) -> Vec<Arc<FlushSlot>> {
+        let s = self.state.read();
+        s.imm.iter().map(|imm| imm.flushed.clone()).collect()
     }
 
     /// Flush an immutable memtable to a new L0 SSTable with id `file_id`.
@@ -4180,7 +4333,7 @@ mod tests {
                 )
                 .unwrap();
                 if round < 2 {
-                    cf.rotate_memtable(true);
+                    cf.rotate_memtable(true).unwrap();
                 }
             }
 
@@ -4230,6 +4383,47 @@ mod tests {
     /// flushes, ingestions and compactions, in both layouts, read at the head
     /// and at pinned snapshots — `get`, `get_into` and `multi_get` must answer exactly what
     /// the exhaustive reference (every candidate table probed) answers.
+    /// As `unified::tests::a_dropped_prepared_rotation_releases_its_claim_after_its_segment`:
+    /// a forced rotation waiting for an abandoned one's claim must not find
+    /// that rotation's segment still on its way out.
+    #[test]
+    fn a_dropped_prepared_rotation_releases_its_claim_after_its_segment() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::db::DB::open(crate::config::Options::new(dir.path().to_str().unwrap()))
+                .unwrap();
+            let cf = db
+                .create_column_family("m", crate::config::ColumnFamilyConfig::default())
+                .unwrap();
+            db.put(&cf, b"a", b"1", std::time::Duration::ZERO).unwrap();
+            let first = cf.state.read().wal_gen;
+            let next = cf.prepare_rotation(true).unwrap().expect("a non-empty memtable");
+            let waiter = {
+                let cf = cf.clone();
+                std::thread::spawn(move || cf.rotate_memtable(true).unwrap())
+            };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(next);
+            waiter.join().unwrap();
+
+            assert_eq!(cf.state.read().wal_gen, first + 1);
+            assert!(
+                std::path::Path::new(&cf.wal_path(first + 1)).exists(),
+                "the active WAL segment was unlinked by the abandoned rotation"
+            );
+            // A commit after it survives a reopen that has only the WAL.
+            db.put(&cf, b"b", b"2", std::time::Duration::ZERO).unwrap();
+            drop(cf);
+            drop(db);
+            let db = crate::db::DB::open(crate::config::Options::new(dir.path().to_str().unwrap()))
+                .unwrap();
+            let cf = db.get_column_family("m").unwrap();
+            assert_eq!(db.get(&cf, b"a").unwrap(), b"1");
+            assert_eq!(db.get(&cf, b"b").unwrap(), b"2");
+            db.close().unwrap();
+        }
+    }
+
     #[test]
     fn point_read_early_exit_matches_exhaustive() {
         use std::time::Duration;

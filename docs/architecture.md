@@ -1000,8 +1000,10 @@ that never takes it never grows a log file.
 **Migration status:** every catalog-mutating site now goes through
 `catalog_txn`. Three `persist_manifest` callers remain, and all three are
 deliberately snapshot writers, not mutations: `enable_capability` (the path that
-creates the log), `snapshot_to` (checkpoint/backup force a snapshot on the
-source, then write a snapshot-only destination with no log), and `close` (a
+creates the log), `cut_for_snapshot` (checkpoint/backup force a snapshot on the
+source at their cut — through `write_snapshot` under the `manifest_mu` they
+already hold, not `persist_manifest` itself — then write a snapshot-only
+destination with no log), and `close` (a
 final snapshot compaction whose failure is the caller's — a silently dropped one
 would make the next open replay more than it should).
 
@@ -1073,11 +1075,23 @@ into epoch 1 and swapped into place, refused, or opened read-only through
 
 ## Maintenance (`maintenance.rs`)
 
-`checkpoint` / `backup`: flush all CFs, persist the manifest, then — under
+`checkpoint` / `backup`: cut the database at one instant, then — under
 `DbInner::pause_deletions` so compaction cannot unlink anything — resolve
-**exactly the files the freshly-loaded manifest references** through their
-storage tiers and durably materialize them into the target's default tier. The
-target manifest clears tier/object metadata and is self-contained.
+**exactly the files the cut's catalog references** through their storage tiers
+and durably materialize them into the target's default tier. The target
+manifest clears tier/object metadata and is self-contained.
+The cut (`DbInner::cut_for_snapshot`) is what makes the copy a **prefix of
+commit order across every family**: every memtable is sealed inside one
+`commit_mu` critical section, the catalog is persisted and loaded back as it
+stands there, and the copy is that catalog plus the tables those sealed
+memtables flush to — each flush reports them in its memtable's `FlushSlot` —
+whatever else the live catalog gains while they are written. No capability is
+enabled between the cut and those flushes, and a drop, a clear or a detach
+while the files are copied retires its tables through the deletion pause like
+any compaction, so the copy keeps them. Flushing the
+families one after another, as 0.20.1 and earlier did, put a later commit in
+the copy without an earlier one to another family. Protocol, deadlock argument
+and cost: `docs/concurrency-and-safety.md` § Checkpoint cut.
 A **read-only** source has no flush worker, so its WAL-replayed memtables
 cannot be flushed; `write_sealed_memtables` instead writes each sealed memtable
 (per-family and unified) as the L0 table a flush would have produced — **into

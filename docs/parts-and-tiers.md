@@ -643,9 +643,11 @@ any `Storage` — an `S3Storage`, or a `LocalStorage` rooted anywhere:
 <prefix>/MANIFEST                 uploaded LAST: the commit marker
 ```
 
-- It flushes, pauses obsolete-file deletion for the whole upload, and copies
-  exactly the file set a local `checkpoint` would (tables on any tier are
-  read where they live). The MANIFEST is the same snapshot-only catalog: no
+- It cuts the database at one instant (the commits in a checkpoint are a
+  prefix of commit order across every column family, as for a local
+  `checkpoint`), pauses obsolete-file deletion for the whole upload, and
+  copies exactly the file set a local `checkpoint` would (tables on any tier
+  are read where they live). The MANIFEST is the same snapshot-only catalog: no
   tier placement, no edit log. A read-only source is accepted; its
   WAL-replayed memtables are written as new L0 tables into a local scratch
   directory and uploaded, never into the source.

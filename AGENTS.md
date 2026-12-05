@@ -116,7 +116,9 @@ ratios between engines, not absolute numbers across sessions. See
    read at `next_seq`.
 6. **Obsolete SSTable deletion goes through `DbInner::remove_sst_file`** so
    checkpoint/backup can pin the file set (`pause_deletions`). A bare
-   `fs::remove_file` on an SST is a bug.
+   `fs::remove_file` on an SST is a bug — and so is removing its directory
+   (a drop or clear: `DbInner::remove_family_files`) or renaming it away (a
+   detach links, then retires the old name).
 7. **Comparator stability**: a CF's comparator defines its on-disk order and is
    persisted by name in the CF config blob (TLV tag 1); a name that is neither
    a built-in nor registered in `Options::comparators` refuses the open
@@ -135,7 +137,9 @@ ratios between engines, not absolute numbers across sessions. See
 9. **Rotation protocol**: writers hold `active_writers` for their entire
    `apply_commit`; rotation waits for drain before swapping the memtable. A
    sealed (imm) memtable is immutable — the zero-materialization flush cursors
-   depend on it.
+   depend on it. A rotation that cannot open its next WAL segment does not
+   happen (`prepare_rotation` returns the error and fail-stops): a memtable
+   never takes a commit without a WAL behind it.
 10. **Format-upgrade swap** (`upgrade.rs`): the 0.9 source directory is
    **never written before the swap** (only its `LOCK` is taken, exclusively,
    for the whole run); the rebuild's `MANIFEST` is written last; the swap
@@ -145,6 +149,21 @@ ratios between engines, not absolute numbers across sessions. See
    back — none deletes the source or the backup (only `format_upgrade_keep_backup
    = false` does, after the upgraded database opened). A read-only open writes
    neither a journal nor a 0.9 directory.
+11. **A checkpoint or backup is one cut across every family**
+   (`DbInner::cut_for_snapshot`, `DB::plan_snapshot`): the commits in the copy
+   are a prefix of commit order. Every memtable is sealed inside **one**
+   `commit_mu` critical section and the catalog is taken there, under
+   `manifest_mu`; the copy is that catalog plus the tables the sealed
+   memtables flush to, which each flush reports in its memtable's `FlushSlot`
+   from inside its catalog transaction. Never seal or flush the families one
+   by one with commits running (a later commit to one family lands in the copy
+   without an earlier one to another), never read the copy's tables back out
+   of the live catalog after the flushes (a later memtable, an ingestion or a
+   compaction is in it by then), and never wait for a flush while holding
+   `commit_mu`. The capability word is held (`enable_mu`) from the cut to
+   its last flush, because those flushes write under the live word and the
+   copy declares the cut's. See `docs/concurrency-and-safety.md` §
+   Checkpoint cut.
 
 ## Conventions
 
