@@ -1720,6 +1720,16 @@ impl Txn {
                 xxhash_rust::xxh3::Xxh3DefaultBuilder::new(),
             );
         for (index, write) in self.writes.iter().enumerate() {
+            // The exemption `deduplicated_write_order` makes, for the reason
+            // it makes it: a range delete's `key` is its start bound, not a
+            // key it writes. Entered in the map it would be replaced by a
+            // second range delete from the same start (losing a whole span),
+            // and would clear or be cleared by a point write to that key. It
+            // is a run of its own, in the slot of its own position.
+            if write.is_range() {
+                runs.push(vec![index]);
+                continue;
+            }
             match slot_of.entry((cf_id(&write.cf), buf_slice(&self.buf, write.key))) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(runs.len());

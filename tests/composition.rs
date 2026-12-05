@@ -247,6 +247,58 @@ fn a_fully_masked_chain_is_absent_from_the_scan() {
 }
 
 // ---------------------------------------------------------------------------
+// 1.1 composed with 1.2 in one transaction's write order
+// ---------------------------------------------------------------------------
+
+/// A transaction that buffers a merge operand orders its writes by key runs,
+/// and a range delete is not a write to its start key: two range deletes that
+/// share a start bound are two records, each with its own sequence. Keyed by
+/// `(family, start)`, the second replaced the first, and
+/// `delete_range(a, z); delete_range(a, c)` beside any merge committed only
+/// `[a, c)`.
+#[test]
+fn range_deletes_sharing_a_start_survive_a_merge_in_the_transaction() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::new(dir.path().to_str().unwrap());
+        opts.unified_memtable = unified;
+        opts.merge_fns = vec![Arc::new(Concat)];
+        let db = DB::open(opts).unwrap();
+        db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+        let cf = db
+            .create_column_family(
+                "m",
+                ColumnFamilyConfig {
+                    merge_operator_name: Some(Concat.name().to_string()),
+                    ..ColumnFamilyConfig::default()
+                },
+            )
+            .unwrap();
+        for k in ["a", "b", "m", "y", "zz"] {
+            db.put(&cf, k.as_bytes(), b"old", Duration::ZERO).unwrap();
+        }
+        let before = db.visible_seq_for_tests();
+        let mut t = db.begin();
+        t.delete_range(&cf, b"a", b"z").unwrap();
+        t.delete_range(&cf, b"a", b"c").unwrap();
+        t.merge(&cf, b"zz", b"op").unwrap();
+        t.commit().unwrap();
+        assert_eq!(
+            db.visible_seq_for_tests(),
+            before + 3,
+            "unified={unified}: three records, three sequences"
+        );
+        for k in ["a", "b", "m", "y"] {
+            assert!(
+                read_all(&db, &cf, k.as_bytes()).is_none(),
+                "unified={unified}: {k} is inside [a, z) and came back"
+            );
+        }
+        assert_eq!(read_all(&db, &cf, b"zz").as_deref(), Some(&b"old|op"[..]));
+        db.close().unwrap();
+    }
+}
+// ---------------------------------------------------------------------------
 // 1.1 composed with 3.2: a prepared transaction holding a merge operand
 // ---------------------------------------------------------------------------
 
@@ -2124,4 +2176,51 @@ fn a_prepared_range_delete_frame_without_the_capability_is_corruption() {
             }
         }
     }
+}
+
+/// The same write order feeds the prepare frame and the reservations: two
+/// range deletes sharing a start bound beside a merge operand are both in the
+/// frame, both reserved, and both installed. Before the fix the frame and the
+/// registry held only the second, so a writer inside the first's span was let
+/// through and the commit deleted only `[a, c)`.
+#[test]
+fn a_prepare_keeps_range_deletes_sharing_a_start_beside_a_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let keys = ["a", "b", "m", "y", "zz"];
+    {
+        let db = open_ranged_2pc(&path);
+        let cf = db
+            .create_column_family(
+                "m",
+                ColumnFamilyConfig {
+                    merge_operator_name: Some(Concat.name().to_string()),
+                    ..ColumnFamilyConfig::default()
+                },
+            )
+            .unwrap();
+        for k in keys {
+            db.put(&cf, k.as_bytes(), b"old", Duration::ZERO).unwrap();
+        }
+        let mut t = db.begin();
+        t.delete_range(&cf, b"a", b"z").unwrap();
+        t.delete_range(&cf, b"a", b"c").unwrap();
+        t.merge(&cf, b"zz", b"op").unwrap();
+        t.prepare(&[1; 16]).unwrap();
+        let err = db.put(&cf, b"m", b"v", Duration::ZERO).expect_err("m is inside [a, z)");
+        assert_eq!(err.kind(), "conflict", "{err}");
+        db.sync_wal().unwrap();
+        crash(db);
+    }
+    // From the frame alone: the wider span is reserved again, and the commit
+    // installs all three records.
+    let db = open_ranged_2pc(&path);
+    let cf = db.get_column_family("m").unwrap();
+    let err = db.put(&cf, b"y", b"v", Duration::ZERO).expect_err("y is inside the recovered [a, z)");
+    assert_eq!(err.kind(), "conflict", "{err}");
+    let first = db.visible_seq_for_tests() + 1;
+    db.commit_prepared(&[1; 16]).unwrap();
+    assert_eq!(db.visible_seq_for_tests(), first + 2);
+    assert_eq!(family(&db, &cf, &keys), rows(&[("zz", "old|op")]));
+    db.close().unwrap();
 }

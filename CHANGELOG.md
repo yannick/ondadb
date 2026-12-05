@@ -394,6 +394,18 @@
   files into `detached/<partition>` and unlinks the old names instead of
   renaming them (a copy where a hard link cannot be made). A family dropped
   while a copy runs leaves its empty directory behind.
+- **A transaction holding a merge operand could drop a range delete.** A
+  transaction that buffers a merge operand orders its writes by per-key runs,
+  and that ordering keyed a range delete by its start bound as if it were a
+  point write to that key. Two range deletes with the same start in one
+  transaction therefore collapsed into the later one:
+  `delete_range(a, z); delete_range(a, c); merge(zz, op)` committed only
+  `[a, c)`, and the keys of `[c, z)` stayed, in both WAL layouts. A
+  transaction without a merge operand was never affected — its ordering had
+  the exemption this one lacked. A range delete is now a record of its own in
+  both (`Txn::merge_aware_write_order`). Nothing on disk changes. Found by the
+  review of prepared range deletes, where the same order feeds the prepare
+  frame and the span reservations.
 
 ## 0.20.1 — 2026-12-04
 
