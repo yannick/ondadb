@@ -661,6 +661,15 @@ fanout 256 (`BTREE_FANOUT`). Node: `node_type u8 (1=leaf, 0=internal)` |
 The reader walks the tree at open and rebuilds the flat in-memory index —
 `use_btree` changes the on-disk index layout only, not the engine.
 
+The tree is the one structure in a table that is read by following stored
+offsets from block to block, so the walk holds it to what a bottom-up tree
+is, and anything else is `Corruption`: a child handle lies wholly before its
+parent (`child.offset + child.length <= parent.offset` — which no cycle can
+satisfy), the tree is at most 64 levels deep (`MAX_BTREE_DEPTH`), and the
+nodes walked are together no longer than the klog (a node reached by two
+paths is counted twice). Every handle an index names, flat or tree, lies
+inside the klog, and an entry count fits the block that states it.
+
 ### Footer (fixed 96 bytes at EOF)
 
 ```

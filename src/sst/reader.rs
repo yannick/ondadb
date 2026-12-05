@@ -180,6 +180,15 @@ const VLOG_SLOT_EMPTY: u64 = u64::MAX;
 /// drives by hand returns.
 pub(crate) type PointResult = (Option<Vec<u8>>, u64, bool, bool, u64);
 
+/// The deepest B+tree index the reader follows, root included.
+///
+/// The walk recurses once per level, and the levels are whatever the bytes
+/// say. A tree in which every internal node has at least two children is at
+/// most 64 deep over any number of blocks a `u64` can count (the writer's
+/// fan-out of 256 gives eight), so no table a writer produces comes near
+/// this, and a table that does is refused before it can run the stack out.
+const MAX_BTREE_DEPTH: usize = 64;
+
 /// The fewest bytes one index entry can take. A leaf or flat-index entry is a
 /// key length, a sequence and a block handle's offset and length, one uvarint
 /// byte each with an empty key; an internal B+tree entry has no sequence.
@@ -601,8 +610,23 @@ impl Reader {
 
     /// Reconstruct the flat index from a B+tree (hybrid klog) by walking from the
     /// root down to the leaves in key order.
+    ///
+    /// The one structure in a table that is read by following stored offsets
+    /// from block to block, so the walk is bounded by what a tree is rather
+    /// than by what the bytes say (each node is CRC-valid on its own, which
+    /// says nothing about how they link):
+    ///
+    /// - **a child lies wholly before its parent.** The index is written
+    ///   bottom-up, every node after the nodes it names, so offsets strictly
+    ///   fall along any path — which no cycle can satisfy;
+    /// - **at most [`MAX_BTREE_DEPTH`] levels**, the recursion's own bound;
+    /// - **the nodes together are no longer than the klog.** A tree's nodes
+    ///   are disjoint blocks of one file. A node reached by two paths is
+    ///   walked, and charged, twice, so a lattice of shared children — few
+    ///   nodes, exponentially many paths — runs out of file instead of time.
     fn load_btree(&mut self, f: &dyn ReadHandle, root: BlockHandle) -> Result<()> {
-        self.walk_btree_node(f, root, true)?;
+        let mut unclaimed = self.klog_len;
+        self.walk_btree_node(f, root, 0, &mut unclaimed)?;
         self.max_key = self
             .index
             .last()
@@ -611,7 +635,27 @@ impl Reader {
         Ok(())
     }
 
-    fn walk_btree_node(&mut self, f: &dyn ReadHandle, h: BlockHandle, is_root: bool) -> Result<()> {
+    /// One node of [`load_btree`](Self::load_btree)'s walk: `depth` levels
+    /// below the root, with `unclaimed` bytes of the klog not yet taken by a
+    /// node walked before it.
+    fn walk_btree_node(
+        &mut self,
+        f: &dyn ReadHandle,
+        h: BlockHandle,
+        depth: usize,
+        unclaimed: &mut u64,
+    ) -> Result<()> {
+        let bad = |why: String| OndaError::Corruption(format!("sst: B+tree index {why}"));
+        if depth >= MAX_BTREE_DEPTH {
+            return Err(bad(format!("is deeper than {MAX_BTREE_DEPTH} levels")));
+        }
+        *unclaimed = unclaimed.checked_sub(h.length).ok_or_else(|| {
+            bad(format!(
+                "nodes are longer together than the {}-byte klog: a node is shared between parents",
+                self.klog_len
+            ))
+        })?;
+        let is_root = depth == 0;
         let (block, _) = read_block_at(f, h.offset, h.length, self.profile)?;
         let mut p = &block[..];
         if p.is_empty() {
@@ -672,10 +716,19 @@ impl Reader {
                 p = &p[n..];
                 let (length, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
-                children.push(self.index_handle(off, length)?);
+                let child = self.index_handle(off, length)?;
+                // `index_handle` bounded the sum by the klog, so it cannot
+                // overflow.
+                if child.offset + child.length > h.offset {
+                    return Err(bad(format!(
+                        "node at {} names a child at {}+{}, which does not lie before it",
+                        h.offset, child.offset, child.length
+                    )));
+                }
+                children.push(child);
             }
             for child in children {
-                self.walk_btree_node(f, child, false)?;
+                self.walk_btree_node(f, child, depth + 1, unclaimed)?;
             }
         }
         Ok(())
@@ -1589,6 +1642,139 @@ mod tests {
         .unwrap()
     }
 
+    /// A B+tree node of `children`, framed and appended to `klog`: an
+    /// internal node of `(offset, length)` child handles, or — `leaf` — a
+    /// leaf whose entries name data blocks. The root carries an empty min key.
+    fn push_btree_node(klog: &mut Vec<u8>, leaf: bool, root: bool, children: &[(u64, u64)]) -> BlockHandle {
+        use crate::encoding::append_uvarint;
+        let mut p = vec![u8::from(leaf)];
+        if root {
+            append_uvarint(&mut p, 0);
+        }
+        append_uvarint(&mut p, children.len() as u64);
+        for &(offset, length) in children {
+            append_uvarint(&mut p, 1);
+            p.push(b'k');
+            if leaf {
+                append_uvarint(&mut p, 1); // seq
+            }
+            append_uvarint(&mut p, offset);
+            append_uvarint(&mut p, length);
+        }
+        let offset = klog.len() as u64;
+        let length = crate::block::write_block(klog, Compression::None, &p).unwrap() as u64;
+        BlockHandle { offset, length }
+    }
+
+    /// Open a klog that is nothing but the B+tree nodes `build` appends and a
+    /// footer naming the root it returns: every byte CRC-valid.
+    fn open_btree_of(build: impl FnOnce(&mut Vec<u8>) -> BlockHandle) -> Result<Arc<Reader>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.klog");
+        let mut klog = Vec::new();
+        let index = build(&mut klog);
+        klog.extend_from_slice(&crate::sst::encode_footer(&crate::sst::FooterFields {
+            index,
+            bloom: None,
+            num_entries: 0,
+            max_seq: 0,
+            btree: true,
+            caps: 0,
+            aux: None,
+        }));
+        std::fs::write(&path, klog).unwrap();
+        Reader::open(
+            path.to_str().unwrap(),
+            local(),
+            Arc::new(BlockCache::new(1 << 20)),
+            1,
+            default_comparator(),
+            0,
+        )
+    }
+
+    /// The B+tree index is the one on-disk structure read by following stored
+    /// offsets from node to node, and the walk recursed as the bytes told it
+    /// to: a node naming itself or an ancestor never returned, a chain of
+    /// single-child nodes ran the stack out, and a lattice of shared children
+    /// was walked once per path. Every node here is CRC-valid. A tree is
+    /// written bottom-up, so a child lies wholly before its parent; no writer
+    /// nests deeper than `MAX_BTREE_DEPTH`; and a tree's nodes are disjoint
+    /// blocks, so together they are no longer than the file.
+    #[test]
+    fn a_btree_index_is_walked_within_structural_bounds() {
+        let corrupt = |r: Result<Arc<Reader>>, what: &str| {
+            let err = r.err().unwrap_or_else(|| panic!("{what}: the table opened"));
+            assert_eq!(err.kind(), "corruption", "{what}: {err}");
+        };
+        // What a writer produces, in miniature: leaves, then their parent.
+        let r = open_btree_of(|k| {
+            let a = push_btree_node(k, true, false, &[]);
+            let b = push_btree_node(k, true, false, &[]);
+            push_btree_node(k, false, true, &[(a.offset, a.length), (b.offset, b.length)])
+        })
+        .expect("a bottom-up tree");
+        assert!(r.index.is_empty());
+        // Deep, and still a tree: single-child nodes up to the limit.
+        let chain = |levels: usize| {
+            move |k: &mut Vec<u8>| {
+                let mut h = push_btree_node(k, true, false, &[]);
+                for level in 1..levels {
+                    h = push_btree_node(k, false, level + 1 == levels, &[(h.offset, h.length)]);
+                }
+                h
+            }
+        };
+        open_btree_of(chain(MAX_BTREE_DEPTH)).expect("as deep as the limit");
+        corrupt(open_btree_of(chain(MAX_BTREE_DEPTH + 1)), "one level past the limit");
+        corrupt(open_btree_of(chain(200_000)), "a chain as deep as the file is long");
+
+        // A node naming itself. Its handle is known before it is written:
+        // a 13-byte frame header over a 7-byte payload, at offset 0.
+        corrupt(
+            open_btree_of(|k| {
+                let h = push_btree_node(k, false, true, &[(0, 20)]);
+                assert_eq!((h.offset, h.length), (0, 20), "the node names itself");
+                h
+            }),
+            "a node that is its own child",
+        );
+        // Two nodes naming each other: the root at 0 (20 bytes), its child
+        // after it at 20 (19 bytes: no min key).
+        corrupt(
+            open_btree_of(|k| {
+                let root = push_btree_node(k, false, true, &[(20, 19)]);
+                let child = push_btree_node(k, false, false, &[(0, 20)]);
+                assert_eq!((root.offset, root.length, child.offset, child.length), (0, 20, 20, 19));
+                root
+            }),
+            "a child naming its parent",
+        );
+        // No cycle, but the child lies after its parent: not written bottom-up.
+        corrupt(
+            open_btree_of(|k| {
+                let root = push_btree_node(k, false, true, &[(20, 15)]);
+                let leaf = push_btree_node(k, true, false, &[]);
+                assert_eq!((leaf.offset, leaf.length), (20, 15));
+                root
+            }),
+            "a child written after its parent",
+        );
+        // A lattice: forty levels of two nodes, each naming both nodes of the
+        // level below. Bottom-up and shallow, and 2^41 paths from the root.
+        corrupt(
+            open_btree_of(|k| {
+                let mut level = [push_btree_node(k, true, false, &[]), push_btree_node(k, true, false, &[])];
+                for _ in 0..40 {
+                    let both = [(level[0].offset, level[0].length), (level[1].offset, level[1].length)];
+                    level = [push_btree_node(k, false, false, &both), push_btree_node(k, false, false, &both)];
+                }
+                let both = [(level[0].offset, level[0].length), (level[1].offset, level[1].length)];
+                push_btree_node(k, false, true, &both)
+            }),
+            "children shared between parents",
+        );
+    }
     #[test]
     fn restart_trailer_roundtrip() {
         let dir = tempfile::tempdir().unwrap();

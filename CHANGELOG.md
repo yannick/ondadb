@@ -471,6 +471,18 @@
   recovered prepare `list_prepared` reports the families its records name.
   Nothing on disk changes. Found by the review of prepared range deletes.
 
+- **A hostile B+tree index could run the stack out at open.** The B+tree
+  index (`use_btree`) is read by following stored offsets from node to node,
+  and the walk recursed exactly as the bytes directed: a node naming itself
+  or an ancestor never returned, a long chain of single-child nodes overflowed
+  the stack, and a lattice of shared children was walked once per path. Each
+  node of such a table is CRC-valid. The walk now holds the index to what a
+  bottom-up tree is — a child lies wholly before its parent, at most 64
+  levels, and the nodes walked are together no longer than the file — and
+  refuses anything else as `Corruption`. No table ondaDB or wavesdb writes is
+  affected. Nothing on disk changes. Found by the review of prepared range
+  deletes.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which
