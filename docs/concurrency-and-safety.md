@@ -827,9 +827,15 @@ needs it, read-only included. Test:
 **What is unchanged.** Flush, compaction, checkpoint, backup, clone, detach,
 tier moves and both WAL layouts work as before (`attach_part` is narrowed,
 above); a checkpoint or backup is a managed database with the floor of its
-moment and the `last_managed_commit` its `persist_manifest` synced
-(`write_snapshot`; a frozen part's slice manifest records the same durable
-commit, `freeze_part`). Two things act on wall-clock time and
+cut and, as `last_managed_commit`, the last commit that had succeeded at the
+cut (`DbInner::cut_for_snapshot` reads `committed` under `commit_mu`;
+`add_cut_flushes` writes it into the copy's catalog). That is not the value
+the source's own catalog holds at that moment, `committed_durable`, in either
+direction: the copy's tables hold commits the source has not synced yet, and
+a commit made and synced after `commit_mu` was released is not in the copy.
+A frozen part's slice manifest records the source's durable commit
+(`freeze_part`). `Options::sst_sync_follows_wal` is refused at open: rule 5
+needs every table synced. Two things act on wall-clock time and
 therefore ignore sequences entirely, the floor included: a value past its TTL
 is absent at every sequence, and FIFO compaction evicts whole tables by age.
 Dropping or clearing a family removes its history at every sequence. A caller

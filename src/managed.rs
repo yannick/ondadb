@@ -224,6 +224,19 @@ pub(crate) fn check_open(
             ManagedOpen::No
         });
     }
+    if opts.managed_mode && opts.sst_sync_follows_wal {
+        // The two contradict each other. A managed catalog never names a
+        // commit a crash could take back (`committed_durable`), and a table's
+        // sequences are part of what recovery calls visible; an unsynced
+        // table is exactly a commit the catalog names and a power failure
+        // takes back, with its WAL already gone.
+        return Err(OndaError::InvalidArgs(
+            "Options::managed_mode and Options::sst_sync_follows_wal cannot be combined: \
+             a managed database's tables are always synced, because its catalog must \
+             never name a commit a crash could take back"
+                .into(),
+        ));
+    }
     match (durable, opts.managed_mode) {
         (false, false) => Ok(ManagedOpen::No),
         (true, true) => Ok(ManagedOpen::Existing),

@@ -536,12 +536,13 @@ impl DB {
                          supported)"
                     )));
                 }
-                if let Some(floor) = discard_floor.filter(|&floor| reader.max_seq() > floor) {
+                // The same `top_seq`: a range tombstone above the floor is
+                // history above the floor as much as a point is.
+                if let Some(floor) = discard_floor.filter(|&floor| top_seq > floor) {
                     return Err(OndaError::ManagedMode(format!(
-                        "attach rejected: table max_seq {} is above the discard floor \
+                        "attach rejected: table max_seq {top_seq} is above the discard floor \
                          {floor}, and a part's history may have been collapsed under \
-                         another floor; raise the floor past the part first",
-                        reader.max_seq()
+                         another floor; raise the floor past the part first"
                     )));
                 }
 

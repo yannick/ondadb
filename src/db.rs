@@ -533,6 +533,9 @@ pub(crate) struct SnapshotCut {
     pub(crate) pending: Vec<Arc<crate::column_family::FlushSlot>>,
     /// The visible sequence at the cut.
     pub(crate) seq: u64,
+    /// A managed database's last commit that succeeded, at the cut: what the
+    /// copy records as `last_managed_commit`. `None` when it is not managed.
+    pub(crate) managed_commit: Option<u64>,
 }
 
 /// Test-only rendezvous **inside** the `commit_mu` critical section (1.2).
@@ -1500,6 +1503,17 @@ impl DbInner {
         // must fail on it, its data is in no table.
         pending.retain(|slot| !matches!(slot.outcome(), Some(Some(_))));
         let seq = self.visible_seq();
+        // Read under `commit_mu`, where it is written: the copy holds every
+        // commit up to this one, in the tables the sealed memtables flush to,
+        // and none after it. The snapshot written below is the live
+        // database's and records `committed_durable` of its own moment, which
+        // may lag this (a commit not yet synced; the copy's tables hold it
+        // all the same) or, once `commit_mu` is released, pass it (a later
+        // commit and a `sync_wal`): neither is what the copy may claim.
+        let managed_commit = self
+            .managed
+            .catalog_state(self.caps_durable.load(Ordering::SeqCst))
+            .map(|_| self.managed.committed());
         drop(commit);
         self.write_snapshot(&mut edits)?;
         let manifest = crate::manifest_edit::recover_catalog(&self.dir)?;
@@ -1508,6 +1522,7 @@ impl DbInner {
             cfs,
             pending,
             seq,
+            managed_commit,
         })
     }
 

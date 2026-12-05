@@ -1667,6 +1667,69 @@ fn a_copy_carries_the_mode_the_floor_and_the_sequence() {
     }
 }
 
+/// A copy names the last commit it holds, whatever the source's catalog could
+/// say at that moment. The source here never syncs its log, so its own
+/// catalog still names an older commit when the copy is cut; the copy holds
+/// every commit up to the cut in synced tables — an empty one included, which
+/// no table records — and nothing made after it.
+#[test]
+fn a_copy_names_the_last_commit_of_its_cut() {
+    for unified in [false, true] {
+        for edit_log in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = path_of(&dir);
+            let copies = [
+                dir.path().join("checkpoint").to_str().unwrap().to_string(),
+                dir.path().join("backup").to_str().unwrap().to_string(),
+            ];
+            {
+                let (db, cf) = create_buffered(&path, unified, edit_log);
+                put_at(&db, &cf, b"k", b"v1", 10);
+                put_at(&db, &cf, b"k", b"v2", 20);
+                db.begin().commit_at(25).unwrap();
+                db.checkpoint(&copies[0]).unwrap();
+                put_at(&db, &cf, b"k", b"v3", 30);
+                db.begin().commit_at(35).unwrap();
+                db.backup(&copies[1]).unwrap();
+                put_at(&db, &cf, b"k", b"v4", 40);
+                db.close().unwrap();
+            }
+            for (copy, last, value) in [(&copies[0], 25, &b"v2"[..]), (&copies[1], 35, &b"v3"[..])] {
+                let what = format!("unified {unified}, edit log {edit_log}, {copy}");
+                let cat = catalog(copy);
+                assert_eq!(cat.last_managed_commit, last, "{what}");
+                assert_eq!(cat.global_seq, last, "{what}");
+                let (db, cf) = reopen_buffered(copy, unified);
+                assert_eq!(db.visible_seq(), last, "{what}");
+                assert_eq!(at(&db, &cf, b"k", last).as_deref(), Some(value), "{what}");
+                let mut t = db.begin();
+                t.put(&cf, b"k", b"x", Duration::ZERO).unwrap();
+                assert_eq!(kind(t.commit_at(last)), "sequence_rejected", "{what}");
+                put_at(&db, &cf, b"k", b"copy", last + 1);
+                db.close().unwrap();
+            }
+        }
+    }
+}
+
+/// An unsynced table is a commit the catalog names and a power failure takes
+/// back, which is the one thing a managed catalog never does.
+#[test]
+fn a_managed_database_refuses_unsynced_tables() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options(&path_of(&dir), unified);
+        opts.sst_sync_follows_wal = true;
+        assert_eq!(kind(DB::open(opts)), "invalid_args");
+        // And on a database that exists.
+        let (db, _cf) = create(&path_of(&dir), unified);
+        db.close().unwrap();
+        let mut opts = options(&path_of(&dir), unified);
+        opts.sst_sync_follows_wal = true;
+        assert_eq!(kind(DB::open(opts)), "invalid_args");
+    }
+}
+
 /// A table says nothing about the floor its history was collapsed under, so
 /// a part may only bring in history this database has itself declared
 /// unreadable: every sequence in it at or below the discard floor. Anything

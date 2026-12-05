@@ -666,7 +666,10 @@ pub struct Options {
     /// data that can be rebuilt (caches, bulk loads you can redo, tests).
     ///
     /// It does not reach format upgrades, checkpoints, backups, part moves
-    /// or the manifest: those are synced as always.
+    /// or the manifest: those are synced as always. A managed-sequence
+    /// database ([`managed_mode`](Self::managed_mode)) refuses the option at
+    /// open (`InvalidArgs`): its catalog never names a commit a crash could
+    /// take back, and an unsynced table is one.
     ///
     /// **Not persisted.** Host policy, taken from the options of every open.
     pub sst_sync_follows_wal: bool,

@@ -60,7 +60,14 @@
   independently, and a recovered history that is a prefix across families
   needs `SyncMode::Full` on every family or the unified layout. In managed
   mode `DB::sync_wal` syncs every segment that backs an unflushed memtable,
-  not only the active one.
+  not only the active one. `Options::sst_sync_follows_wal` is refused with
+  managed mode (`InvalidArgs`): an unsynced table is a commit the catalog
+  names and a power failure takes back.
+- **Copies.** A checkpoint or backup of a managed database is managed, with
+  the floor of the moment it was cut, and its `last_managed_commit` is the
+  last commit that had succeeded at the cut: the copy holds every commit up
+  to that one in synced tables (an empty commit included) and none after it,
+  whatever the source's own catalog could name at that moment.
 - **On disk**: manifest database section `0x8` (`discard_seq`,
   `last_managed_commit`) and edit op 15 `SetManagedState`, both wavesdb's
   encodings byte for byte (`docs/formats.md` § Managed-sequence state); no new
