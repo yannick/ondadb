@@ -1280,7 +1280,7 @@ enum Retention {
     Drop,
     /// A bottom drop — a tombstone, or an expired value — that is only
     /// correct if nothing older than it exists above the inputs either. The
-    /// caller asks (`FrozenJob::older_above`) and otherwise keeps it as an
+    /// caller asks (`FrozenJob::may_remove`) and otherwise keeps it as an
     /// ordinary version, through [`VersionRetention::kept_instead`].
     DropIfNothingOlderAbove,
     Keep {
@@ -1953,21 +1953,34 @@ impl FrozenJob {
             .any(|(lo, hi)| cmp.compare(lo, end).is_lt() && cmp.compare(start, hi).is_le())
     }
 
-    /// Whether a source above the inputs holds a version of `key` older than
-    /// `seq` ([`AboveInputs::holds_older`](crate::column_family::AboveInputs::holds_older)).
-    fn older_above(&self, key: &[u8], seq: u64) -> Result<bool> {
-        match &self.above {
-            Some(above) => above.holds_older(key, seq),
-            None => Ok(false),
+    /// **The rule for every removal that nothing in this job's own inputs
+    /// replaces**: a bottom tombstone or single-delete drop, a bottom
+    /// expired-value drop, a fold (onto its base, or onto no base at the
+    /// bottom), a bottom filter removal, and a bottom range-fragment drop.
+    /// Each may happen only if `seq` is at or below the retention floor
+    /// (`oldest_snapshot`, which in managed mode is already the lower of the
+    /// oldest pin and the discard floor) **and** no source positioned above the
+    /// inputs holds a version older than `seq` that the removal would uncover
+    /// ([`AboveInputs`](crate::column_family::AboveInputs)). Position does not
+    /// order sequences once an ingestion is involved, so "bottom" alone never
+    /// proves that nothing older exists. A new kind of removal goes through
+    /// here (AGENTS.md, invariant 12).
+    ///
+    /// Callers still decide *whether* they are at the bottom; this decides
+    /// whether the removal is allowed.
+    fn may_remove(&self, what: Removal<'_>, seq: u64) -> Result<bool> {
+        if seq > self.oldest_snapshot {
+            return Ok(false);
         }
-    }
-
-    /// [`older_above`](Self::older_above) for every key of `[start, end)`.
-    fn older_above_in(&self, start: &[u8], end: &[u8], seq: u64) -> Result<bool> {
-        match &self.above {
-            Some(above) => above.holds_older_in(start, end, seq),
-            None => Ok(false),
-        }
+        let Some(above) = &self.above else {
+            // Captured for every job that can remove anything this way.
+            debug_assert!(false, "a removal asked of a job that captured no sources");
+            return Ok(false);
+        };
+        Ok(match what {
+            Removal::Version(key) => !above.holds_older(key, seq)?,
+            Removal::Span(start, end) => !above.holds_older_in(start, end, seq)?,
+        })
     }
 
     fn cancelled(&self) -> bool {
@@ -1978,6 +1991,14 @@ impl FrozenJob {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// What [`FrozenJob::may_remove`] is asked about: one version of a key, or one
+/// sequence of a range tombstone over `[start, end)`.
+#[derive(Clone, Copy)]
+enum Removal<'a> {
+    Version(&'a [u8]),
+    Span(&'a [u8], &'a [u8]),
 }
 
 /// Merge the half-open user-key span `[lower, upper)` of `inputs` into tables
@@ -2054,7 +2075,7 @@ fn run_span(
         let droppable = frozen.bottom
             && !frozen.mount_overlaps(cmp, &f.start, &f.end)
             && match f.seqs.iter().find(|s| **s <= frozen.oldest_snapshot) {
-                Some(&seq) => !frozen.older_above_in(&f.start, &f.end, seq)?,
+                Some(&seq) => frozen.may_remove(Removal::Span(&f.start, &f.end), seq)?,
                 None => true,
             };
         let seqs = retained_fragment_seqs(&f.seqs, frozen.oldest_snapshot, droppable);
@@ -2142,13 +2163,16 @@ fn run_span(
             continue;
         }
         let decision = match retention.decide(&key, seq, kind, tombstone, ttl) {
-            Retention::DropIfNothingOlderAbove if frozen.older_above(&key, seq)? => {
-                retention.kept_instead();
-                Retention::Keep {
-                    filter_eligible: false,
+            Retention::DropIfNothingOlderAbove => {
+                if frozen.may_remove(Removal::Version(&key), seq)? {
+                    Retention::Drop
+                } else {
+                    retention.kept_instead();
+                    Retention::Keep {
+                        filter_eligible: false,
+                    }
                 }
             }
-            Retention::DropIfNothingOlderAbove => Retention::Drop,
             decision => decision,
         };
         if let Retention::Keep { filter_eligible } = decision {
@@ -2178,7 +2202,10 @@ fn run_span(
                 // operands. Emit the operands unchanged instead.
                 // Nor is one with an older version above the inputs: the
                 // suffix may belong on that version, not on this base.
-                if foldable && ttl == 0 && !frozen.older_above(&p.key, p.newest_seq)? {
+                if foldable
+                    && ttl == 0
+                    && frozen.may_remove(Removal::Version(&p.key), p.newest_seq)?
+                {
                     let base = if tombstone { None } else { Some(value) };
                     emit_fold(p, base, &mut outputs, frozen)?;
                     iterators[index].next();
@@ -2192,7 +2219,9 @@ fn run_span(
                 });
             // Removed outright only at the bottom, and only if nothing older
             // above the inputs would take its place.
-            let removed = filter_removes && frozen.bottom && !frozen.older_above(&key, seq)?;
+            let removed = filter_removes
+                && frozen.bottom
+                && frozen.may_remove(Removal::Version(&key), seq)?;
             if !removed {
                 // A filtered-out version is replaced by an ordinary tombstone
                 // above the bottom; `filter_eligible` is false for an operand,
@@ -2238,7 +2267,7 @@ fn flush_pending(
     let Some(p) = pending.take() else {
         return Ok(());
     };
-    if frozen.bottom && !frozen.older_above(&p.key, p.newest_seq)? {
+    if frozen.bottom && frozen.may_remove(Removal::Version(&p.key), p.newest_seq)? {
         return emit_fold(p, None, outputs, frozen);
     }
     emit_operands(p, outputs)
@@ -5680,7 +5709,7 @@ mod tests {
     /// Writes committed while an ingestion loads are newer than it, and its
     /// table is installed *above* the table they flushed to. Pushing that table
     /// alone to the bottom must not treat it as holding the oldest versions:
-    /// a delete, a range delete and an operand there all still have the
+    /// a delete, a range delete, an operand and an expired value there all still have the
     /// ingested version above them to hide or stack on.
     #[test]
     fn a_bottom_job_under_an_ingested_table_keeps_what_the_table_needs() {
@@ -5689,22 +5718,32 @@ mod tests {
         let mut ing = db.start_ingestion(&cf).unwrap();
         db.delete(&cf, b"d").unwrap();
         db.merge(&cf, b"m", b"op").unwrap();
+        db.put(
+            &cf,
+            b"t",
+            b"short-lived",
+            std::time::Duration::from_nanos(1),
+        )
+        .unwrap();
         db.delete_range(&cf, b"r0", b"r9").unwrap();
         db.flush_memtable(&cf).unwrap();
-        for key in [&b"d"[..], b"m", b"r5"] {
+        for key in [&b"d"[..], b"m", b"r5", b"t"] {
             ing.write(key, b"ing", std::time::Duration::ZERO).unwrap();
         }
         ing.finish().unwrap();
         assert_eq!(cf.with_levels(|levels| levels[0].len()), 2);
+        // Past the coarse read clock, so `t`'s value has expired for every read.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let expect = |when: &str| {
             assert_eq!(
-                [&b"d"[..], b"m", b"r5"].map(|k| get_str(&db, &cf, k)),
+                [&b"d"[..], b"m", b"r5", b"t"].map(|k| get_str(&db, &cf, k)),
                 [
                     Err("not found".into()),
                     Ok("ing+op".into()),
+                    Err("not found".into()),
                     Err("not found".into())
                 ],
-                "{when}: d, m, r5"
+                "{when}: d, m, r5, t"
             );
         };
         expect("before the compaction");
@@ -5749,6 +5788,82 @@ mod tests {
             get_str(&db, &cf, b"m"),
             Err("not found".into()),
             "after the compaction"
+        );
+        db.close().unwrap();
+    }
+
+    /// Tombstone-heavy bottom compaction under a table loaded at open: the
+    /// cost `AboveInputs` adds after a reopen, where no table carries a
+    /// sequence bound. `N` tombstones at the bottom of L0 drop against an L1
+    /// of their puts, with a table of other keys spanning the same range
+    /// above them: every dropped tombstone asks that table (a bloom probe).
+    /// Run: `cargo test --release --lib --features unsafe-fastpath --
+    /// --ignored --nocapture reopened_bottom_tombstone_compaction_bench`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn reopened_bottom_tombstone_compaction_bench() {
+        const N: u32 = 200_000;
+        let key = |i: u32| format!("k{i:08}").into_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let cfg = || crate::config::ColumnFamilyConfig {
+            l1_file_count_trigger: 1 << 20,
+            write_buffer_size: 1 << 30,
+            ..crate::config::ColumnFamilyConfig::default()
+        };
+        {
+            let db = crate::DB::open(crate::config::Options::new(&path)).unwrap();
+            let cf = db.create_column_family("b", cfg()).unwrap();
+            for i in (0..2 * N).step_by(2) {
+                db.put(
+                    &cf,
+                    &key(i),
+                    b"value-value-value",
+                    std::time::Duration::ZERO,
+                )
+                .unwrap();
+            }
+            db.flush_memtable(&cf).unwrap();
+            let l0 = cf.with_levels(|levels| levels[0].clone());
+            super::compact_inputs(&db.inner, &cf, 0, 1, l0).unwrap();
+            for i in (0..2 * N).step_by(2) {
+                db.delete(&cf, &key(i)).unwrap();
+            }
+            db.flush_memtable(&cf).unwrap();
+            for i in (1..2 * N).step_by(2) {
+                db.put(
+                    &cf,
+                    &key(i),
+                    b"value-value-value",
+                    std::time::Duration::ZERO,
+                )
+                .unwrap();
+            }
+            db.flush_memtable(&cf).unwrap();
+            db.close().unwrap();
+        }
+        let db = crate::DB::open(crate::config::Options::new(&path)).unwrap();
+        let cf = db.get_column_family("b").unwrap();
+        assert_eq!(cf.with_levels(|levels| levels[0].len()), 2);
+        let tombstones = cf.with_levels(|levels| {
+            levels[0]
+                .iter()
+                .max_by_key(|t| t.meta.num_tombstones)
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(tombstones.meta.num_tombstones, u64::from(N));
+        assert!(super::is_bottom_target(&cf, 1));
+        // The job `build_job` would shape: the window plus every L1 table.
+        let mut inputs = vec![tombstones];
+        inputs.extend(cf.with_levels(|levels| levels[1].clone()));
+        let start = std::time::Instant::now();
+        super::compact_inputs(&db.inner, &cf, 0, 1, inputs).unwrap();
+        let elapsed = start.elapsed();
+        assert!(db.get(&cf, &key(0)).is_err());
+        println!(
+            "BENCH reopened_bottom_tombstone_compaction {} us",
+            elapsed.as_micros()
         );
         db.close().unwrap();
     }

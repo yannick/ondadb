@@ -94,6 +94,13 @@ fn an_ingested_tombstone_survives_compaction_over_an_older_memtable_version() {
     db.compact(&cf).unwrap();
     assert_not_found(&db, &cf, b"k", "after flushing the memtable");
     assert_not_found(&db, &cf, b"m", "after flushing the memtable");
+    // The tombstones the first compaction had to keep are reclaimed by this
+    // one, which has the older versions among its inputs.
+    assert_eq!(
+        cf.approximate_len(),
+        0,
+        "deferred garbage was not reclaimed"
+    );
 
     db.close().unwrap();
     let (db, cf) = open_existing(dir.path());
@@ -174,4 +181,126 @@ fn open_existing(dir: &std::path::Path) -> (DB, Arc<ColumnFamily>) {
     let db = DB::open(opts).unwrap();
     let cf = db.get_column_family("p").unwrap();
     (db, cf)
+}
+
+/// The range form of the delete above.
+#[test]
+fn a_range_delete_committed_during_an_ingestion_still_hides_the_ingested_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = open(dir.path());
+    db.enable_format_capabilities(ondadb::format::CAP_RANGE_DELETES)
+        .unwrap();
+    let mut ing = db.start_ingestion(&cf).unwrap();
+    db.delete_range(&cf, b"k0", b"k9").unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    ing.write(b"k5", b"ingested", Duration::ZERO).unwrap();
+    ing.finish().unwrap();
+    assert_not_found(&db, &cf, b"k5", "after the ingestion");
+    db.compact(&cf).unwrap();
+    assert_not_found(&db, &cf, b"k5", "after a second compaction");
+    db.close().unwrap();
+}
+
+/// The expiry form: a value committed during the load that has since expired
+/// still masks the older ingested value under it.
+#[test]
+fn an_expired_value_committed_during_an_ingestion_still_hides_the_ingested_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = open(dir.path());
+    let mut ing = db.start_ingestion(&cf).unwrap();
+    db.put(&cf, b"k", b"short-lived", Duration::from_nanos(1))
+        .unwrap();
+    db.flush_memtable(&cf).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    db.compact(&cf).unwrap();
+    ing.write(b"k", b"ingested", Duration::ZERO).unwrap();
+    ing.finish().unwrap();
+    assert_not_found(&db, &cf, b"k", "after the ingestion");
+    db.compact(&cf).unwrap();
+    assert_not_found(&db, &cf, b"k", "after a second compaction");
+    db.close().unwrap();
+}
+
+/// The common case is unchanged: with nothing older above it, a tombstone at
+/// the bottom is dropped together with what it deleted — memtable contents of
+/// other keys and a newer table above notwithstanding.
+#[test]
+fn a_tombstone_with_nothing_older_above_is_still_dropped_at_the_bottom() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = open(dir.path());
+    db.put(&cf, b"k", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.delete(&cf, b"k").unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.put(&cf, b"other", b"v", Duration::ZERO).unwrap();
+    db.compact(&cf).unwrap();
+    assert_not_found(&db, &cf, b"k", "after the compaction");
+    // One entry left: `other`, in the memtable. The put and the tombstone are
+    // both gone from the tables.
+    assert_eq!(cf.approximate_len(), 1);
+    assert!(cf
+        .table_metadata()
+        .iter()
+        .flatten()
+        .all(|t| t.num_entries == 0));
+    db.close().unwrap();
+}
+
+// ----- crash -----------------------------------------------------------------
+
+const CRASH_DIR_ENV: &str = "ONDA_INGEST_CRASH_DIR";
+
+/// Not a test: the child half of the crash below. Writes an older version to
+/// the WAL, ingests a tombstone over it, and dies with the database open — no
+/// `close`, so the older version reaches the next open only through the WAL,
+/// replayed into the memtable above the ingested table.
+#[test]
+fn ingest_crash_helper() {
+    let Ok(path) = std::env::var(CRASH_DIR_ENV) else {
+        return;
+    };
+    let (db, cf) = open(std::path::Path::new(&path));
+    db.put(&cf, b"k", b"old", Duration::ZERO).unwrap();
+    db.sync_wal().unwrap();
+    let mut ing = db.start_ingestion(&cf).unwrap();
+    ing.write_tombstone(b"k").unwrap();
+    ing.finish().unwrap();
+    let _db = db;
+    std::process::exit(0)
+}
+
+#[test]
+fn an_ingested_tombstone_survives_compaction_over_a_version_recovered_from_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["ingest_crash_helper", "--exact", "--nocapture"])
+        .env(CRASH_DIR_ENV, dir.path())
+        .status()
+        .expect("spawn the crash helper");
+    assert!(status.success(), "crash helper child failed");
+
+    let (db, cf) = open_existing(dir.path());
+    assert_eq!(
+        cf.table_metadata()[0].len(),
+        1,
+        "fixture: the ingested table, with the older put only in the WAL"
+    );
+    assert_not_found(&db, &cf, b"k", "after the crash");
+    db.compact(&cf).unwrap();
+    assert_not_found(&db, &cf, b"k", "after the compaction");
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    assert_not_found(
+        &db,
+        &cf,
+        b"k",
+        "after the recovered version followed it down",
+    );
+    assert_eq!(
+        cf.approximate_len(),
+        0,
+        "deferred garbage was not reclaimed"
+    );
+    db.close().unwrap();
 }

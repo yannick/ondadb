@@ -805,6 +805,12 @@ pub(crate) struct AboveInputs {
     l0: Vec<Arc<SstHandle>>,
     /// Each sorted level above the target, minus the inputs.
     levels: Vec<Vec<Arc<SstHandle>>>,
+    /// Each table's reader, opened on its first probe and held for the job:
+    /// a bottom job asks the same few tables once per dropped version, and
+    /// going through the table cache each time was most of that cost. Parallel
+    /// to `l0`, then to `levels`.
+    l0_readers: Vec<std::sync::OnceLock<Arc<Reader>>>,
+    level_readers: Vec<Vec<std::sync::OnceLock<Arc<Reader>>>>,
     cmp: ComparatorRef,
     now: i64,
 }
@@ -836,16 +842,16 @@ impl AboveInputs {
                 return Ok(true);
             }
         }
-        for t in &self.l0 {
+        for (t, rd) in self.l0.iter().zip(&self.l0_readers) {
             if ColumnFamily::key_in_range(t, &self.cmp, key)
-                && self.table_holds(t, key, seq, below)?
+                && Self::table_holds(t, rd, key, seq, below, self.now)?
             {
                 return Ok(true);
             }
         }
-        for lvl in &self.levels {
+        for (lvl, readers) in self.levels.iter().zip(&self.level_readers) {
             if let Some(i) = ColumnFamily::find_overlapping(lvl, &self.cmp, key) {
-                if self.table_holds(&lvl[i], key, seq, below)? {
+                if Self::table_holds(&lvl[i], &readers[i], key, seq, below, self.now)? {
                     return Ok(true);
                 }
             }
@@ -853,15 +859,29 @@ impl AboveInputs {
         Ok(false)
     }
 
-    fn table_holds(&self, t: &SstHandle, key: &[u8], seq: u64, below: u64) -> Result<bool> {
+    fn table_holds(
+        t: &SstHandle,
+        reader: &std::sync::OnceLock<Arc<Reader>>,
+        key: &[u8],
+        seq: u64,
+        below: u64,
+        now: i64,
+    ) -> Result<bool> {
         if t.seq_floor.is_some_and(|f| f >= seq) {
             return Ok(false);
         }
-        let rd = t.reader()?;
+        let rd = match reader.get() {
+            Some(rd) => rd,
+            None => {
+                // A racing span may have set it first; either reader will do.
+                let _ = reader.set(t.reader()?);
+                reader.get().expect("set above")
+            }
+        };
         if !rd.bloom_may_contain_hash(rd.bloom_hash(key)) {
             return Ok(false);
         }
-        Ok(rd.get_unfiltered(key, below, self.now)?.2)
+        Ok(rd.get_unfiltered(key, below, now)?.2)
     }
 
     /// [`holds_older`](Self::holds_older) for every key in `[start, end)`: may
@@ -3290,11 +3310,21 @@ impl ColumnFamily {
             Some(l0) if target > 0 => outside(l0),
             _ => Vec::new(),
         };
-        let levels = s.levels.iter().take(target).skip(1).map(outside).collect();
+        let levels: Vec<Vec<Arc<SstHandle>>> =
+            s.levels.iter().take(target).skip(1).map(outside).collect();
+        let fresh = |n: usize| {
+            (0..n)
+                .map(|_| std::sync::OnceLock::new())
+                .collect::<Vec<_>>()
+        };
+        let l0_readers = fresh(l0.len());
+        let level_readers = levels.iter().map(|l| fresh(l.len())).collect();
         AboveInputs {
             mems,
             l0,
             levels,
+            l0_readers,
+            level_readers,
             cmp: self.cmp.clone(),
             now,
         }
