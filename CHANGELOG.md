@@ -13,6 +13,36 @@
   as wavesdb does. Before, both were `UnsupportedFormat`. Nothing on disk
   changes.
 
+### Fixes
+
+- **A checkpoint or backup could hold a later commit without an earlier
+  one.** `DB::checkpoint`, `DB::backup` and `DB::checkpoint_to_object_store`
+  copy no WAL: they flush, then copy the tables. They flushed the column
+  families one after another while commits went on, so with more than one
+  family in the per-family layout (`unified_memtable = false`, the default)
+  the copy held each family at a different moment. A commit to the family
+  flushed first could be missing from the copy while a commit made after it,
+  to a family flushed later, was there: a copy the source never looked like,
+  for example an index entry whose row is absent. Each family on its own was
+  always whole, a single-family database was not affected, and neither was the
+  unified layout, whose one rotation seals every family together. The copy is
+  now one instant of the source: every memtable is sealed inside one
+  `commit_mu` critical section, the catalog is taken there, and the copy is
+  that catalog plus the tables those memtables flush to, whatever the source
+  writes, ingests or compacts while they are written. The commits in a copy
+  are a prefix of commit order across all families. What it costs: commits
+  wait while the memtables are sealed, one WAL segment close per family
+  written since its last flush (one in all under the unified layout), and no
+  longer than that — the flushes are not waited for under the lock. Measured
+  on macOS, where every fsync is a full device flush: 30 to 50 ms per such
+  family. Creating, dropping and clearing a family wait for the checkpoint's
+  flushes. A fail-stopped database now refuses a checkpoint with `Poisoned`
+  instead of copying a catalog without its unflushed memtables, and a
+  checkpoint can no longer fail with a spurious `Corruption` when a manifest
+  snapshot compaction ran while it read the catalog. Nothing on disk changes.
+  See `docs/concurrency-and-safety.md` § Checkpoint cut; tests in
+  `tests/checkpoint_cut.rs`.
+
 ### Added
 
 - **`Options::sst_sync_follows_wal`: unsynced tables for an unsynced WAL.**
