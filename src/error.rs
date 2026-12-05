@@ -58,6 +58,24 @@ pub enum OndaError {
     /// not hold. Distinct from [`OndaError::Corruption`], which an entity read
     /// reports only for a structurally sound frame with a bad checksum.
     NotEntity(String),
+    /// The API and the database's sequence mode do not match: an allocating
+    /// write (`Txn::commit`, `DB::put`, ingestion) on a managed-sequence
+    /// database, or a managed API (`Txn::commit_at`, `DB::begin_at`,
+    /// `DB::set_discard_seq`) on one that allocates its own sequences.
+    /// wavesdb's `ErrManagedMode`.
+    ManagedMode(String),
+    /// A managed-sequence database refused a sequence its caller chose: a
+    /// commit at or below the visible sequence or the transaction's own read
+    /// sequence, a read above the visible sequence, a discard floor that
+    /// would move backwards, pass the visible sequence or strand a live
+    /// reader, or a commit that would need more than one sequence. Nothing
+    /// was consumed. wavesdb's `ErrSequenceRejected`.
+    SequenceRejected(String),
+    /// A read named a sequence below the managed discard floor: that history
+    /// may already have been reclaimed, so it is refused rather than
+    /// answered from whatever compaction happened to leave. wavesdb's
+    /// `ErrHistoryDiscarded`.
+    HistoryDiscarded(String),
     /// Unclassified error.
     Unknown(String),
 }
@@ -84,6 +102,9 @@ impl OndaError {
             OndaError::UnsupportedFormat(_) => -16,
             OndaError::FormatUpgradeUnsupported(_) => -17,
             OndaError::NotEntity(_) => -18,
+            OndaError::ManagedMode(_) => -19,
+            OndaError::SequenceRejected(_) => -20,
+            OndaError::HistoryDiscarded(_) => -21,
         }
     }
 
@@ -117,6 +138,9 @@ impl OndaError {
                 OndaError::FormatUpgradeUnsupported(m.clone())
             }
             OndaError::NotEntity(m) => OndaError::NotEntity(m.clone()),
+            OndaError::ManagedMode(m) => OndaError::ManagedMode(m.clone()),
+            OndaError::SequenceRejected(m) => OndaError::SequenceRejected(m.clone()),
+            OndaError::HistoryDiscarded(m) => OndaError::HistoryDiscarded(m.clone()),
         }
     }
 
@@ -142,6 +166,9 @@ impl OndaError {
             -16 => OndaError::UnsupportedFormat(String::new()),
             -17 => OndaError::FormatUpgradeUnsupported(String::new()),
             -18 => OndaError::NotEntity(String::new()),
+            -19 => OndaError::ManagedMode(String::new()),
+            -20 => OndaError::SequenceRejected(String::new()),
+            -21 => OndaError::HistoryDiscarded(String::new()),
             _ => OndaError::Unknown(format!("code {code}")),
         }
     }
@@ -166,6 +193,9 @@ impl OndaError {
             OndaError::UnsupportedFormat(_) => "unsupported_format",
             OndaError::FormatUpgradeUnsupported(_) => "format_upgrade_unsupported",
             OndaError::NotEntity(_) => "not_entity",
+            OndaError::ManagedMode(_) => "managed_mode",
+            OndaError::SequenceRejected(_) => "sequence_rejected",
+            OndaError::HistoryDiscarded(_) => "history_discarded",
             OndaError::Unknown(_) => "unknown",
         }
     }
@@ -195,6 +225,9 @@ impl fmt::Display for OndaError {
                 write!(f, "format upgrade unsupported: {m}")
             }
             OndaError::NotEntity(m) => write!(f, "not an entity: {m}"),
+            OndaError::ManagedMode(m) => write!(f, "managed sequence mode: {m}"),
+            OndaError::SequenceRejected(m) => write!(f, "sequence rejected: {m}"),
+            OndaError::HistoryDiscarded(m) => write!(f, "history discarded: {m}"),
             OndaError::Unknown(m) => write!(f, "unknown error: {m}"),
         }
     }
@@ -233,6 +266,15 @@ mod tests {
             .starts_with("unsupported format"));
         assert_eq!(OndaError::NotEntity("m".into()).code(), -18);
         assert_eq!(OndaError::from_code(-18).kind(), "not_entity");
+        for (e, code, kind) in [
+            (OndaError::ManagedMode("m".into()), -19, "managed_mode"),
+            (OndaError::SequenceRejected("m".into()), -20, "sequence_rejected"),
+            (OndaError::HistoryDiscarded("m".into()), -21, "history_discarded"),
+        ] {
+            assert_eq!((e.code(), e.kind()), (code, kind));
+            assert_eq!(OndaError::from_code(code).kind(), kind);
+            assert_eq!(e.duplicate().kind(), kind);
+        }
     }
 
     #[test]

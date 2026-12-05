@@ -11,6 +11,12 @@
 //!   * a merge operand is a one-key write, so a **prepare frame carries it**
 //!     exactly as it carries a put; a range delete, with two keys and no value,
 //!     still cannot be prepared.
+//!   * **managed sequence mode** changes what a commit is — one sequence the
+//!     caller chose, for every record — and each feature above has to say
+//!     what that does to it: a chain and a span read back at every admitted
+//!     sequence; a commit holds one record per key; a prepare and a
+//!     pessimistic lock, which both need sequences the engine picks, are
+//!     refused.
 //!
 //! The three read paths (point, batch and both scan directions) must agree on
 //! every one of them, before and after a flush and a compaction, because each
@@ -20,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ondadb::format::CAP_RANGE_DELETES;
-use ondadb::{ColumnFamily, ColumnFamilyConfig, MergeOperator, Options, DB};
+use ondadb::{ColumnFamily, ColumnFamilyConfig, IsolationLevel, MergeOperator, Options, DB};
 
 /// Appends operands to the base, `|`-separated; a missing base renders as the
 /// empty string, so "masked base" and "no base" are the same observable and a
@@ -916,5 +922,450 @@ fn a_checkpoint_appends_at_its_floor() {
     let c = db.get_column_family("c").unwrap();
     assert_eq!(db.get(&c, b"k").unwrap(), b"after", "the write fell below the floor {floor}");
     assert_eq!(db.get(&c, &[b'f', 2]).unwrap(), b"v");
+    db.close().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Managed sequence mode composed with everything else
+// ---------------------------------------------------------------------------
+
+/// A managed, range-enabled database with one merge family. `unified` picks
+/// the WAL layout.
+fn open_managed(path: &str, unified: bool) -> DB {
+    let mut opts = Options::new(path);
+    opts.managed_mode = true;
+    opts.unified_memtable = unified;
+    opts.merge_fns = vec![Arc::new(Concat)];
+    DB::open(opts).unwrap()
+}
+
+fn create_managed(path: &str, unified: bool) -> (DB, Arc<ColumnFamily>) {
+    let db = open_managed(path, unified);
+    let cf = db
+        .create_column_family(
+            "m",
+            ColumnFamilyConfig {
+                merge_operator_name: Some(Concat.name().to_string()),
+                ..ColumnFamilyConfig::default()
+            },
+        )
+        .unwrap();
+    db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+    (db, cf)
+}
+
+/// One write, admitted at `seq`.
+fn admit(db: &DB, seq: u64, write: impl FnOnce(&mut ondadb::Txn)) {
+    let mut t = db.begin();
+    write(&mut t);
+    t.commit_at(seq).unwrap();
+}
+
+/// `key` at `seq`, by the point read and by a scan of a handle at `seq`; the
+/// two resolve a chain with different code and must agree.
+fn read_at(db: &DB, cf: &Arc<ColumnFamily>, key: &[u8], seq: u64) -> Option<String> {
+    let point = match db.get_at_seq(cf, key, seq) {
+        Ok(v) => Some(String::from_utf8(v).unwrap()),
+        Err(e) if e.kind() == "not_found" => None,
+        Err(e) => panic!("{key:?} at {seq}: {e}"),
+    };
+    let snapshot = db.snapshot_at(seq).unwrap();
+    let mut it = snapshot.new_iterator(cf);
+    it.seek_to_first();
+    let mut scanned = None;
+    while it.valid() {
+        if it.key() == key {
+            scanned = Some(String::from_utf8(it.value().to_vec()).unwrap());
+        }
+        it.next();
+    }
+    assert!(it.err().is_none(), "{:?}", it.err());
+    assert_eq!(scanned, point, "scan and point read disagree on {key:?} at {seq}");
+    point
+}
+
+fn flush_managed(db: &DB, cf: &Arc<ColumnFamily>, unified: bool) {
+    if unified {
+        flush_unified(db);
+    } else {
+        db.flush_memtable(cf).unwrap();
+    }
+}
+
+/// Managed mode × merge operands × range deletes. Every sequence the caller
+/// admitted is a point in history it can read back: the chain as it stood,
+/// the span as a deleted base at *its* sequence, and the operands above it
+/// folding onto nothing — from the memtable, from tables, after a compaction
+/// that may collapse nothing (no floor), and after a crash.
+#[test]
+fn managed_history_reads_a_chain_and_a_span_at_every_sequence() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let (db, cf) = create_managed(&path, unified);
+        admit(&db, 10, |t| t.put(&cf, b"k", b"base", Duration::ZERO).unwrap());
+        admit(&db, 20, |t| t.merge(&cf, b"k", b"a").unwrap());
+        admit(&db, 30, |t| t.delete_range(&cf, b"k", b"l").unwrap());
+        admit(&db, 40, |t| t.merge(&cf, b"k", b"b").unwrap());
+        admit(&db, 50, |t| t.merge(&cf, b"k", b"c").unwrap());
+
+        let check = |db: &DB, cf: &Arc<ColumnFamily>, when: &str| {
+            for (seq, want) in [
+                (9, None),
+                (10, Some("base")),
+                (20, Some("base|a")),
+                (29, Some("base|a")),
+                (30, None),
+                (39, None),
+                (40, Some("|b")),
+                (50, Some("|b|c")),
+            ] {
+                assert_eq!(
+                    read_at(db, cf, b"k", seq).as_deref(),
+                    want,
+                    "unified={unified} {when}: k at {seq}"
+                );
+            }
+        };
+        check(&db, &cf, "memtable");
+        flush_managed(&db, &cf, unified);
+        check(&db, &cf, "flushed");
+        db.compact(&cf).unwrap();
+        check(&db, &cf, "compacted, no floor");
+
+        admit(&db, 60, |t| t.merge(&cf, b"k", b"d").unwrap());
+        db.sync_wal().unwrap();
+        crash(db);
+        let db = open_managed(&path, unified);
+        let cf = db.get_column_family("m").unwrap();
+        check(&db, &cf, "reopened");
+        assert_eq!(read_at(&db, &cf, b"k", 60).as_deref(), Some("|b|c|d"));
+
+        // With the floor above the span, the chain below it is collapsed —
+        // and what is at or above the floor reads exactly as before.
+        db.set_discard_seq(45).unwrap();
+        admit(&db, 70, |t| t.merge(&cf, b"k", b"e").unwrap());
+        flush_managed(&db, &cf, unified);
+        db.compact(&cf).unwrap();
+        for (seq, want) in [(45, "|b"), (50, "|b|c"), (60, "|b|c|d"), (70, "|b|c|d|e")] {
+            assert_eq!(read_at(&db, &cf, b"k", seq).as_deref(), Some(want), "at {seq}");
+        }
+        assert_eq!(
+            db.get_at_seq(&cf, b"k", 44).unwrap_err().kind(),
+            "history_discarded"
+        );
+        db.close().unwrap();
+    }
+}
+
+/// A managed commit has one sequence, and a key's chain needs one per record:
+/// two operands for one key (or an operand after a write to it) would be two
+/// versions with no order between them. Refused, consuming nothing; the same
+/// operands across two commits are an ordinary chain.
+#[test]
+fn a_managed_commit_holds_one_record_per_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = create_managed(dir.path().to_str().unwrap(), true);
+    admit(&db, 1, |t| t.put(&cf, b"k", b"base", Duration::ZERO).unwrap());
+
+    let mut t = db.begin();
+    t.merge(&cf, b"k", b"a").unwrap();
+    t.merge(&cf, b"k", b"b").unwrap();
+    assert_eq!(t.commit_at(2).unwrap_err().kind(), "sequence_rejected");
+    let mut t = db.begin();
+    t.put(&cf, b"k", b"new base", Duration::ZERO).unwrap();
+    t.merge(&cf, b"k", b"a").unwrap();
+    assert_eq!(t.commit_at(2).unwrap_err().kind(), "sequence_rejected");
+    assert_eq!(db.visible_seq(), 1);
+
+    // One operand per key is one record per key, however many keys.
+    admit(&db, 2, |t| {
+        t.merge(&cf, b"k", b"a").unwrap();
+        t.merge(&cf, b"other", b"x").unwrap();
+    });
+    admit(&db, 3, |t| t.merge(&cf, b"k", b"b").unwrap());
+    assert_eq!(read_at(&db, &cf, b"k", 2).as_deref(), Some("base|a"));
+    assert_eq!(read_at(&db, &cf, b"k", 3).as_deref(), Some("base|a|b"));
+    assert_eq!(read_at(&db, &cf, b"other", 3).as_deref(), Some("|x"));
+    // The allocating single-op path is refused like every other.
+    assert_eq!(db.merge(&cf, b"k", b"c").unwrap_err().kind(), "managed_mode");
+    db.close().unwrap();
+}
+
+/// A point write under the transaction's own span is refused in every mode;
+/// a managed commit depends on it, because the two would share a sequence
+/// and nothing would order the span against the write.
+#[test]
+fn a_managed_commit_never_writes_under_its_own_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = create_managed(dir.path().to_str().unwrap(), false);
+    admit(&db, 1, |t| t.put(&cf, b"m", b"old", Duration::ZERO).unwrap());
+    let mut t = db.begin();
+    t.delete_range(&cf, b"a", b"z").unwrap();
+    t.put(&cf, b"m", b"new", Duration::ZERO).unwrap();
+    assert_eq!(t.commit_at(2).unwrap_err().kind(), "invalid_args");
+    assert_eq!(db.visible_seq(), 1);
+
+    // Beside the span is fine, and both land at the one sequence.
+    admit(&db, 2, |t| {
+        t.delete_range(&cf, b"a", b"n").unwrap();
+        t.put(&cf, b"z", b"kept", Duration::ZERO).unwrap();
+    });
+    assert_eq!(read_at(&db, &cf, b"m", 1).as_deref(), Some("old"));
+    assert_eq!(read_at(&db, &cf, b"m", 2), None);
+    assert_eq!(read_at(&db, &cf, b"z", 1), None);
+    assert_eq!(read_at(&db, &cf, b"z", 2).as_deref(), Some("kept"));
+    db.close().unwrap();
+}
+
+/// The committed-span index is what validates a commit against range deletes,
+/// and it is pruned at the oldest live reader and empty after every open. A
+/// transaction begun at a sequence the index no longer reaches is validated
+/// against the range tombstones themselves when it holds point writes only —
+/// they are all still there above its pin — and conflicts outright when it
+/// holds a range delete, which only the index could clear.
+#[test]
+fn a_historical_writer_below_the_span_index_is_validated_against_the_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let (db, cf) = create_managed(&path, true);
+    admit(&db, 10, |t| t.put(&cf, b"a", b"1", Duration::ZERO).unwrap());
+    admit(&db, 20, |t| t.put(&cf, b"b", b"2", Duration::ZERO).unwrap());
+
+    // Pinned at 20 before anything else commits: the index keeps what follows.
+    let mut pinned = db.begin_at(20).unwrap();
+    admit(&db, 30, |t| t.delete_range(&cf, b"x", b"y").unwrap());
+    admit(&db, 40, |t| t.put(&cf, b"c", b"3", Duration::ZERO).unwrap());
+    pinned.put(&cf, b"d", b"4", Duration::ZERO).unwrap();
+    pinned.commit_at(41).unwrap();
+
+    // The same writer inside the span that landed after its view: an
+    // ordinary span conflict.
+    let mut inside = db.begin_at(41).unwrap();
+    admit(&db, 42, |t| t.delete_range(&cf, b"p", b"q").unwrap());
+    inside.put(&cf, b"pp", b"x", Duration::ZERO).unwrap();
+    assert_eq!(inside.commit_at(43).unwrap_err().kind(), "conflict");
+
+    // Begun at 10 now, after the commits above pruned the index past it.
+    // Nothing touched `e` since, and no range delete covers it.
+    let mut stale = db.begin_at(10).unwrap();
+    stale.put(&cf, b"e", b"5", Duration::ZERO).unwrap();
+    stale.commit_at(43).unwrap();
+    // Under a range delete that landed after its view (30, then 42).
+    for key in [&b"xx"[..], b"pp"] {
+        let mut covered = db.begin_at(10).unwrap();
+        covered.put(&cf, key, b"late", Duration::ZERO).unwrap();
+        assert_eq!(covered.commit_at(44).unwrap_err().kind(), "conflict", "{key:?}");
+    }
+    // Over a point written after its view: the ordinary conflict.
+    let mut overwritten = db.begin_at(10).unwrap();
+    overwritten.put(&cf, b"c", b"late", Duration::ZERO).unwrap();
+    assert_eq!(overwritten.commit_at(44).unwrap_err().kind(), "conflict");
+    // A range delete of its own: whether anything in the span changed since
+    // 10 is a question only the index answers.
+    let mut ranged = db.begin_at(10).unwrap();
+    ranged.delete_range(&cf, b"f", b"g").unwrap();
+    assert_eq!(ranged.commit_at(44).unwrap_err().kind(), "conflict");
+    // A serializable reader of a key a later range delete covers.
+    let mut reader = db
+        .begin_at_with_isolation(10, IsolationLevel::Serializable)
+        .unwrap();
+    assert_eq!(reader.get(&cf, b"xz").unwrap_err().kind(), "not_found");
+    reader.put(&cf, b"r", b"6", Duration::ZERO).unwrap();
+    assert_eq!(reader.commit_at(44).unwrap_err().kind(), "conflict");
+    assert_eq!(db.visible_seq(), 43, "a conflict consumes nothing");
+
+    // The index starts empty at every open, and the same holds across a
+    // restart — which is where a sequencer replays commits whose read
+    // sequences predate what recovery found.
+    db.close().unwrap();
+    let db = open_managed(&path, true);
+    let cf = db.get_column_family("m").unwrap();
+    let mut stale = db.begin_at(41).unwrap();
+    stale.put(&cf, b"h", b"6", Duration::ZERO).unwrap();
+    stale.commit_at(44).unwrap();
+    let mut covered = db.begin_at(41).unwrap();
+    covered.put(&cf, b"pp", b"late", Duration::ZERO).unwrap();
+    assert_eq!(covered.commit_at(45).unwrap_err().kind(), "conflict");
+    let mut ranged = db.begin_at(41).unwrap();
+    ranged.delete_range(&cf, b"f", b"g").unwrap();
+    assert_eq!(ranged.commit_at(45).unwrap_err().kind(), "conflict");
+    let mut current = db.begin_at(44).unwrap();
+    current.delete_range(&cf, b"f", b"g").unwrap();
+    current.commit_at(45).unwrap();
+    assert_eq!(read_at(&db, &cf, b"e", 43).as_deref(), Some("5"));
+    assert_eq!(read_at(&db, &cf, b"h", 43), None);
+    assert_eq!(read_at(&db, &cf, b"h", 44).as_deref(), Some("6"));
+    db.close().unwrap();
+}
+
+/// Managed mode × a comparator that ignores a difference (`case_insensitive`).
+/// "One record per key" needs no comparator of its own: a comparator may
+/// call two keys equal only when they are the same bytes (the contract every
+/// point read already depends on), so two spellings are two keys, each with
+/// its one record at the commit's sequence — and the same bytes twice are
+/// collapsed or refused exactly as under `memcmp`.
+#[test]
+fn a_managed_commit_keys_its_records_as_the_comparator_does() {
+    for unified in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let db = open_managed(&path, unified);
+        let cf = db
+            .create_column_family(
+                "ci",
+                ColumnFamilyConfig {
+                    comparator_name: "case_insensitive".to_string(),
+                    merge_operator_name: Some(Concat.name().to_string()),
+                    ..ColumnFamilyConfig::default()
+                },
+            )
+            .unwrap();
+        db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+        let label = format!("unified={unified}");
+        assert!(
+            ondadb::comparator::comparator_by_name("case_insensitive")
+                .unwrap()
+                .compare(b"Key", b"KEY")
+                .is_ne(),
+            "equal means byte-identical"
+        );
+
+        // Two spellings in one commit: two keys, one sequence, no order
+        // needed between them. The same spelling twice collapses.
+        admit(&db, 5, |t| {
+            t.put(&cf, b"Key", b"stale", Duration::ZERO).unwrap();
+            t.put(&cf, b"KEY", b"upper", Duration::ZERO).unwrap();
+            t.put(&cf, b"Key", b"mixed", Duration::ZERO).unwrap();
+        });
+        assert_eq!(read_at(&db, &cf, b"Key", 5).as_deref(), Some("mixed"), "{label}");
+        assert_eq!(read_at(&db, &cf, b"KEY", 5).as_deref(), Some("upper"), "{label}");
+        assert_eq!(read_at(&db, &cf, b"key", 5), None, "{label}");
+        flush_managed(&db, &cf, unified);
+        assert_eq!(cf.stats().num_entries, 2, "{label}: one record per key");
+
+        // An operand per spelling is one operand per key; two for one
+        // spelling, or one after a put of it, need a sequence each.
+        admit(&db, 6, |t| {
+            t.merge(&cf, b"Key", b"x").unwrap();
+            t.merge(&cf, b"KEY", b"y").unwrap();
+        });
+        assert_eq!(read_at(&db, &cf, b"Key", 6).as_deref(), Some("mixed|x"), "{label}");
+        assert_eq!(read_at(&db, &cf, b"KEY", 6).as_deref(), Some("upper|y"), "{label}");
+        let mut t = db.begin();
+        t.merge(&cf, b"Key", b"x").unwrap();
+        t.merge(&cf, b"Key", b"y").unwrap();
+        assert_eq!(t.commit_at(7).unwrap_err().kind(), "sequence_rejected", "{label}");
+        let mut t = db.begin();
+        t.put(&cf, b"KEY", b"base", Duration::ZERO).unwrap();
+        t.merge(&cf, b"KEY", b"x").unwrap();
+        assert_eq!(t.commit_at(7).unwrap_err().kind(), "sequence_rejected", "{label}");
+        assert_eq!(db.visible_seq(), 6, "{label}: a refusal consumes nothing");
+
+        // A point write under the transaction's own span is found by the
+        // comparator's order, which puts every spelling of `key` in [k, l).
+        for spelling in [&b"key"[..], b"KEY"] {
+            let mut t = db.begin();
+            t.delete_range(&cf, b"k", b"l").unwrap();
+            t.put(&cf, spelling, b"under", Duration::ZERO).unwrap();
+            assert_eq!(t.commit_at(7).unwrap_err().kind(), "invalid_args", "{label}");
+        }
+        db.close().unwrap();
+    }
+}
+
+/// Managed mode × prepared transactions (3.2). A commit decision installs its
+/// records over a block of sequences the engine allocates; a managed database
+/// allocates none, so the participant role is refused at `prepare`, before a
+/// frame is written. `CAP_TXN_DECISIONS` itself can still be enabled — it
+/// authorizes bytes, and none are ever written.
+#[test]
+fn managed_mode_refuses_prepared_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let (db, cf) = create_managed(&path, true);
+        db.enable_format_capabilities(ondadb::format::CAP_TXN_DECISIONS).unwrap();
+        admit(&db, 1, |t| t.put(&cf, b"k", b"v", Duration::ZERO).unwrap());
+
+        let mut t = db.begin();
+        t.put(&cf, b"k", b"prepared", Duration::ZERO).unwrap();
+        let err = t.prepare(&[3u8; 16]).expect_err("prepare is refused");
+        assert_eq!(err.kind(), "invalid_args", "{err}");
+        assert!(db.list_prepared().is_empty());
+        assert_eq!(db.commit_prepared(&[3u8; 16]).unwrap_err().kind(), "managed_mode");
+        assert_eq!(db.visible_seq(), 1);
+        db.sync_wal().unwrap();
+        crash(db);
+    }
+    // Nothing was written that a reopen has to resolve.
+    let db = open_managed(&path, true);
+    let cf = db.get_column_family("m").unwrap();
+    assert!(db.list_prepared().is_empty());
+    assert_eq!(db.get(&cf, b"k").unwrap(), b"v");
+    assert_eq!(db.visible_seq(), 1);
+    db.close().unwrap();
+}
+
+/// Managed mode × pessimistic transactions (3.3). A lock grant moves the
+/// transaction's read sequence to the outgoing owner's commit, and in managed
+/// mode that sequence is the sequencer's to choose. Refused at the first
+/// lock, and again at `commit_at` for a transaction that took none.
+#[test]
+fn managed_mode_refuses_pessimistic_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, cf) = create_managed(dir.path().to_str().unwrap(), true);
+    admit(&db, 1, |t| t.put(&cf, b"k", b"v", Duration::ZERO).unwrap());
+
+    let mut t = db.begin_pessimistic();
+    assert_eq!(
+        t.put(&cf, b"k", b"locked", Duration::ZERO).unwrap_err().kind(),
+        "invalid_args"
+    );
+    assert_eq!(t.get_for_update(&cf, b"k").unwrap_err().kind(), "invalid_args");
+    assert_eq!(t.merge(&cf, b"k", b"x").unwrap_err().kind(), "invalid_args");
+    // Reads take no lock and work; the commit is refused all the same.
+    assert_eq!(t.get(&cf, b"k").unwrap(), b"v");
+    assert_eq!(t.commit_at(2).unwrap_err().kind(), "invalid_args");
+    assert_eq!(db.visible_seq(), 1);
+
+    // An optimistic transaction is unaffected.
+    admit(&db, 2, |t| t.put(&cf, b"k", b"w", Duration::ZERO).unwrap());
+    db.close().unwrap();
+}
+
+/// Managed mode × the replay floor (`CAP_WAL_FLOOR`). A flushed generation
+/// replayed whole would re-install records at their recorded sequences —
+/// harmless for a version that is still in a table, and a resurrection for
+/// one compaction has since reclaimed below the discard floor. Unified
+/// managed commits are ordinary data frames, so the floor treats them as it
+/// treats any other.
+#[test]
+fn managed_replay_never_brings_back_history_below_the_discard_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let (db, cf) = create_managed(&path, true);
+        admit(&db, 10, |t| t.put(&cf, b"k", b"v1", Duration::ZERO).unwrap());
+        flush_unified(&db);
+        admit(&db, 20, |t| t.delete(&cf, b"k").unwrap());
+        flush_unified(&db);
+        db.set_discard_seq(20).unwrap();
+        admit(&db, 30, |t| t.put(&cf, b"z", b"tail", Duration::ZERO).unwrap());
+        flush_unified(&db);
+        db.compact(&cf).unwrap();
+        admit(&db, 40, |t| t.put(&cf, b"z", b"unflushed", Duration::ZERO).unwrap());
+        db.sync_wal().unwrap();
+        crash(db);
+    }
+    let db = open_managed(&path, true);
+    let cf = db.get_column_family("m").unwrap();
+    assert_eq!(db.visible_seq(), 40);
+    assert_eq!(db.discard_seq(), Some(20));
+    for seq in [20, 30, 40] {
+        assert_eq!(read_at(&db, &cf, b"k", seq), None, "k at {seq}");
+    }
+    assert_eq!(read_at(&db, &cf, b"z", 30).as_deref(), Some("tail"));
+    assert_eq!(read_at(&db, &cf, b"z", 40).as_deref(), Some("unflushed"));
     db.close().unwrap();
 }

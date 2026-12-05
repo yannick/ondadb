@@ -64,7 +64,12 @@ fn distinguishable_manifest() -> Manifest {
         // assertion at the end of the guard would pass while losing data.
         caps: ondadb::format::CAP_MANIFEST_EDITS
             | ondadb::format::CAP_EXTENDED_RECORDS
-            | ondadb::format::CAP_RANGE_DELETES,
+            | ondadb::format::CAP_RANGE_DELETES
+            // ...and CAP_MANAGED_MODE for the same reason: the managed-state
+            // section is encoded only under it.
+            | ondadb::format::CAP_MANAGED_MODE,
+        discard_seq: 4_000,
+        last_managed_commit: 9_999,
         // The three edit-log bookkeeping fields are the log's own cursor, not
         // catalog content: they are written by snapshot compaction and can never
         // be changed by an edit (an edit lives *inside* the log it would name).
@@ -77,7 +82,7 @@ fn distinguishable_manifest() -> Manifest {
     }
 }
 
-/// The inventory guard: 5 `Manifest` fields + 3 `CfManifest` fields + 19
+/// The inventory guard: 7 `Manifest` fields + 3 `CfManifest` fields + 19
 /// `SstMeta` fields, each reachable through an op, verified by rebuilding the
 /// whole catalog from `Manifest::default()` with edits alone. The 20th
 /// `SstMeta` field, `table_caps`, is the documented exception (see
@@ -117,10 +122,15 @@ fn every_manifest_field_is_covered_by_an_op() {
         Op::SetNonce(want.instance_nonce.unwrap()),
         // Manifest.caps
         Op::SetCapability(want.caps),
+        // Manifest.discard_seq, Manifest.last_managed_commit
+        Op::SetManagedState {
+            discard_seq: Some(want.discard_seq),
+            last_managed_commit: Some(want.last_managed_commit),
+        },
     ]);
     apply_edit(&mut got, &edit).expect("the rebuild edit must apply");
 
-    // Manifest: 5 fields.
+    // Manifest: 7 fields.
     assert_eq!(got.next_file_id, want.next_file_id, "Manifest.next_file_id");
     assert_eq!(got.global_seq, want.global_seq, "Manifest.global_seq");
     assert_eq!(got.cfs.len(), 1, "Manifest.cfs");
@@ -130,6 +140,11 @@ fn every_manifest_field_is_covered_by_an_op() {
         "Manifest.instance_nonce"
     );
     assert_eq!(got.caps, want.caps, "Manifest.caps");
+    assert_eq!(got.discard_seq, want.discard_seq, "Manifest.discard_seq");
+    assert_eq!(
+        got.last_managed_commit, want.last_managed_commit,
+        "Manifest.last_managed_commit"
+    );
     // The remaining three `Manifest` fields are the edit log's own cursor. They
     // are deliberately **not** op-covered: an edit lives inside the log it would
     // otherwise name, so only snapshot compaction may write them. Asserting
@@ -1129,6 +1144,10 @@ fn shape(edit: &VersionEdit) -> Vec<String> {
             Op::RemoveTables { cf, ids } => format!("RemoveTables({cf},{ids:?})"),
             Op::SetCfUnifiedId { name, id } => format!("SetCfUnifiedId({name},{id})"),
             Op::SetWalFloor(g) => format!("SetWalFloor({g})"),
+            Op::SetManagedState {
+                discard_seq,
+                last_managed_commit,
+            } => format!("SetManagedState({discard_seq:?},{last_managed_commit:?})"),
         })
         .collect()
 }

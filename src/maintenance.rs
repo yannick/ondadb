@@ -207,6 +207,19 @@ pub struct DbStats {
     pub block_cache_evictions: u64,
     /// Bytes the block cache currently holds, both domains.
     pub block_cache_bytes: i64,
+    /// Managed sequence mode (`Options::managed_mode`), counted since this
+    /// open; all 0 on a database that allocates its own sequences. Commits
+    /// admitted through `Txn::commit_at`, including ones that wrote nothing.
+    pub managed_commits: u64,
+    /// `commit_at` calls refused: a sequence out of order, or a conflict.
+    /// Neither consumed its sequence.
+    pub managed_rejected: u64,
+    /// Reads asked for a sequence that is not visible yet.
+    pub managed_reads_rejected: u64,
+    /// Reads asked for a sequence below the discard floor.
+    pub managed_history_discarded: u64,
+    /// Times `DB::set_discard_seq` raised the floor.
+    pub managed_discard_advances: u64,
 }
 
 impl ColumnFamily {
@@ -283,6 +296,7 @@ impl DB {
         }
         let (cache_bytes, retained_bytes) = self.inner.ctx.range_fragment_registry.stats();
         let (deletions_paused, deletions_queued) = self.inner.deletion_pause_state();
+        let (managed, relaxed) = (&self.inner.managed, std::sync::atomic::Ordering::Relaxed);
         DbStats {
             range_memtable_spans: ranges.spans,
             range_memtable_bytes: ranges.span_bytes,
@@ -302,6 +316,11 @@ impl DB {
             deletions_queued,
             block_cache_evictions: bc.evictions,
             block_cache_bytes: bc.bytes,
+            managed_commits: managed.commits.load(relaxed),
+            managed_rejected: managed.rejected.load(relaxed),
+            managed_reads_rejected: managed.reads_rejected.load(relaxed),
+            managed_history_discarded: managed.history_discarded.load(relaxed),
+            managed_discard_advances: managed.discard_advances.load(relaxed),
         }
     }
 
@@ -413,7 +432,8 @@ impl DB {
             // declares, so the word may not move until they are in.
             let _capabilities = self.inner.hold_capabilities();
             let cut = self.inner.cut_for_snapshot()?;
-            let manifest = self.add_cut_flushes(cut.manifest, &cut.pending, cut.seq)?;
+            let manifest =
+                self.add_cut_flushes(cut.manifest, &cut.pending, cut.seq, cut.managed_commit)?;
             (manifest, cut.cfs)
         };
         let mut files = Vec::new();
@@ -468,6 +488,7 @@ impl DB {
         manifest: crate::manifest::Manifest,
         pending: &[Arc<crate::column_family::FlushSlot>],
         cut_seq: u64,
+        managed_commit: Option<u64>,
     ) -> Result<crate::manifest::Manifest> {
         let mut edit = crate::manifest_edit::VersionEdit::default();
         for slot in pending {
@@ -508,8 +529,11 @@ impl DB {
         // then failed has fail-stopped the database with its slot filled.
         self.inner.poison.check()?;
         // The cut's own sequence, not the one the snapshot was persisted with a
-        // moment later: commits made since are not in the copy.
-        let mut global_seq = cut_seq;
+        // moment later: commits made since are not in the copy. For a managed
+        // database that is its last commit that succeeded — the visible
+        // sequence may be the skipped sequence of a commit that failed, which
+        // no catalog names.
+        let mut global_seq = managed_commit.unwrap_or(cut_seq);
         let mut next_file_id = manifest.next_file_id;
         let mut replayer = crate::manifest_edit::CatalogReplayer::new(manifest);
         replayer.apply(&edit)?;
@@ -523,6 +547,14 @@ impl DB {
         }
         manifest.global_seq = global_seq;
         manifest.next_file_id = next_file_id;
+        if let Some(commit) = managed_commit {
+            // The copy's tables hold every commit up to the cut's, synced, so
+            // the copy names exactly that one. Its floor was staged under
+            // `manifest_mu` before the cut took it, at or below a commit that
+            // was durable then, so it is at or below this.
+            debug_assert!(manifest.discard_seq <= commit);
+            manifest.last_managed_commit = commit;
+        }
         Ok(manifest)
     }
 

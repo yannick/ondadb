@@ -68,7 +68,7 @@ const ONDA09_EDIT_LOG_MAGIC: u32 = 0x4F4E_4445;
 // Ops
 // ---------------------------------------------------------------------------
 
-/// Op codes, pinned. 15..=63 are unassigned and reject as corruption; codes
+/// Op codes, pinned. 16..=63 are unassigned and reject as corruption; codes
 /// >= 64 are never assigned, mirroring the WAL's kind rule.
 mod code {
     pub const ADD_TABLE: u64 = 1;
@@ -85,6 +85,9 @@ mod code {
     pub const REMOVE_TABLES: u64 = 12;
     pub const SET_CF_UNIFIED_ID: u64 = 13;
     pub const SET_WAL_FLOOR: u64 = 14;
+    /// Schema 2 (wavesdb's table) has the same op, with the same payload, at
+    /// 16; a reader dispatches on the schema word, never across tables.
+    pub const SET_MANAGED_STATE: u64 = 15;
     /// Highest op code that may ever be assigned a meaning.
     pub const MAX_ASSIGNABLE: u64 = 63;
 }
@@ -106,8 +109,19 @@ const _: () = assert!(
         && code::REMOVE_TABLES == 12
         && code::SET_CF_UNIFIED_ID == 13
         && code::SET_WAL_FLOOR == 14
+        && code::SET_MANAGED_STATE == 15
         && code::MAX_ASSIGNABLE == 63
 );
+const _: () = assert!(managed_mask::DISCARD_SEQ == 0x1 && managed_mask::LAST_MANAGED_COMMIT == 0x2);
+
+/// Bits of the [`Op::SetManagedState`] field mask (wavesdb's
+/// `FieldDiscardSeq` / `FieldLastManagedCommit`). Present values follow the
+/// mask in ascending bit order.
+mod managed_mask {
+    pub const DISCARD_SEQ: u64 = 0x1;
+    pub const LAST_MANAGED_COMMIT: u64 = 0x2;
+    pub const KNOWN: u64 = DISCARD_SEQ | LAST_MANAGED_COMMIT;
+}
 const _: () = assert!(
     mask::LEVEL == 0x01
         && mask::TIER == 0x02
@@ -251,6 +265,15 @@ pub enum Op {
     /// records replay (`CAP_WAL_FLOOR`). Strictly increasing; written by a
     /// unified flush beside its `AddTable` ops.
     SetWalFloor(u64),
+    /// Move managed sequence mode's durable state (`CAP_MANAGED_MODE`): the
+    /// discard floor, and the visible sequence it was validated against.
+    /// `None` leaves a field alone; at least one must be `Some`. Neither
+    /// field ever decreases, and the floor never passes the last commit.
+    /// Written by `DB::set_discard_seq`.
+    SetManagedState {
+        discard_seq: Option<u64>,
+        last_managed_commit: Option<u64>,
+    },
 }
 
 /// One numbered, atomically applied group of ops.
@@ -434,6 +457,25 @@ pub fn encode_op(b: &mut Vec<u8>, op: &Op) {
         Op::SetWalFloor(generation) => {
             append_uvarint(b, code::SET_WAL_FLOOR);
             append_uvarint(b, *generation);
+        }
+        Op::SetManagedState {
+            discard_seq,
+            last_managed_commit,
+        } => {
+            // wavesdb's op-16 payload, byte for byte: `mask | [discard_seq] |
+            // [last_managed_commit]`, all uvarints.
+            append_uvarint(b, code::SET_MANAGED_STATE);
+            let mut m = 0;
+            if discard_seq.is_some() {
+                m |= managed_mask::DISCARD_SEQ;
+            }
+            if last_managed_commit.is_some() {
+                m |= managed_mask::LAST_MANAGED_COMMIT;
+            }
+            append_uvarint(b, m);
+            for v in [discard_seq, last_managed_commit].into_iter().flatten() {
+                append_uvarint(b, *v);
+            }
         }
     }
 }
@@ -676,6 +718,28 @@ impl<'a> Cur<'a> {
                 id: self.u64le()?,
             }),
             code::SET_WAL_FLOOR => Ok(Op::SetWalFloor(self.uvar()?)),
+            code::SET_MANAGED_STATE => {
+                let m = self.uvar()?;
+                if m == 0 || m & !managed_mask::KNOWN != 0 {
+                    return Err(corrupt(format!(
+                        "manifest edit: op index {}: SetManagedState field mask {m:#x}",
+                        self.op_index
+                    )));
+                }
+                let mut field = |bit: u64| -> Result<Option<u64>> {
+                    if m & bit != 0 {
+                        self.uvar().map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                };
+                let discard_seq = field(managed_mask::DISCARD_SEQ)?;
+                let last_managed_commit = field(managed_mask::LAST_MANAGED_COMMIT)?;
+                Ok(Op::SetManagedState {
+                    discard_seq,
+                    last_managed_commit,
+                })
+            }
             other => Err(corrupt(format!(
                 "manifest edit: op index {}: op code {other} is {}",
                 self.op_index,
@@ -860,6 +924,8 @@ struct Candidate<'a> {
     instance_nonce: Option<u64>,
     caps: u64,
     wal_floor: u64,
+    discard_seq: u64,
+    last_managed_commit: u64,
 }
 
 impl<'a> Candidate<'a> {
@@ -901,6 +967,8 @@ impl<'a> Candidate<'a> {
             instance_nonce: m.instance_nonce,
             caps: m.caps,
             wal_floor: m.wal_floor,
+            discard_seq: m.discard_seq,
+            last_managed_commit: m.last_managed_commit,
         }
     }
 
@@ -1142,6 +1210,57 @@ fn validate_op(c: &mut Candidate<'_>, i: usize, op: &Op) -> Result<()> {
             }
             c.wal_floor = *generation;
         }
+        Op::SetManagedState {
+            discard_seq,
+            last_managed_commit,
+        } => {
+            // Checked against the candidate, as the floor above: the bit
+            // may arrive in the same edit.
+            if c.caps & crate::format::CAP_MANAGED_MODE == 0 {
+                return Err(precondition(
+                    i,
+                    "SetManagedState: CAP_MANAGED_MODE is not durable",
+                ));
+            }
+            if discard_seq.is_none() && last_managed_commit.is_none() {
+                return Err(precondition(i, "SetManagedState: no field set"));
+            }
+            // Both fields only rise. A replay that lowered either would
+            // re-expose history a compaction was already entitled to reclaim.
+            let discard = discard_seq.unwrap_or(c.discard_seq);
+            let last = last_managed_commit.unwrap_or(c.last_managed_commit);
+            if discard < c.discard_seq {
+                return Err(precondition(
+                    i,
+                    format!(
+                        "SetManagedState: discard sequence {discard} is below the current {}",
+                        c.discard_seq
+                    ),
+                ));
+            }
+            if last < c.last_managed_commit {
+                return Err(precondition(
+                    i,
+                    format!(
+                        "SetManagedState: last managed commit {last} is below the current {}",
+                        c.last_managed_commit
+                    ),
+                ));
+            }
+            // The floor is raised only to a sequence already visible, and the
+            // writer records that sequence beside it.
+            if discard > last {
+                return Err(precondition(
+                    i,
+                    format!(
+                        "SetManagedState: discard sequence {discard} is above the last \
+                         managed commit {last}"
+                    ),
+                ));
+            }
+            c.discard_seq = discard;
+            c.last_managed_commit = last;
+        }
         Op::RemoveTables { cf, ids } => {
             let st = c.cf(cf);
             for id in ids {
@@ -1213,6 +1332,17 @@ fn mutate(m: &mut Manifest, op: &Op) {
         Op::SetNonce(nonce) => m.instance_nonce = Some(*nonce),
         Op::SetCapability(bits) => m.caps |= *bits,
         Op::SetWalFloor(generation) => m.wal_floor = *generation,
+        Op::SetManagedState {
+            discard_seq,
+            last_managed_commit,
+        } => {
+            if let Some(v) = discard_seq {
+                m.discard_seq = *v;
+            }
+            if let Some(v) = last_managed_commit {
+                m.last_managed_commit = *v;
+            }
+        }
         Op::RemoveTables { cf, ids } => {
             if let Some(i) = cf_index(m, cf) {
                 let drop: std::collections::HashSet<u64> = ids.iter().copied().collect();
@@ -1557,7 +1687,11 @@ fn reconciled(mut m: Manifest) -> Manifest {
         }
     }
     m.next_file_id = m.next_file_id.max(max_id + 1);
-    m.global_seq = m.global_seq.max(max_seq);
+    // In managed mode the sequence also dominates the last commit the catalog
+    // recorded: the discard floor was validated against it, and the commit
+    // that carried the visible sequence there may have written no table (an
+    // empty transaction), so nothing else in the catalog vouches for it.
+    m.global_seq = m.global_seq.max(max_seq).max(m.last_managed_commit);
     m
 }
 
@@ -1663,6 +1797,10 @@ mod tests {
                 id: 0x0123_4567_89AB_CDEF,
             },
             Op::SetWalFloor(300),
+            Op::SetManagedState {
+                discard_seq: Some(17),
+                last_managed_commit: Some(5678),
+            },
         ]
     }
 
@@ -1752,7 +1890,7 @@ mod tests {
 
     #[test]
     fn unknown_op_code_is_corruption_naming_the_index() {
-        for code in [0u64, 14, 63, 64, 1000] {
+        for code in [0u64, 14, 16, 63, 64, 1000] {
             let mut payload = Vec::new();
             append_u64(&mut payload, 5);
             append_uvarint(&mut payload, 2);
@@ -2027,6 +2165,117 @@ mod tests {
         reject(&mut m, vec![Op::SetWalFloor(1)]);
         apply_edit(&mut m, &VersionEdit::new(vec![Op::SetWalFloor(3)])).unwrap();
         assert_eq!(m.wal_floor, 3);
+    }
+
+    /// Op 15 is wavesdb's schema-2 op 16 byte for byte: a uvarint field mask
+    /// (`0x1` discard sequence, `0x2` last managed commit), then the present
+    /// values as uvarints in ascending bit order.
+    #[test]
+    fn set_managed_state_golden_bytes() {
+        let enc = |discard_seq, last_managed_commit| {
+            let mut b = Vec::new();
+            encode_op(
+                &mut b,
+                &Op::SetManagedState {
+                    discard_seq,
+                    last_managed_commit,
+                },
+            );
+            b
+        };
+        assert_eq!(enc(Some(5), None), [15, 0x1, 5]);
+        assert_eq!(enc(None, Some(300)), [15, 0x2, 0xAC, 0x02]);
+        assert_eq!(enc(Some(200), Some(300)), [15, 0x3, 0xC8, 0x01, 0xAC, 0x02]);
+        for (discard_seq, last_managed_commit) in
+            [(Some(5), None), (None, Some(300)), (Some(200), Some(300)), (Some(0), Some(u64::MAX))]
+        {
+            let ops = vec![Op::SetManagedState {
+                discard_seq,
+                last_managed_commit,
+            }];
+            assert_eq!(round_trip(ops.clone()).ops, ops);
+        }
+    }
+
+    /// A mask of 0, or one naming a field no writer has, is not a payload a
+    /// writer produces.
+    #[test]
+    fn set_managed_state_mask_is_strict() {
+        for mask in [0u64, 0x4, 0x7, 0x80] {
+            let mut payload = Vec::new();
+            append_u64(&mut payload, 5);
+            append_uvarint(&mut payload, 1);
+            append_uvarint(&mut payload, code::SET_MANAGED_STATE);
+            append_uvarint(&mut payload, mask);
+            for _ in 0..3 {
+                append_uvarint(&mut payload, 9);
+            }
+            let err = decode_payload(&payload).expect_err("a bad field mask must fail closed");
+            assert_eq!(err.kind(), "corruption", "mask {mask:#x}");
+        }
+        // A value the mask promises and the payload lacks.
+        let mut payload = Vec::new();
+        append_u64(&mut payload, 5);
+        append_uvarint(&mut payload, 1);
+        append_uvarint(&mut payload, code::SET_MANAGED_STATE);
+        append_uvarint(&mut payload, 0x3);
+        append_uvarint(&mut payload, 9);
+        assert_eq!(decode_payload(&payload).unwrap_err().kind(), "corruption");
+    }
+
+    /// The op needs its bit (taken no later than the same edit), sets at
+    /// least one field, never lowers either, and keeps the floor at or below
+    /// the last commit.
+    #[test]
+    fn set_managed_state_needs_its_bit_and_only_rises() {
+        let state = |discard_seq, last_managed_commit| Op::SetManagedState {
+            discard_seq,
+            last_managed_commit,
+        };
+        let mut m = seeded();
+        reject(&mut m, vec![state(Some(1), Some(1))]);
+        apply_edit(
+            &mut m,
+            &VersionEdit::new(vec![
+                Op::SetCapability(crate::format::CAP_MANAGED_MODE),
+                state(Some(10), Some(40)),
+            ]),
+        )
+        .expect("the bit earlier in the same edit counts");
+        assert_eq!((m.discard_seq, m.last_managed_commit), (10, 40));
+        reject(&mut m, vec![state(None, None)]);
+        reject(&mut m, vec![state(Some(9), None)]);
+        reject(&mut m, vec![state(None, Some(39))]);
+        reject(&mut m, vec![state(Some(41), None)]);
+        reject(&mut m, vec![state(Some(51), Some(50))]);
+        // Equal is not a decrease: a retried write is harmless.
+        apply_edit(&mut m, &VersionEdit::new(vec![state(Some(10), Some(40))])).unwrap();
+        apply_edit(&mut m, &VersionEdit::new(vec![state(Some(40), None)])).unwrap();
+        apply_edit(&mut m, &VersionEdit::new(vec![state(None, Some(90))])).unwrap();
+        apply_edit(&mut m, &VersionEdit::new(vec![state(Some(90), Some(90))])).unwrap();
+        assert_eq!((m.discard_seq, m.last_managed_commit), (90, 90));
+        // Two in one edit compose through the candidate.
+        apply_edit(
+            &mut m,
+            &VersionEdit::new(vec![state(None, Some(100)), state(Some(100), None)]),
+        )
+        .unwrap();
+        assert_eq!((m.discard_seq, m.last_managed_commit), (100, 100));
+    }
+
+    /// Rule r7 for a managed catalog: the sequence dominates the last commit
+    /// the catalog recorded, so the floor is never above what recovery calls
+    /// visible even when no table reaches it.
+    #[test]
+    fn reconciled_raises_the_sequence_to_the_last_managed_commit() {
+        let m = Manifest {
+            caps: crate::format::CAP_MANAGED_MODE,
+            global_seq: 7,
+            discard_seq: 30,
+            last_managed_commit: 30,
+            ..Manifest::default()
+        };
+        assert_eq!(reconciled(m).global_seq, 30);
     }
 
     #[test]

@@ -97,6 +97,15 @@ pub(crate) struct SpanIndex {
     /// Range commits, by contrast, *wait*: they are the rare bulk operation,
     /// and dropping one of their markers would blind every later point writer.
     overflow_seq: AtomicU64,
+    /// The highest sequence at or below which the index holds no record:
+    /// the prune floor, raised to the recovered sequence at open (the index
+    /// starts empty) and wherever a commit went unrecorded.
+    ///
+    /// Irrelevant to a transaction that began at the visible sequence: its
+    /// pin has held the prune floor at or below its read sequence since.
+    /// Managed mode's historical transactions (`DB::begin_at`) can begin
+    /// below it, and are the only reader of this field.
+    horizon: AtomicU64,
 }
 
 impl std::fmt::Debug for SpanIndex {
@@ -166,7 +175,20 @@ impl SpanIndex {
             capacity: capacity.max(1),
             pruned: AtomicU64::new(0),
             overflow_seq: AtomicU64::new(0),
+            horizon: AtomicU64::new(0),
         }
+    }
+
+    /// Record that nothing at or below `seq` is in the index.
+    pub(crate) fn raise_horizon(&self, seq: u64) {
+        self.horizon.fetch_max(seq, Ordering::Relaxed);
+    }
+
+    /// The sequence at or below which the index cannot answer: a transaction
+    /// reading below it cannot be validated against what the index dropped
+    /// or never held.
+    pub(crate) fn horizon(&self) -> u64 {
+        self.horizon.load(Ordering::Relaxed)
     }
 
     /// Record that a commit at `seq` could not be indexed.
@@ -213,6 +235,9 @@ impl SpanIndex {
     /// any conflict: every transaction still running reads at or above it.
     pub(crate) fn prune(&self, below: u64) {
         let mut g = self.inner.lock();
+        // Under the lock, so a reader of the horizon that then takes the
+        // lock never sees markers gone that the horizon still vouches for.
+        self.raise_horizon(below);
         let before = g.markers.len();
         g.markers.retain(|m| m.seq > below);
         let dropped = before - g.markers.len();

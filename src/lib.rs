@@ -83,6 +83,7 @@ pub mod local_cache;
 #[cfg(feature = "legacy-onda")]
 pub mod legacy_onda;
 pub mod maintenance;
+pub mod managed;
 pub mod manifest;
 pub mod manifest_edit;
 pub mod memtable;

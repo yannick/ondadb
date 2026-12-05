@@ -91,9 +91,10 @@ own bytes use in its footer's capability word (§ Footer).
 | `1 << 4` | `CAP_MANIFEST_EDITS` | 2.2 |
 | `1 << 5` | `CAP_PERIODIC_AGE` | 0.3 |
 | `1 << 6` | `CAP_TXN_DECISIONS` | 3.2 — prepare/decision records; implies `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR` |
+| `1 << 7` | `CAP_MANAGED_MODE` | managed sequence mode (§ Managed-sequence state); taken only by the open that creates the database |
 | `1 << 11` | `CAP_WAL_FLOOR` | the unified WAL's replay floor (§ Replay floor) |
 
-`KNOWN_CAPS = 0x87F` (bits 7–10 are wavesdb's native profile, in the
+`KNOWN_CAPS = 0x8FF` (bits 8–10 are wavesdb's native profile, in the
 registry). The values are an interoperability contract with wavesdb:
 a bit is never renumbered, only retired. Enabling is **one-way and idempotent**.
 A bit outside `KNOWN_CAPS` in a manifest or a footer is `UnsupportedFormat`.
@@ -146,7 +147,8 @@ File set per generation (a generation = one memtable lifetime; its files are a
 
 ```
 wal-<gen>.log            stripe 0 — its presence marks the generation
-wal-<gen>.log.s1 .. .s3  stripes 1..3   (only for SyncMode::None/Interval)
+wal-<gen>.log.s1 .. .s3  stripes 1..3   (only for SyncMode::None/Interval,
+                         and never in a managed database)
 ```
 
 `SyncMode::Full` uses a single stripe so group commit can amortize the fsync.
@@ -790,7 +792,9 @@ off  field
  32  global_seq u64
  40  [0x2 DB_INSTANCE_NONCE]  nonce u64
      [0x4 DB_EDIT_LOG]        generation u64 | applied_through u64 | next_edit_id u64
-     [0x10 DB_WAL_FLOOR]      generation u64   (§ Replay floor; db 0x8 is wavesdb's)
+     [0x8 DB_MANAGED_STATE]   discard_seq u64 | last_managed_commit u64
+                              (§ Managed-sequence state)
+     [0x10 DB_WAL_FLOOR]      generation u64   (§ Replay floor)
      cf_count uvarint
      per CF:  cf_flags uvarint | name* | config* | [0x1 CF_UNIFIED_ID] id u64
               | sst_count uvarint
@@ -813,7 +817,7 @@ off  field
 presence is the unified WAL layout. `SST_TABLE_CAPS` is a cross-check of the
 footer: a reader that opens the table compares the two, and a mismatch is
 `Corruption`. wavesdb writes it for every table. ondaDB reads and keeps it but
-does not write it. The wavesdb-only sections (db `0x8`, cf `0x2`, sst `0x80`
+does not write it. The wavesdb-only sections (cf `0x2`, sst `0x80`
 and `0x100`) are in the registry; a reader that does not implement one refuses
 its bit as unknown. Every optional field is a **flagged
 section**, present in ascending bit order exactly when its value differs from
@@ -838,10 +842,81 @@ temp path is fixed, so all saves MUST be serialized by `DbInner::manifest_mu`
 | a range summary naming zero fragments, an empty bound, or `min_seq > max_seq` | `Corruption` |
 | `CF_UNIFIED_ID` equal to FNV-1a-64 of the name | `Corruption` — the derived id is never written |
 | `DB_WAL_FLOOR` without `CAP_WAL_FLOOR` or without `DB_UNIFIED_WAL`, or at its empty default 0 | `Corruption` |
+| `DB_MANAGED_STATE` without `CAP_MANAGED_MODE`, or with both words 0 | `Corruption` |
 | a table level above `u32`, invalid UTF-8 in a name | `Corruption` |
 
 The config blob is the `ColumnFamilyConfig::encode` TLV (§ Config blob);
 partition and tier rules travel inside it.
+
+### Managed-sequence state (`DB_MANAGED_STATE`, `CAP_MANAGED_MODE`)
+
+A database created with `Options::managed_mode` allocates no sequence: its
+caller admits each commit at a sequence it chose (`Txn::commit_at`) and reads
+back any sequence at or above a durable **discard floor**
+(`DB::set_discard_seq`). The rules are `docs/concurrency-and-safety.md`
+§ Managed sequence mode; these are the bytes. They are wavesdb's, so that
+either engine can read the other's managed catalog in the common profile.
+
+- **The bit.** `CAP_MANAGED_MODE` (`1 << 7`) is taken by the open that creates
+  the database, through the ordinary persist-before-use enable, and never
+  afterwards: `DB::enable_format_capabilities` refuses it on a database that
+  did not start managed. It is database-level — never in a table's footer
+  word — and the manifest is the only place the mode is recorded.
+- **The section.** Database flag `0x8`, two fixed `u64`s after the edit cursor
+  and before the replay floor: `discard_seq`, then `last_managed_commit`.
+  Present exactly when either is non-zero (the flagged-section rule), so a
+  managed database that has admitted nothing has the bit and no section, and
+  one that has commits and no floor has a section whose first word is 0. With
+  both words 0, or without the bit, the section is `Corruption`.
+- **`discard_seq`** is the floor: history below it may have been reclaimed.
+  It only rises.
+- **`last_managed_commit`** is the highest commit that **succeeded and is
+  durable**: the last sequence whose `commit_at` returned `Ok` (an empty
+  one included), as read before a flush and fsync of every WAL segment that
+  then completed (`DbInner::sync_admitted`). It is never the in-memory
+  visible sequence, which also counts a commit that failed after admission
+  and commits whose frames are still in a write buffer or the page cache: a
+  reopen believes this word, so it may name nothing a crash could take
+  back. A managed snapshot's `global_seq` is the same value, for the same
+  reason. Both are in every snapshot, and the word is in every
+  `SetManagedState` edit. It
+  exists for the commits that leave no other trace (an empty transaction
+  consumes its sequence and writes nothing): recovery raises the global
+  sequence to it (§ Recovery, step 7), which is what keeps `discard_seq` at or below
+  what a reopen calls visible. It is a lower bound, not a log: a commit
+  admitted after the last synced catalog write is recovered from its WAL
+  frame or its table, and an empty one not at all.
+- **The edit.** Op 15, `SetManagedState`: `mask uvarint`, then the values the
+  mask names as uvarints in ascending bit order — `0x1` `discard_seq`, `0x2`
+  `last_managed_commit`. The payload is byte for byte that of wavesdb's
+  schema-2 op 16; only the code differs. A mask of 0 or with any other bit is
+  `Corruption`. Preconditions: `CAP_MANAGED_MODE` durable (an earlier op of
+  the same edit counts), neither value decreases, and the resulting
+  `discard_seq <= last_managed_commit`. `set_discard_seq` writes both fields in
+  one edit, after syncing the WAL, and built under `manifest_mu` so its
+  last-commit half cannot be older than a snapshot a concurrent transaction
+  wrote. A floor above the last commit that succeeded is refused, so the
+  third precondition holds for the value written and not only for the
+  visible sequence.
+- **No WAL byte.** A managed commit is an ordinary frame, in either layout,
+  whose records all carry the admitted sequence; there is no ownership record
+  and no floor record. Kinds 32 and 33, once set aside for those, have no body
+  and are never written. A managed database writes **one stripe per
+  segment** in every sync mode (§ WAL), so within one log a torn tail drops a
+  suffix of what was admitted and never a commit below a surviving one
+  (across the logs of the per-family layout nothing orders the tails:
+  `docs/concurrency-and-safety.md` § Managed sequence mode, Recovery);
+  replay reads whatever stripes a segment has. What managed mode adds to
+  replay is an assertion:
+  within one stripe file a data record's sequence never decreases, and a log
+  that says otherwise is `Corruption` (`Wal::replay_checked`).
+- **No table byte.** Tables are unchanged. Compaction keeps every version at
+  or above `min(oldest snapshot, discard_seq)`, so a managed table simply
+  holds more versions of a key than an allocating database's would.
+
+The corpus is `tests/fixtures/epoch1-managed/` (`tests/epoch1_managed_corpus.rs`):
+a snapshot with the section, the same catalog without it and with a zero
+floor, and an edit log using all three masks.
 
 ### Per-table fields
 
@@ -1120,8 +1195,9 @@ keys absent.
 | 12 | `RemoveTables` | cf str, count, id × count | every id present in cf |
 | 13 | `SetCFUnifiedId` | name str, id u64 | name present; applied as "no override" when `id` is the derived FNV |
 | 14 | `SetWalFloor` | generation uvarint | `CAP_WAL_FLOOR` durable; unified layout; `value > current` (§ Replay floor) |
+| 15 | `SetManagedState` | mask uvarint (`0x1` discard_seq, `0x2` last_managed_commit), then the present values as uvarints in ascending bit order | `CAP_MANAGED_MODE` durable; mask ≠ 0 and ⊆ `0x3`; neither value decreases; resulting `discard_seq <= last_managed_commit` (§ Managed-sequence state) |
 
-Codes 15..63 are unassigned and reject as `Corruption` naming the code and the
+Codes 16..63 are unassigned and reject as `Corruption` naming the code and the
 op index; codes ≥ 64 are never assigned, mirroring the WAL's kind rule.
 
 Column families are **name-keyed**: `CfManifest.name` is a CF's only catalog
@@ -1175,7 +1251,9 @@ section: `edit_bytes > max(4 MiB, snapshot_bytes)` or `edit_count > 4096`.
    range_max_seq)` over every table — a table's range tombstones carry
    sequences its footer `max_seq` (the point maximum) does not count, and a
    flush's edit is `AddTable` alone, so the range summary is the only durable
-   record of a range delete that was the newest commit in its memtable;
+   record of a range delete that was the newest commit in its memtable — and,
+   for a managed catalog, `global_seq >= last_managed_commit`
+   (§ Managed-sequence state);
 8. read-only opens replay the log but never compact it and never write to it —
    not even the temp-file sweep.
 

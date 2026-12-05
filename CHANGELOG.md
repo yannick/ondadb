@@ -2,6 +2,88 @@
 
 ## Unreleased
 
+### Managed sequence mode
+
+- **`Options::managed_mode`**: a database whose commit sequences come from its
+  caller instead of the engine — the write side of what wavesdb 3.1 calls
+  managed mode, in the common profile (ondaDB's table bodies, WAL layouts 1
+  and 2, edit-log schema 1). Chosen when the database is created empty,
+  recorded as `CAP_MANAGED_MODE` (bit 7), one-way, and every later open must
+  ask for it again; a mismatch either way is `InvalidArgs`.
+- **Admission.** `Txn::commit_at(seq)` admits a transaction at the sequence an
+  external sequencer assigned. Admission is serialized and strictly
+  increasing; sequences that were skipped are closed as gaps at once, so
+  `visible_seq()` stays gap-free and never waits. Every record of the commit
+  carries `seq`. A sequence out of order is `SequenceRejected` and a conflict
+  is the ordinary `Conflict`; neither consumes the sequence. `Txn::commit`,
+  the single-op `DB::put`/`delete`/`merge`/`delete_range`, ingestion and
+  by-reference part mounts refuse with `ManagedMode`. `DB::attach_part`
+  refuses a table above the discard floor the same way: a copy was
+  compacted under another floor, and may hold one collapsed version where
+  this database promises every one.
+- **A failed commit is not a commit.** A commit that fails after admission
+  (a WAL error) leaves its sequence skipped for the life of the handle and
+  is recorded nowhere: the catalog's `last_managed_commit` is the highest
+  sequence whose `commit_at` returned `Ok`, a floor above that is
+  `SequenceRejected`, and a reopen recovers a visible sequence below the
+  failed one unless its frame had reached the log.
+- **History.** `DB::snapshot_at(seq)`, `DB::begin_at(seq)` and
+  `DB::get_at_seq(cf, key, seq)` read at a caller-chosen sequence; above the
+  visible sequence they are `SequenceRejected`, below the discard floor
+  `HistoryDiscarded`. A transaction begun below what the committed-span
+  index still records (after a restart: any replayed transaction) has its
+  point writes validated against the range tombstones in the tree; only one
+  holding a range delete of its own is a `Conflict` there.
+- **A managed wavesdb directory is a managed read-only database.** A
+  read-only open of a wavesdb directory whose catalog is managed used to
+  answer at the visible sequence only, and refuse `get_at_seq`,
+  `snapshot_at` and `begin_at` with `ManagedMode`. It now reads at any
+  sequence from the floor wavesdb recorded to the visible sequence, with
+  the same two refusals outside it. `Options::managed_mode` is not needed
+  for that open (the catalog decides; nothing can allocate through it) and
+  is accepted when set.
+- **The discard floor.** `DB::set_discard_seq(seq)` durably declares that
+  nothing below `seq` will be read again; `DB::discard_seq()` and
+  `DB::visible_seq()` report the two ends of what is retained. Compaction
+  collapses versions at `min(oldest snapshot, discard floor)`, so with no
+  floor set a managed database keeps every version it was given. The call
+  **fsyncs the WAL** before its catalog edit, and turns readers away from
+  below the new floor before that edit: a reader that got in is never
+  passed by the floor.
+- **Durability.** The catalog never names a commit a crash could take back:
+  `last_managed_commit` (and a managed snapshot's `global_seq`) is the last
+  successful commit as of a completed flush-and-fsync of every WAL segment,
+  not the in-memory visible sequence. A managed database writes **one WAL
+  stream per segment** in every sync mode, so a log that loses its tail
+  loses a suffix of what was admitted, never a commit below a surviving one.
+  That is per log: under the per-family layout families lose their tails
+  independently, and a recovered history that is a prefix across families
+  needs `SyncMode::Full` on every family or the unified layout. In managed
+  mode `DB::sync_wal` syncs every segment that backs an unflushed memtable,
+  not only the active one. `Options::sst_sync_follows_wal` is refused with
+  managed mode (`InvalidArgs`): an unsynced table is a commit the catalog
+  names and a power failure takes back.
+- **Copies.** A checkpoint or backup of a managed database is managed, with
+  the floor of the moment it was cut, and its `last_managed_commit` is the
+  last commit that had succeeded at the cut: the copy holds every commit up
+  to that one in synced tables (an empty commit included) and none after it,
+  whatever the source's own catalog could name at that moment.
+- **On disk**: manifest database section `0x8` (`discard_seq`,
+  `last_managed_commit`) and edit op 15 `SetManagedState`, both wavesdb's
+  encodings byte for byte (`docs/formats.md` § Managed-sequence state); no new
+  WAL or table byte. Record kinds 32 and 33 stay reserved and unwritten.
+- **Not supported in this mode, and refused**: prepared transactions (a commit
+  decision installs its records over a block of sequences the engine
+  allocates) and pessimistic transactions (a lock grant moves the read
+  sequence). A managed commit holds one record per key: two merge operands for
+  one key in one transaction are `SequenceRejected`. Range deletes of one
+  commit may overlap; their union is deleted at the commit's sequence.
+  `docs/concurrency-and-safety.md` § Managed sequence mode has the full table.
+- New error variants `OndaError::ManagedMode` (`-19`), `SequenceRejected`
+  (`-20`) and `HistoryDiscarded` (`-21`); new `DbStats` counters
+  `managed_commits`, `managed_rejected`, `managed_reads_rejected`,
+  `managed_history_discarded`, `managed_discard_advances`.
+
 ### Changes
 
 - **A table of the other body profile is `Corruption`, not `UnsupportedFormat`.**

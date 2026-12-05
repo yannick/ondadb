@@ -1,0 +1,11 @@
+next_file_id 6
+global_seq 300
+applied_through 5
+next_edit_id 6
+wal_unified true
+caps 0x91
+discard_seq 250
+last_managed_commit 300
+cf default
+  table 5 level 0 max_seq 300
+  table 4 level 1 max_seq 90

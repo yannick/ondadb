@@ -194,6 +194,15 @@ pub const CAP_MANIFEST_EDITS: u64 = 1 << 4;
 pub const CAP_PERIODIC_AGE: u64 = 1 << 5;
 /// Persisted transaction decisions (3.2).
 pub const CAP_TXN_DECISIONS: u64 = 1 << 6;
+/// Managed sequence mode (`managed.rs`): the database allocates no sequence
+/// numbers. An external sequencer admits every commit at a sequence it chose
+/// (`Txn::commit_at`), and history at or above a durable discard floor stays
+/// readable without a snapshot (`manifest_file::DB_MANAGED_STATE`, edit op
+/// `SetManagedState`). Taken only when a database is created empty with
+/// `Options::managed_mode`, never later. Database-level: never in a table's
+/// footer word. The bit was wavesdb's alone until the common profile took
+/// the mode; the number and the manifest section are wavesdb's unchanged.
+pub const CAP_MANAGED_MODE: u64 = 1 << 7;
 /// The unified WAL's replay floor (`manifest_file::DB_WAL_FLOOR`, edit op
 /// `SetWalFloor`): generations below it replay their control records only, so
 /// a generation a prepare keeps past its flush cannot bring back versions
@@ -213,7 +222,7 @@ pub const CAPS_PREFIX_DELTA_WRITE: u64 = CAP_EXTENDED_RECORDS | CAP_PREFIX_DELTA
 /// [`CAP_EXTENDED_RECORDS`] is the permission for that envelope.
 pub const CAPS_MERGE_WRITE: u64 = CAP_EXTENDED_RECORDS | CAP_MERGE_OPERANDS;
 
-/// Mask of every capability bit this binary writes (`0x87F`); bits 7-10 are
+/// Mask of every capability bit this binary writes (`0x8FF`); bits 8-10 are
 /// wavesdb's native profile ([`wavesdb_reserved`]).
 pub const KNOWN_CAPS: u64 = CAP_EXTENDED_RECORDS
     | CAP_MERGE_OPERANDS
@@ -222,6 +231,7 @@ pub const KNOWN_CAPS: u64 = CAP_EXTENDED_RECORDS
     | CAP_MANIFEST_EDITS
     | CAP_PERIODIC_AGE
     | CAP_TXN_DECISIONS
+    | CAP_MANAGED_MODE
     | CAP_WAL_FLOOR;
 
 /// Reject a capability word naming a bit this binary does not implement.
@@ -296,9 +306,6 @@ pub mod wavesdb_reserved {
     pub const FLAG_VLOG_GROUPED: u8 = 0x08;
     /// The same encoding named in an extended record's modifier word.
     pub const MOD_VLOG_GROUPED: u64 = 0x08;
-    /// Capability bit 7: wavesdb managed-sequence mode — persisted sequence
-    /// ownership and a durable discard floor.
-    pub const CAP_MANAGED_MODE: u64 = 1 << 7;
     /// Capability bit 8: wavesdb vlog compression grouping, the permission
     /// for [`FLAG_VLOG_GROUPED`].
     pub const CAP_VLOG_GROUPING: u64 = 1 << 8;
@@ -314,9 +321,13 @@ pub mod wavesdb_reserved {
     pub const CAP_WAVES08_BODIES: u64 = 1 << 10;
     /// Kind 19: wavesdb large-transaction spill descriptor.
     pub const KIND_SPILL_DESCRIPTOR: u64 = 19;
-    /// Kind 32: wavesdb managed-sequence ownership record.
+    /// Kind 32: managed-sequence ownership record. Set aside for managed
+    /// mode and **never written** by either engine (the registry gives it no
+    /// body): `CAP_MANAGED_MODE` needs no control record, because every data
+    /// record carries its admitted sequence and the floor is in the catalog.
     pub const KIND_MANAGED_OWNERSHIP: u64 = 32;
-    /// Kind 33: wavesdb managed-sequence discard floor.
+    /// Kind 33: managed-sequence discard floor; reserved and never written,
+    /// as kind 32.
     pub const KIND_MANAGED_DISCARD_FLOOR: u64 = 33;
 }
 
@@ -327,8 +338,7 @@ const _: () = assert!(KNOWN_ENTRY_FLAGS & wavesdb_reserved::FLAG_VLOG_GROUPED ==
 const _: () = assert!(modifiers::KNOWN & wavesdb_reserved::MOD_VLOG_GROUPED == 0);
 const _: () = assert!(
     KNOWN_CAPS
-        & (wavesdb_reserved::CAP_MANAGED_MODE
-            | wavesdb_reserved::CAP_VLOG_GROUPING
+        & (wavesdb_reserved::CAP_VLOG_GROUPING
             | wavesdb_reserved::CAP_VALUES_SHARED_BLOBS
             | wavesdb_reserved::CAP_WAVES08_BODIES)
         == 0
@@ -450,15 +460,17 @@ pub mod manifest_file {
     /// Database flag: edit-log cursor, `generation u64 | applied_through u64 |
     /// next_edit_id u64`.
     pub const DB_EDIT_LOG: u32 = 1 << 2;
-    /// Database flag, **wavesdb**: managed-sequence state, `discard_seq u64 |
-    /// last_managed_commit u64` (requires `CAP_MANAGED_MODE`). Registered,
-    /// outside [`DB_KNOWN`]: refused until this binary reads managed mode.
+    /// Database flag: managed-sequence state, `discard_seq u64 |
+    /// last_managed_commit u64` (requires `CAP_MANAGED_MODE`; present when
+    /// either is non-zero, and never with both at 0). wavesdb's section,
+    /// byte for byte.
     pub const DB_MANAGED_STATE: u32 = 1 << 3;
     /// Database flag: the unified WAL's replay floor, `generation u64`, the
     /// lowest generation whose data records replay (requires `CAP_WAL_FLOOR`
     /// and [`DB_UNIFIED_WAL`]; never 0, which is the absent default).
     pub const DB_WAL_FLOOR: u32 = 1 << 4;
-    pub const DB_KNOWN: u32 = DB_UNIFIED_WAL | DB_INSTANCE_NONCE | DB_EDIT_LOG | DB_WAL_FLOOR;
+    pub const DB_KNOWN: u32 =
+        DB_UNIFIED_WAL | DB_INSTANCE_NONCE | DB_EDIT_LOG | DB_MANAGED_STATE | DB_WAL_FLOOR;
     /// CF flag: the unified-layout CF id, `u64` — present only when it is not
     /// FNV-1a-64 of the name (plan C, F5′).
     pub const CF_UNIFIED_ID: u64 = 1 << 0;
@@ -502,13 +514,12 @@ pub mod manifest_file {
 }
 
 const _: () = assert!(is_printable_ascii(&manifest_file::MAGIC));
-const _: () = assert!(manifest_file::DB_KNOWN == 0x17);
+const _: () = assert!(manifest_file::DB_KNOWN == 0x1F);
 const _: () = assert!(manifest_file::CF_KNOWN == 0x01);
 const _: () = assert!(manifest_file::SST_KNOWN == 0x7F);
 // The wavesdb-only sections stay outside the masks until a reader implements
 // them: a known bit is decoded, and an undecoded known bit would desync the
 // cursor on the next field.
-const _: () = assert!(manifest_file::DB_KNOWN & manifest_file::DB_MANAGED_STATE == 0);
 const _: () = assert!(manifest_file::CF_KNOWN & manifest_file::CF_SHARED_BLOBS == 0);
 const _: () = assert!(
     manifest_file::SST_KNOWN & (manifest_file::SST_MERGE_STATS | manifest_file::SST_BLOB_REFS) == 0
@@ -947,7 +958,7 @@ mod tests {
         );
         assert_eq!(
             [
-                wavesdb_reserved::CAP_MANAGED_MODE,
+                CAP_MANAGED_MODE,
                 wavesdb_reserved::CAP_VLOG_GROUPING,
                 wavesdb_reserved::CAP_VALUES_SHARED_BLOBS,
                 wavesdb_reserved::CAP_WAVES08_BODIES
@@ -1042,14 +1053,15 @@ mod tests {
         assert_eq!(CAP_MANIFEST_EDITS, 0x10);
         assert_eq!(CAP_PERIODIC_AGE, 0x20);
         assert_eq!(CAP_TXN_DECISIONS, 0x40);
+        assert_eq!(CAP_MANAGED_MODE, 0x80);
         assert_eq!(CAP_WAL_FLOOR, 0x800);
     }
 
     #[test]
-    fn known_caps_is_0x87f() {
-        assert_eq!(KNOWN_CAPS, 0x87F);
+    fn known_caps_is_0x8ff() {
+        assert_eq!(KNOWN_CAPS, 0x8FF);
         assert!(check_caps(KNOWN_CAPS).is_ok());
-        let err = check_caps(1 << 7).expect_err("an unassigned capability bit must fail closed");
+        let err = check_caps(1 << 8).expect_err("an unassigned capability bit must fail closed");
         assert_eq!(err.kind(), "unsupported_format");
     }
 

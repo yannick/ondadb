@@ -146,6 +146,16 @@ tolerates overlap) and merges down normally. Validation and copy are
 all-or-nothing — one bad file rejects the whole directory and removes the
 copies already made.
 
+In a **managed-sequence** database (`Options::managed_mode`) attach has one
+more condition: every table's `max_seq` must be at or below the target's
+discard floor, or the attach is `ManagedMode`. A managed database promises
+every version at or above its floor, and a part does not say which floor it
+was compacted under — a copy that came through a checkpoint with a higher
+floor holds one collapsed version where the target would have to answer for
+several. That includes re-attaching a part into the database it was detached
+from: raise the floor past the part's sequences first
+(`DB::set_discard_seq`).
+
 **Detach is not snapshot-consistent** (deliberately, like ClickHouse's
 `DETACH`): the part vanishes for every *new* read regardless of its snapshot
 sequence. Iterators opened *before* the detach are unaffected — they pin the

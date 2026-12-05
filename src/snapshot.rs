@@ -134,6 +134,27 @@ impl DB {
         }
     }
 
+    /// Pin a read snapshot at exactly `seq`, a sequence the caller chose
+    /// (managed sequence mode).
+    ///
+    /// The history of a managed database stays readable at any sequence from
+    /// its discard floor to its visible sequence, so this needs no snapshot
+    /// to have been held since `seq`. Refused with
+    /// [`ManagedMode`](OndaError::ManagedMode) on a database that allocates
+    /// its own sequences, [`SequenceRejected`](OndaError::SequenceRejected)
+    /// above the visible sequence, and
+    /// [`HistoryDiscarded`](OndaError::HistoryDiscarded) below the floor.
+    /// While the handle lives, [`DB::set_discard_seq`] cannot pass `seq`.
+    pub fn snapshot_at(&self, seq: u64) -> Result<SnapshotHandle> {
+        self.inner.pin_at(seq, "DB::snapshot_at")?;
+        Ok(SnapshotHandle {
+            pin: Arc::new(Pin {
+                db: self.inner.clone(),
+                seq,
+            }),
+        })
+    }
+
     /// [`get`](Self::get) as of `snapshot`. `InvalidArgs` if the handle came
     /// from another database.
     pub fn get_at(

@@ -133,6 +133,8 @@ None changes behaviour silently.
 | a family could name only a built-in comparator | `Options::comparators` registers custom ones by name. A name that is neither built-in nor registered refuses the open (`InvalidArgs`), before anything is written | 0.10.2 |
 | `flush_memtable` under the unified layout flushed nothing | it seals the shared memtable and waits for its flush | 0.20.0 |
 | `close` on a read-only handle with unresolved prepares returned `Busy` | it closes; the prepares stay on disk for the next writer | 0.20.0 |
+| — | new error variants `OndaError::ManagedMode` (`-19`), `SequenceRejected` (`-20`) and `HistoryDiscarded` (`-21`), returned only by the managed-sequence API. An exhaustive `match` on `OndaError` needs arms | unreleased |
+| — | `DbStats` gained five `managed_*` counters. A struct literal without `..Default::default()` needs them | unreleased |
 
 A family with a custom comparator must register it in `Options::comparators`
 under the same name on **every** open, as with `Options::merge_fns`.
@@ -170,6 +172,19 @@ read-write open by 0.20**. Until then it replays as before and logs a warning
 if it recovers a prepare from an older generation. After that, 0.10.x
 binaries refuse the database. A database that never used prepared
 transactions is not affected.
+
+**`CAP_MANAGED_MODE` (bit 7, unreleased).** Managed sequence mode: the caller
+assigns every commit sequence. Nothing takes this bit for you — only
+`Options::managed_mode` on the open that **creates** a database does, and an
+existing database with data can never become managed (nor a managed one
+ordinary). A managed database must be opened with the option every time, and
+a binary older than this one refuses it as `UnsupportedFormat`. A managed
+database writes each WAL segment as one stream in every sync mode, and
+`set_discard_seq`, close, checkpoint and backup fsync the WAL before they
+write the catalog, whatever the family's `SyncMode`; under the per-family
+layout a recovered history that is a prefix across families needs
+`SyncMode::Full` or the unified layout. See
+`docs/concurrency-and-safety.md` § Managed sequence mode.
 
 ## Rollback and mixed versions
 

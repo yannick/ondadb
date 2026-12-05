@@ -343,6 +343,42 @@ pub struct Options {
     /// unified WAL layout during open. The migration flushes all recovered
     /// per-CF WAL state before atomically flipping the manifest layout.
     pub migrate_to_unified: bool,
+    /// Managed sequence mode: the database allocates no sequence numbers. An
+    /// external sequencer admits every commit at a sequence it chose
+    /// ([`Txn::commit_at`](crate::Txn::commit_at)), strictly above everything
+    /// admitted before, and history at or above a durable discard floor
+    /// ([`DB::set_discard_seq`](crate::DB::set_discard_seq)) stays readable at
+    /// any sequence ([`DB::begin_at`](crate::DB::begin_at),
+    /// [`DB::snapshot_at`](crate::DB::snapshot_at)).
+    ///
+    /// A **persistent, one-way** property, declared when the database is
+    /// created: setting it on an empty directory takes
+    /// [`CAP_MANAGED_MODE`](crate::format::CAP_MANAGED_MODE), and from then on
+    /// every open must set it. Setting it for a database that was created
+    /// without it, leaving it out for one that was created with it, or
+    /// creating one through a read-only open is refused with `InvalidArgs`
+    /// before anything is written. The one open that takes the mode from
+    /// the catalog alone is the read-only open of a managed **wavesdb**
+    /// directory: it is a managed read-only database with or without this
+    /// option (nothing can allocate through it), and setting the option for
+    /// a wavesdb directory that is not managed is refused. See
+    /// `docs/concurrency-and-safety.md`
+    /// § Managed sequence mode for what the mode refuses.
+    ///
+    /// **What survives a crash.** A managed database writes each WAL segment
+    /// as one stream (no stripes, in every [`SyncMode`]), so a log that loses
+    /// its tail loses a *suffix* of the commits admitted to it: the recovered
+    /// visible sequence has no missing commit below it. That holds per log.
+    /// Under the unified layout ([`unified_memtable`](Self::unified_memtable))
+    /// there is one log and it holds for the database. Under the per-family
+    /// layout each family has its own log and loses its own tail, so after a
+    /// crash one family may hold the commit at 12 while another lost the one
+    /// at 11, and nothing in the engine can tell the sequencer so. **A
+    /// sequencer that needs the recovered history to be a prefix across
+    /// families must use the unified layout, or `SyncMode::Full` on every
+    /// family** (an acknowledged commit is then durable before the next is
+    /// admitted).
+    pub managed_mode: bool,
     /// Named storage tiers, in addition to the implicit `"ssd"` tier (the
     /// database directory). A bottom-level part may be moved to a tier; its
     /// files then live under `<tier.root>/cf-<name>/`. WAL and upper levels
@@ -630,7 +666,10 @@ pub struct Options {
     /// data that can be rebuilt (caches, bulk loads you can redo, tests).
     ///
     /// It does not reach format upgrades, checkpoints, backups, part moves
-    /// or the manifest: those are synced as always.
+    /// or the manifest: those are synced as always. A managed-sequence
+    /// database ([`managed_mode`](Self::managed_mode)) refuses the option at
+    /// open (`InvalidArgs`): its catalog never names a commit a crash could
+    /// take back, and an unsynced table is one.
     ///
     /// **Not persisted.** Host policy, taken from the options of every open.
     pub sst_sync_follows_wal: bool,
@@ -975,6 +1014,7 @@ impl Default for Options {
             unified_memtable_stall_threshold: 6,
             span_index_capacity: 16 << 10,
             migrate_to_unified: false,
+            managed_mode: false,
             tiers: Vec::new(),
             part_mover_interval: Duration::from_secs(30),
             partition_fns: Vec::new(),

@@ -236,6 +236,13 @@ pub(crate) struct UnifiedStore {
     /// tombstones in each memtable this store creates. Mirrors
     /// `DbInner::cf_by_id` ([`register_family`](Self::register_family)).
     families: Arc<FamilyComparators>,
+    /// One stripe per segment whatever the sync mode: a managed-sequence
+    /// database's commits are serialized, and one stream keeps what a crash
+    /// leaves a prefix of them ([`Wal::open_ordered`]).
+    one_wal_stream: bool,
+    /// Closed segments [`sync_every_segment`](Self::sync_every_segment) has
+    /// already fsynced.
+    closed_syncs: wal::ClosedSegmentSyncs,
 }
 
 impl std::fmt::Debug for UnifiedStore {
@@ -355,7 +362,12 @@ impl UnifiedStore {
             };
             let last = match format {
                 crate::format::FormatProfile::Epoch1 => {
-                    Wal::replay(&p, wal::SegmentId::unified(*g), &mut apply)?
+                    Wal::replay_checked(
+                        &p,
+                        wal::SegmentId::unified(*g),
+                        caps & crate::format::CAP_MANAGED_MODE != 0,
+                        &mut apply,
+                    )?
                 }
                 #[cfg(feature = "legacy-onda")]
                 crate::format::FormatProfile::Onda09 => {
@@ -391,12 +403,13 @@ impl UnifiedStore {
             (None, replay_paths)
         } else {
             let p = wal_path(dir, next_gen);
-            let w = Wal::open_buffered(
+            let w = Wal::open_ordered(
                 &p,
                 opts.unified_memtable_sync_mode,
                 opts.unified_memtable_sync_interval,
                 wal::SegmentId::unified(next_gen),
                 opts.wal_write_buffer_size,
+                opts.managed_mode,
             )?;
             w.set_poison(poison.clone());
             w.set_sync_counter(wal_syncs.clone());
@@ -432,6 +445,8 @@ impl UnifiedStore {
             poison,
             wal_syncs,
             families,
+            one_wal_stream: opts.managed_mode,
+            closed_syncs: wal::ClosedSegmentSyncs::default(),
         });
         Ok((store, max_seq, recovered))
     }
@@ -994,12 +1009,13 @@ impl UnifiedStore {
             let opened = crate::util::fault::check(crate::util::fault::Call::WalOpen)
                 .map_err(crate::error::OndaError::from)
                 .and_then(|()| {
-                    Wal::open_buffered(
+                    Wal::open_ordered(
                         &new_path,
                         self.sync_mode,
                         self.sync_interval,
                         wal::SegmentId::unified(new_gen),
                         self.wal_buffer,
+                        self.one_wal_stream,
                     )
                 });
             match opened {
@@ -1143,6 +1159,41 @@ impl UnifiedStore {
         }
         drop(s);
         self.cond.notify_all();
+    }
+
+    /// Make every frame appended so far durable: the active segment through
+    /// its handle (write buffer flushed, every stripe fsynced), and every
+    /// closed segment that still backs an unflushed memtable — sealed by a
+    /// rotation, or replayed by this open — by path.
+    ///
+    /// The set is read under `rot`, which a rotation holds from the swap
+    /// through the old segment's close: a segment is seen either as the
+    /// active one or as closed with its buffer already handed to the OS,
+    /// never in between. A handle that a rotation closes after the read
+    /// reports `InvalidDb`; its segment is then a closed one like the rest.
+    /// A segment a flush has since unlinked needs nothing: its records are
+    /// in a table the catalog names (invariant 1).
+    pub(crate) fn sync_every_segment(&self) -> crate::error::Result<()> {
+        let (wal, active, mut closed) = {
+            let _rot = self.rot.lock();
+            let s = self.state.read();
+            let active = wal_path(&self.dir, s.wal_gen);
+            let closed: Vec<String> = s
+                .imm
+                .iter()
+                .flat_map(|imm| imm.wal_paths.iter())
+                .chain(s.pending_wals.iter())
+                .filter(|path| **path != active)
+                .cloned()
+                .collect();
+            (s.wal.clone(), active, closed)
+        };
+        match wal.map(|w| w.sync()) {
+            Some(Ok(())) => {}
+            Some(Err(crate::error::OndaError::InvalidDb(_))) | None => closed.push(active),
+            Some(Err(e)) => return Err(e),
+        }
+        self.closed_syncs.sync(&closed)
     }
 
     /// fsync the active WAL (no-op when read-only / WAL-less).

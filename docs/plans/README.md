@@ -56,12 +56,14 @@ and no consumer is asking for it.
 records the reasons and what would reopen it.
 
 **Deferred (no feature doc; revisit when the named prerequisite exists):**
-managed sequence mode (needs an external coordinator consumer for sequence
-allocation specifically — 3.2's coordinator does not supply it), large-txn
+large-txn
 private spill (needs 3.2's decision records), tiered/lazy-leveling compaction
 (needs 2.2 run identity; spike-only), wide-column entities (value-level API, no
 engine change — take wavesdb 4.2 as-is if wanted), WAL failover (needs a fault
 model), trace/replay and io_uring (self-contained spikes; see assessment §4).
+Managed sequence mode was on this list and has since shipped
+(`Options::managed_mode`; `docs/concurrency-and-safety.md` § Managed sequence
+mode).
 
 3.2 (durable 2PC) and 3.3 (pessimistic locking) **shipped in 0.9.0** (Wave D).
 What remains of phase 3 is 3.4, commit-path contention.

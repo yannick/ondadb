@@ -44,16 +44,16 @@ use std::path::Path;
 
 use crate::error::{OndaError, Result};
 use crate::format::wavesdb_reserved::{
-    CAP_MANAGED_MODE, CAP_VALUES_SHARED_BLOBS, CAP_VLOG_GROUPING, CAP_WAVES08_BODIES,
+    CAP_VALUES_SHARED_BLOBS, CAP_VLOG_GROUPING, CAP_WAVES08_BODIES,
 };
 use crate::format::{
-    CAP_EXTENDED_RECORDS, CAP_MANIFEST_EDITS, CAP_MERGE_OPERANDS, CAP_PERIODIC_AGE,
-    CAP_PREFIX_DELTA, CAP_RANGE_DELETES, CAP_TXN_DECISIONS,
+    CAP_EXTENDED_RECORDS, CAP_MANAGED_MODE, CAP_MANIFEST_EDITS, CAP_MERGE_OPERANDS,
+    CAP_PERIODIC_AGE, CAP_PREFIX_DELTA, CAP_RANGE_DELETES, CAP_TXN_DECISIONS,
 };
 use crate::manifest::{CfManifest, Manifest, SstMeta, WalLayout};
 
 /// Every capability bit a wavesdb epoch-1 catalog may carry (wavesdb
-/// `format.Epoch1KnownCaps`): ondaDB's seven, wavesdb's managed mode and value
+/// `format.Epoch1KnownCaps`): ondaDB's (managed mode among them), wavesdb's value
 /// grouping, and the two container bits.
 pub const KNOWN_CAPS: u64 = crate::format::KNOWN_CAPS
     | CAP_MANAGED_MODE
@@ -234,6 +234,8 @@ impl Catalog {
             applied_through: self.applied_through,
             next_edit_id: self.next_edit_id,
             wal_floor: self.wal_floor,
+            discard_seq: self.discard_seq,
+            last_managed_commit: self.last_managed_commit,
         })
     }
 }
@@ -269,6 +271,15 @@ pub fn recover_catalog(dir: impl AsRef<Path>) -> Result<Catalog> {
 /// The WAL layout comes from the recovered catalog, as for a 0.9 directory;
 /// `Options::read_only` must be set: ondaDB cannot write a wavesdb byte, so a
 /// writable open would leave a directory that is neither engine's.
+///
+/// A managed-sequence catalog (`CAP_MANAGED_MODE`) opens as a managed
+/// read-only database, whether or not `Options::managed_mode` is set:
+/// [`DB::discard_seq`](crate::DB::discard_seq) is the floor wavesdb recorded,
+/// and [`DB::get_at_seq`](crate::DB::get_at_seq),
+/// [`DB::snapshot_at`](crate::DB::snapshot_at) and
+/// [`DB::begin_at`](crate::DB::begin_at) read at any sequence from the floor
+/// to the visible sequence. Setting the option for a catalog that is not
+/// managed is `InvalidArgs`.
 ///
 /// Refuses a directory that is not a wavesdb database with `InvalidArgs`.
 pub fn open_read_only(mut opts: crate::Options) -> Result<crate::DB> {

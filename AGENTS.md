@@ -192,7 +192,8 @@ CF ids. `src/format.rs` is the single home for every number, each pinned by a
 `tests/fixtures/epoch1/`; `tests/epoch1_edit_corpus.rs` pins an edit log using
 all 13 schema-1 ops and the catalog recovery makes of it, and
 `tests/epoch1_wal_corpus.rs` WAL segments in both layouts with what replay
-yields; wavesdb vendors both). `tests/ondadb_dir_fixtures.rs` freezes whole
+yields; wavesdb vendors both). `tests/epoch1_managed_corpus.rs` pins a
+managed catalog (`tests/fixtures/epoch1-managed/`). `tests/ondadb_dir_fixtures.rs` freezes whole
 directories (`tests/fixtures/ondadb-dirs/`: both layouts, closed and crashed
 with striped WAL tails, prepares committed, aborted and undecided) with each
 family's scan, for wavesdb's read-only open of an ondaDB directory;
@@ -226,18 +227,22 @@ A **wavesdb** directory is an epoch-1 container with wavesdb 0.8 bodies
 opens one read-write. `DB::open` with `Options::read_only` dispatches one to
 `waves08::open_read_only` (`FormatProfile::Waves08`, family directories
 spelled `cf_<name>`, the layout taken from the catalog); a managed-sequence
-catalog's discard floor is `DB::discard_seq`, checked at or below the
-recovered visible sequence. Its decoders live in `src/waves08/` (default-on feature
+catalog opens as a **managed read-only database**, with or without
+`Options::managed_mode` (`managed::check_open`): `DB::discard_seq` is its
+floor, checked at or below the recovered visible sequence, and
+`get_at_seq` / `snapshot_at` / `begin_at` read from the floor up. Its decoders live in `src/waves08/` (default-on feature
 `waves08`, decode-only, checked against `tests/fixtures/wavesdb-epoch1/`, which
 wavesdb itself wrote), and dispatch is on the whole body profile, never one
 section or bit at a time. Never add a wavesdb *encoder*.
 
 ## Optional format capabilities
 
-Eight `CAP_*` bits in the manifest's capability word gate the optional
+Nine `CAP_*` bits in the manifest's capability word gate the optional
 artifacts. Each is **opt-in and one-way**: `DB::enable_format_capabilities`
 persists the bit before the first byte using it exists, and from then on the
-database is unreadable by a binary that does not implement it. Each SSTable also
+database is unreadable by a binary that does not implement it
+(`CAP_MANAGED_MODE` is the one bit that call refuses: it is taken only by the
+open that creates the database). Each SSTable also
 declares the subset its bytes use in its footer's capability word.
 
 | Bit | Capability | Turns on |
@@ -249,6 +254,7 @@ declares the subset its bytes use in its footer's capability word.
 | `1<<4` | `CAP_MANIFEST_EDITS` | The `MANIFEST-EDITS` log (2.2) |
 | `1<<5` | `CAP_PERIODIC_AGE` | Durable `last_compaction_time` (0.3) |
 | `1<<6` | `CAP_TXN_DECISIONS` | Kinds 16-18, prepared transactions (3.2); implies `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR` |
+| `1<<7` | `CAP_MANAGED_MODE` | Managed sequence mode: the manifest's managed-state section (db `0x8`) and edit op 15. Taken by `Options::managed_mode` when the database is created empty, never later; every later open must set the option again |
 | `1<<11` | `CAP_WAL_FLOOR` | The unified WAL's replay floor (manifest db section `0x10`, edit op 14); taken by an older `CAP_TXN_DECISIONS` database at its next read-write open |
 
 The values are **pinned for wavesdb compatibility** and never reused, as are
@@ -268,6 +274,7 @@ vintage produces it; an assigned kind this binary does not implement is
 | Delete-only excise (1.2) | `excise.rs` | Retires a whole table by catalog edit without reading it |
 | Prepared transactions (3.2) | `prepared.rs`, `txn.rs`, `db.rs` | Unified layout only |
 | Pessimistic locking (3.3) | `txn_lock.rs`, `txn.rs`, `db.rs` | Opt-in per transaction (`DB::begin_pessimistic`); point locks only, wait-die, and a snapshot refresh on grant that costs `Snapshot` its read-skew guarantee |
+| Managed sequence mode | `managed.rs`, `txn.rs` (`commit_at`, `commit_assigned`), `snapshot.rs` (`snapshot_at`), `manifest_edit.rs` (`SetManagedState`) | The caller assigns every commit sequence; see the section below. Tests: `tests/managed_mode.rs`, `tests/epoch1_managed_corpus.rs` |
 | Prefix-delta blocks (2.1) | `sst/mod.rs` (`encode_entry_delta`) | |
 | Manifest edit log (2.2) | `manifest_edit.rs` | See invariants 1 and 2 |
 | PerfContext (0.10) | `perf.rs` | |
@@ -280,7 +287,7 @@ vintage produces it; an assigned kind this binary does not implement is
 | wavesdb catalogs, read-only (plan C 2c) | `waves08/` (`manifest.rs`, `edit_log.rs` schema 2, `config.rs` JSON) | `waves08::recover_catalog`; tests in `tests/waves08_catalog.rs` |
 | wavesdb SSTables, read-only (plan C 2c) | `waves08/block.rs`, `waves08/blob.rs`, `sst/reader.rs` (`FormatProfile::Waves08`, `read_separated_into`), `sst/mod.rs` (`EntryLayout::Waves08`) | Each data block is normalized once, before the block cache, into one ondaDB-shaped layout; no mmap. Separated values resolve from the family blob files (value and group frames) through `Reader::read_separated_into`, the only value-read funnel. Codecs only wavesdb writes — 7 (zstd with the file's dictionary) and 8 (brotli, via the decode-only `brotli-decompressor`) — are `waves08/codec.rs`'s, never `Compression` variants. |
 | wavesdb WAL replay, read-only (plan C 2c) | `waves08/wal.rs`, `column_family.rs` and `unified.rs` (the `Waves08` replay arms), `db.rs` (`install_waves08_prepares`) | Layouts 3 and 4, legacy and `0xff` envelope frames, checked against the catalog word as wavesdb admits them. wavesdb prepares carry string ids and name their families, so they never enter `RecoveredPrepares`' 16-byte path: `Prepares::finish` resolves them after every generation is read — a commit installs at `commit_seq - span + 1 + ordinal`, an undecided prepare stays invisible and is not registered. A committed spill (kind 19) is `UnsupportedFormat` |
-| wavesdb read-only open (plan C 2c) | `waves08/mod.rs` (`open_read_only`), `upgrade.rs` (`open_observed` dispatch), `format.rs` (`FormatProfile::cf_dir_name`), `db.rs` (`discard_seq`) | Every fixture scans to wavesdb's own `expected.json` (`tests/wavesdb_epoch1_fixtures.rs`); the directory is left byte-identical apart from `LOCK` |
+| wavesdb read-only open (plan C 2c) | `waves08/mod.rs` (`open_read_only`), `upgrade.rs` (`open_observed` dispatch), `format.rs` (`FormatProfile::cf_dir_name`), `managed.rs` (`check_open`: a managed catalog is a managed read-only database) | Every fixture scans to wavesdb's own `expected.json` (`tests/wavesdb_epoch1_fixtures.rs`); the directory is left byte-identical apart from `LOCK`; the managed fixture is read at every retained sequence |
 
 **Cross-feature rules live in `tests/composition.rs`**, not in either feature's
 own file: a range delete is, for one key, a *deleted base at its sequence* (so a
@@ -297,8 +304,10 @@ rename/hot-reconfig of column families, write-amp statistics. Also: coordinator
 election, consensus and automatic abort for prepared transactions (3.2 is a
 *participant* only), **span locks** and phantom protection for pessimistic
 transactions (3.3 is point locks only — a range delete in a pessimistic
-transaction takes no lock at all), managed sequence mode, large-transaction
-private spill, and tiered/lazy-leveling compaction.
+transaction takes no lock at all), large-transaction private spill, and
+tiered/lazy-leveling compaction. In **managed sequence mode**: prepared and
+pessimistic transactions (both refused there), and more than one record per
+key in one commit.
 
 **Two-phase commit (3.2) is implemented** and is no longer a non-goal:
 `Txn::prepare` / `DB::commit_prepared` / `abort_prepared` / `list_prepared`,
@@ -335,6 +344,71 @@ because `commit_mu` is held across the whole apply and the three low isolation
 levels never took it before. Do not "fix" this by moving the reservation check
 outside the lock — that is the TOCTOU the rule exists to close. Shrinking the
 critical section is RV-M3's job.
+
+**Managed sequence mode is implemented** (`Options::managed_mode`,
+`CAP_MANAGED_MODE`, `managed.rs`) and is no longer a non-goal: the caller
+assigns every commit sequence (`Txn::commit_at`), reads at any sequence it
+still retains (`DB::snapshot_at` / `begin_at` / `get_at_seq`), and moves a
+durable discard floor (`DB::set_discard_seq`). It is wavesdb 3.1's managed
+mode in the common profile, with wavesdb's catalog bytes. Six rules bind
+every later change:
+
+1. **Nothing in a managed database allocates a sequence.** A new write path
+   either commits through `Txn::commit_assigned(Some(seq))` or starts with
+   `DbInner::refuse_if_managed`. Admission is `commit_mu` plus
+   `check_admission`, and publication is `observe_seq(seq)` — which is safe
+   only because no `reserve_seq`/`publish_range` caller exists beside it.
+2. **One sequence per commit, one record per key.** Every record of a managed
+   commit carries the admitted sequence, so anything that would put two
+   versions of one key in one commit must be refused before the WAL
+   (`check_single_sequence`, `check_own_range_overlap`). Overlapping range
+   deletes in one commit are allowed: they delete their union at the one
+   sequence, which holds only while `fragment_spans` deduplicates a
+   fragment's sequences.
+3. **What history is dead is `DbInner::retention_floor()`**, never
+   `oldest_snapshot()` read directly: compaction's collapse, tombstone and TTL
+   drops, folding, the density pickers and excise all go through it, and it
+   reads the discard floor *before* the snapshot registry. No pin is ever
+   below it: a reader checks the floor and registers in one critical section
+   of the registry (`pin_at`), the same one in which `set_discard_seq` finds
+   no pin below the new floor and turns readers away (`raise_reader_floor`).
+   Span-index pruning is the one deliberate
+   exception, and `SpanIndex::horizon` is what makes that safe for a
+   transaction begun below the visible sequence: below it, point writes are
+   validated against the range tombstones in the tree
+   (`Txn::check_span_horizon`), and a transaction holding a range delete
+   conflicts.
+4. **The floor is durable before it is used.** `set_discard_seq` stages
+   `discard_durable`, commits a `SetManagedState` edit through
+   `catalog_txn_built`, and only then moves the word readers and compaction
+   consult.
+5. **The catalog never names a commit a crash could take back.**
+   `last_managed_commit` and a managed snapshot's `global_seq` are
+   `ManagedState::committed_durable`, never `visible_seq()`: the highest
+   commit that returned `Ok` (`note_committed`, so a commit that failed
+   after admission is not in it) as read **before** a flush and fsync of
+   every WAL segment that then succeeded (`DbInner::sync_admitted`, called
+   before `manifest_mu`, never under it). A new catalog write that must
+   name a newer commit calls `sync_admitted` first; one that does not just
+   records the watermark.
+6. **A managed segment is one WAL stream** (`Wal::open_ordered`), so a torn
+   tail drops a suffix of what was admitted. Replay still reads every
+   stripe a segment has. Across the logs of the per-family layout nothing
+   orders the tails; that hole is documented
+   (`Options::managed_mode`), not closed.
+
+Refused in this mode, each with its reason in
+`docs/concurrency-and-safety.md` § Managed sequence mode: `Txn::commit` and
+the single-op writes, ingestion, `attach_part_by_ref`, `attach_part` of a
+table above the discard floor, prepared transactions,
+pessimistic transactions, `commit_at` below `Snapshot` isolation, and
+`migrate_to_unified`. Tests: `tests/managed_mode.rs`,
+`tests/epoch1_managed_corpus.rs`, and the cross-feature rules in
+`tests/composition.rs` (`managed_*`, `a_managed_*`,
+`a_historical_writer_below_the_span_index_is_validated_against_the_tables`).
+The crash tests in `tests/managed_mode.rs` kill a child process
+(`managed_crash_helper`, `run_crash`) with the database open; a test that
+only drops the handle is not a crash test, because `Drop` closes.
 
 **S3 tiering (P7, behind the `s3` feature)** is implemented: `S3Storage`
 (`storage_s3.rs`) is a no-mmap `Storage` backend that reads SSTable blocks with
