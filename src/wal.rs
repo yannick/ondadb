@@ -584,6 +584,11 @@ struct RawRecord<'a> {
     b: &'a [u8],
 }
 
+/// The fewest bytes an envelope record can take: its five leading uvarints
+/// (kind, modifiers, the two lengths and the sequence) at one byte each, with
+/// both slots empty. What bounds a frame's record count by its payload.
+const MIN_ENVELOPE_RECORD_BYTES: usize = 5;
+
 /// Decode one record's fields from the front of `p`, returning it and the bytes
 /// consumed. Field-level validity only: nothing here knows which frame the
 /// record sits in.
@@ -816,6 +821,12 @@ fn decode_control_frame(
 ) -> Result<ReplayRecord> {
     let corrupt = |why: &str| OndaError::Corruption(format!("wal: control frame {why}"));
     let mut p = payload;
+    // `count` is the frame's own claim. The CRC says the bytes are the ones
+    // written, not that they are sane, so nothing is sized from the count
+    // until the payload has been asked whether it can hold that many records.
+    if count > (payload.len() / MIN_ENVELOPE_RECORD_BYTES) as u64 {
+        return Err(corrupt("promises more records than exist"));
+    }
     let mut raws = Vec::with_capacity(count as usize);
     for _ in 0..count {
         if p.is_empty() {
@@ -1883,6 +1894,7 @@ where
     R: Read,
     F: FnMut(ReplayRecord) -> Result<()>,
 {
+    let mut payload = Vec::new();
     let mut last_seq = 0u64;
     let mut header = [0u8; HEADER_SIZE];
     loop {
@@ -1891,8 +1903,7 @@ where
         }
         let plen = read_u32(&header[0..4]) as usize;
         let want = read_u32(&header[4..8]);
-        let mut payload = vec![0u8; plen];
-        if read_full(r, &mut payload)?.is_none() {
+        if read_payload(r, plen, &mut payload)?.is_none() {
             return Ok(last_seq); // torn payload at tail
         }
         if crc(&payload) != want {
@@ -1944,6 +1955,19 @@ impl Drop for Wal {
 }
 
 /// Read exactly `buf.len()` bytes; `Ok(None)` on a clean/partial EOF.
+/// Read one frame's `plen` payload bytes into `payload` (cleared first, so a
+/// caller reuses one buffer across frames); `None` when the stream ends first.
+///
+/// `plen` is read from the frame header, ahead of the CRC, so nothing has
+/// vouched for it: after a torn write it is whatever was on the disk. The
+/// buffer therefore grows with the bytes that actually arrive and is never
+/// sized from the promise — a tail claiming 4 GiB costs what the tail holds.
+fn read_payload<R: Read>(r: &mut R, plen: usize, payload: &mut Vec<u8>) -> Result<Option<()>> {
+    payload.clear();
+    let got = r.take(plen as u64).read_to_end(payload)?;
+    Ok((got == plen).then_some(()))
+}
+
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<Option<()>> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -3530,6 +3554,75 @@ mod tests {
             let _ = decode_envelope_caps(&case, PREPARED_RANGE_CAPS);
             let _ = decode_envelope_caps(&case, 0);
         }
+    }
+    /// A control frame's record count comes straight from the frame, and the
+    /// frame's CRC proves only that the bytes are the ones written. A count
+    /// the payload cannot hold is `Corruption` before anything is sized from
+    /// it: `2^62` used to panic with "capacity overflow", and a smaller lie
+    /// asked the allocator for gigabytes. Each record takes at least five
+    /// bytes, so the payload itself bounds the count.
+    #[test]
+    fn control_frame_with_an_impossible_count_is_corruption() {
+        let prepare = control_body(crate::format::KIND_PREPARE, 0, &TXN_ID, &[], 0);
+        let decision = control_body(crate::format::KIND_ABORT_DECISION, 0, &TXN_ID, &[], 0);
+        for body in [&prepare, &decision] {
+            for count in [2, 1 << 20, 1 << 32, 1 << 62, u64::MAX] {
+                let payload = control_payload(count, body);
+                let err = decode_envelope_any(&payload)
+                    .expect_err("one record cannot be a frame of more");
+                assert_eq!(err.kind(), "corruption", "count {count}: {err}");
+            }
+        }
+        // The same frame on disk: a verified frame that fails to decode is
+        // corruption of the segment, never a clean end of the log.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unified-wal-0.log");
+        let id = SegmentId::unified(0);
+        Wal::open(&path, SyncMode::Full, Duration::ZERO, id)
+            .unwrap()
+            .close()
+            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&framed(&control_payload(1 << 62, &prepare)));
+        std::fs::write(&path, bytes).unwrap();
+        let err = Wal::replay(&path, id, |_| Ok(())).expect_err("a lying count on disk");
+        assert_eq!(err.kind(), "corruption", "{err}");
+    }
+
+    /// A frame header promising more payload than the file holds is a torn
+    /// tail, and reading it must not size a buffer from the promise: the
+    /// length field sits ahead of the CRC, so nothing has vouched for it.
+    #[test]
+    fn a_frame_length_past_the_end_of_the_file_is_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal-0.log");
+        let id = SegmentId::per_cf(0);
+        let w = Wal::open(&path, SyncMode::Full, Duration::ZERO, id).unwrap();
+        w.append_batch(&[RecordRef {
+            key: b"k",
+            value: b"v",
+            seq: 7,
+            ttl: 0,
+            kind: crate::format::KIND_PUT,
+        }])
+        .unwrap();
+        w.close().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 1, 2, 3]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut seen = 0;
+        let last = Wal::replay(&path, id, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((seen, last), (1, 7), "the intact frame replays, the tail ends the log");
+        // Nothing was sized from the 4 GiB promise.
+        let mut r = std::io::Cursor::new(vec![0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 9]);
+        let mut payload = Vec::new();
+        assert!(read_payload(&mut r, u32::MAX as usize, &mut payload).unwrap().is_none());
+        assert!(payload.capacity() < 1 << 20, "{} bytes reserved", payload.capacity());
     }
     #[test]
     fn new_wal_creation_propagates_parent_sync_failure() {

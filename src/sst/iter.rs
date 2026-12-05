@@ -793,7 +793,8 @@ impl SstIterator {
     pub fn value(&self) -> Result<Vec<u8>> {
         let e = self.cur.unwrap();
         if e.has_vlog() {
-            let mut v = Vec::with_capacity(e.val_len);
+            let mut v = Vec::new();
+            super::reader::reserve_value(&mut v, e.val_len)?;
             self.r.read_separated_into(self.raw(), &e, &mut v)?;
             Ok(v)
         } else {

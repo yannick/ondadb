@@ -407,6 +407,31 @@
   review of prepared range deletes, where the same order feeds the prepare
   frame and the span reservations.
 
+- **A count or a length inside a verified frame could panic the reader.** A
+  CRC proves that bytes are the ones written, not that they are sane, and
+  four decoders sized an allocation from a field as it stood:
+  - a WAL **control frame**'s record count (prepare, commit and abort frames):
+    a count of `2^62` panicked with "capacity overflow" at open, and a smaller
+    lie asked for gigabytes. A count the payload cannot hold is now
+    `Corruption` (every record takes at least five bytes);
+  - a WAL **frame length**, which is read ahead of the CRC: a torn tail
+    claiming 4 GiB sized a 4 GiB buffer before the read came back short. The
+    buffer now grows with the bytes that arrive;
+  - an SSTable **index**'s entry count and the **block handles** its entries
+    name (flat and B+tree): both are now checked against the block and the
+    file they sit in when the table is opened, so a block read never sizes its
+    buffer from an unchecked handle;
+  - a **separated value**'s logical length: reserving it is now fallible
+    (`Corruption` for a length no buffer can have, `Memory` when the allocator
+    refuses), ahead of the reservation and of the decompressor that sizes its
+    output from it.
+
+  None of these is reachable from bytes ondaDB or wavesdb write; each needs a
+  damaged or foreign file whose checksum still holds. The manifest, the edit
+  log, the range fragment section and the wavesdb decoders already capped
+  their counts. Nothing on disk changes. Found by the review of prepared
+  range deletes.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

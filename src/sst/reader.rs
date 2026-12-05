@@ -23,6 +23,9 @@ use crate::storage::{ReadHandle, Storage};
 pub struct Reader {
     klog_path: String,
     vlog_path: String,
+    /// The klog's length in bytes, taken once at open: what bounds every
+    /// block handle the index names (`index_handle`).
+    klog_len: u64,
     storage: Arc<dyn Storage>,
     bc: Arc<BlockCache>,
     file_id: u64,
@@ -177,6 +180,49 @@ const VLOG_SLOT_EMPTY: u64 = u64::MAX;
 /// drives by hand returns.
 pub(crate) type PointResult = (Option<Vec<u8>>, u64, bool, bool, u64);
 
+/// The fewest bytes one index entry can take. A leaf or flat-index entry is a
+/// key length, a sequence and a block handle's offset and length, one uvarint
+/// byte each with an empty key; an internal B+tree entry has no sequence.
+const MIN_LEAF_ENTRY_BYTES: usize = 4;
+const MIN_INTERNAL_ENTRY_BYTES: usize = 3;
+
+/// Refuse an index entry count the rest of its block cannot hold.
+///
+/// The count is read from a CRC-verified block, which proves the bytes are
+/// the ones written and nothing about what they say. It sizes the index
+/// vector, so it is checked against the bytes that follow before it does: a
+/// count of `2^62` was a "capacity overflow" panic, and a smaller lie a
+/// request for gigabytes, where both are `Corruption`.
+fn check_index_count(count: u64, remaining: usize, min_entry_bytes: usize) -> Result<()> {
+    if count > (remaining / min_entry_bytes) as u64 {
+        return Err(OndaError::Corruption(format!(
+            "sst: index block promises {count} entries in {remaining} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Make room in `out` for a separated value of `len` bytes, or say why not.
+///
+/// `len` is the logical length a table entry claims for a value stored
+/// elsewhere, so nothing bounds it but the entry itself. `Vec::reserve` on a
+/// length no buffer can have panics; here that is `Corruption` (no value is
+/// longer than `isize::MAX`), and an allocator that refuses a possible length
+/// is `Memory` — an error either way, never a panic or an abort.
+pub(crate) fn reserve_value(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if out.try_reserve(len).is_ok() {
+        return Ok(());
+    }
+    if out.len().checked_add(len).is_none_or(|total| total > isize::MAX as usize) {
+        return Err(OndaError::Corruption(format!(
+            "sst: an entry claims a separated value of {len} bytes"
+        )));
+    }
+    Err(OndaError::Memory(format!(
+        "sst: cannot allocate {len} bytes for a separated value"
+    )))
+}
+
 fn append_vlog_payload(
     compression: Compression,
     payload: &[u8],
@@ -190,6 +236,9 @@ fn append_vlog_payload(
         out.extend_from_slice(payload);
         return Ok(());
     }
+    // The codecs size their output from `expected_len`, the entry's own
+    // claim; ask for that room here first, where a refusal is an error.
+    reserve_value(out, expected_len)?;
     let raw = crate::compress::decompress(compression, payload, expected_len)?;
     if raw.len() != expected_len {
         return Err(corrupt());
@@ -309,6 +358,7 @@ impl Reader {
         let mut r = Reader {
             klog_path: klog_path.to_string(),
             vlog_path: vlog_path_for(klog_path),
+            klog_len: 0,
             storage,
             bc,
             file_id,
@@ -347,6 +397,7 @@ impl Reader {
         r.bytewise = r.cmp.is_bytewise();
         let f = r.storage.open_read(klog_path)?;
         let size = f.size()?;
+        r.klog_len = size;
         // The last FOOTER_SIZE bytes hold either family's footer: epoch 1's is
         // 96 bytes, 0.9's is 64 plus a 16-byte aux handle ahead of it.
         let tail_len = size.min(FOOTER_SIZE as u64) as usize;
@@ -490,6 +541,21 @@ impl Reader {
         Ok(Arc::new(r))
     }
 
+    /// A block handle named by the index, refused unless it lies inside the
+    /// klog. The footer's own handles are checked when the footer is decoded;
+    /// these come from index blocks, and `read_block_at` sizes its buffer
+    /// from the length, so a handle is bounded here, once, at open — not on
+    /// every block read.
+    fn index_handle(&self, offset: u64, length: u64) -> Result<BlockHandle> {
+        if offset > self.klog_len || length > self.klog_len - offset {
+            return Err(OndaError::Corruption(format!(
+                "sst: index names a block at {offset}+{length}, past the end of a {}-byte klog",
+                self.klog_len
+            )));
+        }
+        Ok(BlockHandle { offset, length })
+    }
+
     fn decode_index(&mut self, mut p: &[u8]) -> Result<()> {
         let (mk_len, n) = uvarint(p).ok_or_else(corrupt)?;
         p = &p[n..];
@@ -501,6 +567,7 @@ impl Reader {
         p = &p[mk_len..];
         let (count, n) = uvarint(p).ok_or_else(corrupt)?;
         p = &p[n..];
+        check_index_count(count, p.len(), MIN_LEAF_ENTRY_BYTES)?;
         self.index = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let (klen, n) = uvarint(p).ok_or_else(corrupt)?;
@@ -517,13 +584,11 @@ impl Reader {
             p = &p[n..];
             let (length, n) = uvarint(p).ok_or_else(corrupt)?;
             p = &p[n..];
+            let handle = self.index_handle(off, length)?;
             self.index.push(IndexEntry {
                 user_key: key,
                 seq,
-                handle: BlockHandle {
-                    offset: off,
-                    length,
-                },
+                handle,
             });
         }
         self.max_key = self
@@ -568,6 +633,7 @@ impl Reader {
         p = &p[n..];
         if node_type == 1 {
             // Leaf: (sep, seq, data_off, data_len) per entry.
+            check_index_count(count, p.len(), MIN_LEAF_ENTRY_BYTES)?;
             for _ in 0..count {
                 let (klen, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
@@ -583,17 +649,16 @@ impl Reader {
                 p = &p[n..];
                 let (length, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
+                let handle = self.index_handle(off, length)?;
                 self.index.push(IndexEntry {
                     user_key: key,
                     seq,
-                    handle: BlockHandle {
-                        offset: off,
-                        length,
-                    },
+                    handle,
                 });
             }
         } else {
             // Internal: (sep, child_off, child_len) per entry; descend in order.
+            check_index_count(count, p.len(), MIN_INTERNAL_ENTRY_BYTES)?;
             let mut children = Vec::with_capacity(count as usize);
             for _ in 0..count {
                 let (klen, n) = uvarint(p).ok_or_else(corrupt)?;
@@ -607,10 +672,7 @@ impl Reader {
                 p = &p[n..];
                 let (length, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
-                children.push(BlockHandle {
-                    offset: off,
-                    length,
-                });
+                children.push(self.index_handle(off, length)?);
             }
             for child in children {
                 self.walk_btree_node(f, child, false)?;
@@ -1038,8 +1100,9 @@ impl Reader {
             }
             if entry.has_vlog() {
                 // Exact reservation: the value's length is known, so the one
-                // growth (if any) is to precisely what it needs.
-                out.reserve(entry.val_len);
+                // growth (if any) is to precisely what it needs. Fallible,
+                // because the length is the entry's own claim.
+                reserve_value(out, entry.val_len)?;
                 self.read_separated_into(raw, &entry, out)?;
             } else {
                 out.extend_from_slice(entry.inline_value(raw));
@@ -1554,6 +1617,69 @@ mod tests {
         }
     }
 
+    /// The index's entry count, each entry's block handle and a separated
+    /// value's logical length all sit inside CRC-verified blocks — which
+    /// proves the bytes are the ones written, not that they are sane. Each
+    /// used to size an allocation as it stood: a count or a length of `2^62`
+    /// panicked with "capacity overflow" instead of failing the read.
+    #[test]
+    fn index_and_value_lengths_never_size_an_allocation_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = small_reader(dir.path(), 50);
+        let klog_len = std::fs::metadata(dir.path().join("t.klog")).unwrap().len();
+        let reader = Arc::get_mut(&mut r).expect("the only handle");
+
+        // An index of `count` entries, the first one's handle as given.
+        let index = |count: u64, off: u64, length: u64| {
+            let mut p = Vec::new();
+            crate::encoding::append_uvarint(&mut p, 1);
+            p.push(b'a'); // min key
+            crate::encoding::append_uvarint(&mut p, count);
+            crate::encoding::append_uvarint(&mut p, 1);
+            p.push(b'k');
+            crate::encoding::append_uvarint(&mut p, 9); // seq
+            crate::encoding::append_uvarint(&mut p, off);
+            crate::encoding::append_uvarint(&mut p, length);
+            p
+        };
+        reader.decode_index(&index(1, 0, 16)).expect("one entry inside the file");
+        for count in [2, 1 << 32, 1 << 62, u64::MAX] {
+            let err = reader.decode_index(&index(count, 0, 16)).expect_err("a count the block cannot hold");
+            assert_eq!(err.kind(), "corruption", "count {count}: {err}");
+        }
+        for (off, length) in [(0, klog_len + 1), (klog_len, 1), (1, 1 << 62), (u64::MAX, 1), (1 << 62, 1 << 62)] {
+            let err = reader
+                .decode_index(&index(1, off, length))
+                .expect_err("a handle past the end of the file");
+            assert_eq!(err.kind(), "corruption", "handle ({off}, {length}): {err}");
+        }
+        assert!(check_index_count(3, 9, 3).is_ok());
+        assert_eq!(check_index_count(4, 9, 3).unwrap_err().kind(), "corruption");
+
+        // A separated value: the claimed length reserves fallibly, and a
+        // compressed frame is never asked to inflate to a length no buffer
+        // can have.
+        let mut out = b"prefix".to_vec();
+        // Longer than any buffer can be: corruption. Possible in principle
+        // and beyond every address space: the allocator's refusal, reported.
+        for (len, class) in [
+            (usize::MAX, "corruption"),
+            (usize::MAX / 2 + 1, "corruption"),
+            (1 << 62, "memory"),
+        ] {
+            let err = reserve_value(&mut out, len).expect_err("no value is this long");
+            assert_eq!(err.kind(), class, "{len}: {err}");
+            for codec in [Compression::Lz4, Compression::Zstd, Compression::Flate] {
+                let payload = crate::compress::compress(codec, &b"abcdefgh".repeat(64)).unwrap();
+                let err = append_vlog_payload(codec, &payload, len, &mut out)
+                    .expect_err("a frame cannot inflate to this");
+                assert_eq!(err.kind(), class, "{codec:?}, {len}: {err}");
+            }
+        }
+        assert_eq!(out, b"prefix");
+        reserve_value(&mut out, 4096).unwrap();
+        assert!(out.capacity() >= 6 + 4096);
+    }
     #[test]
     fn vlog_payload_append_is_atomic_on_a_length_mismatch() {
         let mut out = b"prefix".to_vec();
