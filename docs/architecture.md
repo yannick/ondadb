@@ -347,9 +347,12 @@ agree on all of it, in the memtable, after a flush and after a compaction.
 
 **Composed with a prepared transaction (3.2)**, an operand is an ordinary
 one-key write: a prepare frame carries kind 4 in its writeset and recovery folds
-it on `commit_prepared`. A range delete cannot be prepared — two keys and no
-value have no shape in that frame — and `Txn::prepare` refuses it at the API
-rather than letting replay discover it.
+it on `commit_prepared`. A **range delete** rides in the same frame as a kind-5
+record (`CAP_PREPARED_RANGE_DELETES`, taken by the first prepare that holds
+one): its span is reserved in the registry from the prepare to the decision,
+and `commit_prepared` — or replay of the decision — installs it as a range
+tombstone at the decision's first sequence plus the record's place in the
+frame (`UnifiedStore::insert_at`).
 
 **The block cache holds two key domains.** A `Reader` owns two files under one
 `file_id` — the klog and the vlog — and their offset spaces are independent and

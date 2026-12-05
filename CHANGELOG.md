@@ -97,6 +97,51 @@
 
 ### Added
 
+- **A prepared transaction may hold a range delete**
+  (`CAP_PREPARED_RANGE_DELETES`, capability bit 12; `yolodb-format` divergence
+  row L, byte-compatible with wavesdb). `Txn::prepare` used to refuse a
+  transaction holding `delete_range` with `InvalidArgs`; it now writes the
+  range delete into the prepare frame as a kind-5 record — both bounds behind
+  the family's 8-byte prefix, sequence 0 — between the point records, in the
+  order the transaction wrote them.
+  - **The span is reserved** from the prepare to its decision, as a prepared
+    key is: a put, delete, single delete or merge inside it, a range delete
+    overlapping it, and a later prepare of either are refused with `Conflict`
+    at every isolation level, including the single-operation `DB::put` /
+    `delete` / `merge` / `delete_range`; a prepared range delete over another
+    prepare's key or span is refused the same way. A read-write open that
+    recovers an undecided prepare holds its spans again before the first write.
+  - **`commit_prepared`** installs record `i` at the decision's first sequence
+    `+ i`, the range delete as a range tombstone at its own sequence;
+    **`abort_prepared`** installs nothing and releases the span. Replay does
+    the same from the decision, and below the replay floor installs neither
+    the points nor the range delete. `list_prepared` is unchanged.
+  - **A one-way door, opened only by use.** The first prepare holding a range
+    delete takes bit 12 durably before its frame is written (ahead of
+    validation: a prepare that then loses a conflict has still taken it), and
+    from then on a 0.20–0.22 binary refuses the database as
+    `UnsupportedFormat`. A database that prepares only point writes never
+    carries the bit. It implies `CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES`
+    (and through them `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR`), is
+    database-level only, and can be taken by hand with
+    `DB::enable_format_capabilities`. `KNOWN_CAPS` is `0x187F`.
+  - **Fail closed.** A prepare frame holding a kind-5 record in a database
+    without the bit is `Corruption`, as is one with a modifier, an empty bound,
+    or bounds behind different family prefixes. A wavesdb-native catalog
+    (`CAP_WAVES08_BODIES`) carrying bit 12 is `UnsupportedFormat`.
+  - Unchanged: a range delete and a point write it covers in one transaction
+    are still refused together (`InvalidArgs`), at `prepare` as at `commit`.
+    The frame itself may order them — the other engine may write that — and
+    both installers honour the order.
+  - API: `Wal::replay_with_caps` (replay under a catalog capability word;
+    `Wal::replay` is the empty word), `format::implied_caps`,
+    `format::check_caps_within`.
+  - Fixtures, additive (existing files byte-identical): the WAL corpus gains
+    `unified-wal-9.log`, the directory corpus `unified-prepared-ranges/`;
+    wavesdb's vendored copies need re-vendoring to pick them up. See
+    `UPGRADE.md` § 4, `docs/formats.md` § Kinds 16–18 and
+    `docs/concurrency-and-safety.md` § Prepared transactions.
+
 - **`Options::sst_sync_follows_wal`: unsynced tables for an unsynced WAL.**
   Off by default. When it is set, a memtable flush or a compaction of a family
   whose WAL runs `SyncMode::None` writes its tables without the `fsync` of the

@@ -206,7 +206,8 @@ acquiring the other; `sweep_wal_gens` takes `wal_gens`, drops it, and only then
 takes `prepared` to release retired ids.
 
 **`DbInner::prepared` — the reservation registry.** `Txn::prepare` validates at
-the transaction's own isolation level, checks `by_key` for overlap, checks the
+the transaction's own isolation level, checks the registry for overlap (keys
+and, below, spans), checks the
 id, checks the byte cap, appends and fsyncs the prepare frame, and registers —
 all under **one** `commit_mu` acquisition. From that moment the reserved keys are
 protected from every other writer, which is what makes the central guarantee
@@ -227,6 +228,48 @@ The steady state — no prepared transaction anywhere — costs one relaxed load
 it under the same lock cannot see a stale zero, and the registry mutex is never
 touched. The check is also **non-blocking**: it never waits on a prepared owner,
 so an abandoned prepare degrades one key range rather than the whole write path.
+
+**Span reservations (`CAP_PREPARED_RANGE_DELETES`).** A prepared range delete
+reserves its half-open interval exactly as a prepared point write reserves its
+key, and the registry holds the two side by side: `by_key`, a hash of
+`(cf id, key)`, and `spans`, one `CfSpans` per family that has any — the
+family's reserved spans **sorted by start under that family's comparator**,
+with a prefix-maximum index over their ends (`reach`), so both questions are a
+binary search rather than a walk:
+
+| Writer | Probe | Refused when |
+|---|---|---|
+| point write (put, delete, single delete, merge) | `conflict_for_key` | the key is in `by_key`, or `start <= key < end` for a reserved span of its family |
+| range delete | `conflict_for_span` | it overlaps a reserved span of its family, or covers a key in `by_key` (a linear walk of the reserved keys, as before bit 12) |
+
+Both run from `Txn::reservation_hit`, which `Txn::check_reservations` (the
+rule-5 funnel of every commit) and `Txn::prepare` share, so every commit path
+— `DB::put`/`delete`/`merge`/`delete_range`, a transaction at any isolation
+level, and a later prepare — meets the same answer. No new
+lock: spans live behind the `prepared` mutex and are added (`register`),
+re-added by recovery (`register_recovered`, before the database accepts a
+write) and removed (`resolve`) under `commit_mu`, in the same critical
+sections as the point reservations of their transaction, so a span and the
+keys prepared with it appear and disappear together. `prepared_live` counts
+transactions, not keys, so the no-prepare fast path is unchanged; with a
+prepare outstanding a point writer pays one hash lookup for its family's span
+set on top of the `by_key` probe, and `O(log n)` comparisons only when that
+family has reserved spans.
+
+The comparator is the family's own and must be known when a span registers.
+Recovery registers before the families are loaded (pass 2 runs ahead of
+`cf_by_id`), so it resolves the comparator from the catalog's config blob by
+the family's stored unified id; an id the catalog does not name falls back to
+bytewise order, which only a prepare for a since-dropped family can reach. An
+empty span (`start >= end` under the comparator) reserves nothing, as it
+deletes nothing.
+
+`commit_prepared` installs record `i` at `first + i` through
+`UnifiedStore::commit_decision` — a range delete by `Memtable::add_range`, a
+point by `put_batch` — and inserts no span-index markers: it calls
+`SpanIndex::note_overflow(first + n - 1)`, which makes every Snapshot or
+Serializable writer that read below the block conflict, for points and ranges
+alike. That is coarser than a marker per record and never unsound.
 
 **Measured cost** (`bench-results/3.2/2026-08-30/`), and it has two faces:
 

@@ -93,6 +93,7 @@ own bytes use in its footer's capability word (§ Footer).
 | `1 << 6` | `CAP_TXN_DECISIONS` | 3.2 — prepare/decision records; implies `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR` |
 | `1 << 7` | `CAP_MANAGED_MODE` | managed sequence mode (§ Managed-sequence state); taken only by the open that creates the database |
 | `1 << 11` | `CAP_WAL_FLOOR` | the unified WAL's replay floor (§ Replay floor) |
+| `1 << 12` | `CAP_PREPARED_RANGE_DELETES` | 3.2 with 1.2 — a prepare frame may hold range deletes (§ Kinds 16–18); implies `CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES`; taken by the first such `Txn::prepare` |
 
 `KNOWN_CAPS = 0x18FF` (bits 8–10 are wavesdb's native profile, in the
 registry). The values are an interoperability contract with wavesdb:
@@ -329,13 +330,31 @@ recovery pass 2, via an explicit `observe_seq(commit_seq + count - 1)`.
 | # | kind | modifiers | alen | blen | seq | a | b |
 |---|---|---|---|---|---|---|---|
 | 0 | 16 | 0 | 16 | `8*C` | 0 | the 16-byte transaction id | `C` CF ids, `u64` **LE** each |
-| 1..N | 1 / 2 / 3 | `HAS_TTL`? | `8+len(uk)` | value len | 0 | `cf_id` **BE** ‖ user key | value |
+| 1..N | 1 / 2 / 3 / 4 | `HAS_TTL`? | `8+len(uk)` | value len | 0 | `cf_id` **BE** ‖ user key | value (kind 4: the operand) |
+| 1..N | 5 | 0 | `8+len(start)` | `8+len(end)` | 0 | `cf_id` **BE** ‖ start | the same `cf_id` **BE** ‖ exclusive end |
 
 One frame for the id and the whole writeset, because a prepare is atomic exactly
 as a commit is: a torn tail must drop both together, never leave a registered
 reservation with half a writeset behind it. The cf-id list is little-endian
 because it is a *payload* integer list; the prefix inside each key stays
 big-endian because that is what orders the unified memtable.
+
+A **kind-5 record** in a prepare frame is a range delete the transaction
+holds, in the bytes § Kind 5 gives it under schema 2 — no modifiers, both
+bounds non-empty and behind the same cf-id prefix — with `seq = 0`. It needs
+`CAP_PREPARED_RANGE_DELETES` (bit 12), which `Txn::prepare` takes durably
+before it writes the first such frame: a binary of 0.20–0.22 reads a prepare
+frame holding anything but a point write or a merge operand as `Corruption`,
+and the bit makes it refuse the database as `UnsupportedFormat` before it
+reads a WAL at all. The bit is database-level, never in a table footer: once
+the prepare commits, the tombstone reaches tables under `CAP_RANGE_DELETES`
+like any other. The records keep the order the transaction wrote them in,
+points and ranges interleaved, because record `i` installs at
+`commit_seq + i` (kind 17) — a range delete masks the frame's earlier records
+it covers and not its later ones. `Txn::prepare` never writes a frame where
+that matters (a range delete covering a point write of its own transaction is
+`InvalidArgs`, as at `commit`), but the other engine's frame may, and both
+installers honour the order.
 
 **Kind 17 — commit decision.** One frame, `count = 1`:
 
@@ -358,8 +377,13 @@ violation of invariant 5.
 *unit*, so recovery never infers grouping from callback adjacency:
 
 - a frame whose first record is kind 16 holds exactly one kind-16 record
-  followed by records of kinds 1/2/3 only, every record with `seq == 0` — any
-  other kind, or any non-zero sequence, is `Corruption`;
+  followed by records of kinds 1/2/3/4 and, in a database with
+  `CAP_PREPARED_RANGE_DELETES`, kind 5, every record with `seq == 0` — any
+  other kind, a kind 5 without the bit, or any non-zero sequence, is
+  `Corruption`;
+- a kind-5 record in a prepare frame has no modifier, and each bound is the
+  8-byte cf-id prefix followed by at least one byte, the same prefix on both —
+  anything else is `Corruption`, as is one under schema 1;
 - a frame whose first record is kind 17 or 18 has `count == 1` and `seq == 0`,
   and its `b` slot is exactly 16 bytes (17) or empty (18);
 - a control kind appearing anywhere but as a frame's **first** record is
