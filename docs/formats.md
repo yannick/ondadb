@@ -395,6 +395,12 @@ violation of invariant 5.
 - an id that is not 16 bytes, or a cf-id list whose length is not a multiple of
   8, is `Corruption`.
 
+The cf-id list is **not** checked against the records' prefixes, by ondaDB or
+by wavesdb: it is a summary the writer derives from them. Recovery therefore
+takes nothing from it — a prepare's families are the ones its records'
+prefixes name (`list_prepared`, and the check that refuses a drop or clear of
+a family a prepare writes to).
+
 The dispatch costs one uvarint peek per frame on the data path: the decoder
 reads the first record's kind and only then chooses the control path, rather
 than materializing every frame's records before classifying it.

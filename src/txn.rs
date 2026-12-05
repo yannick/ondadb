@@ -2621,6 +2621,9 @@ impl Txn {
             ));
         };
         let prepared = self.prepare_commit();
+        // Advisory here, authoritative under `commit_mu` below: a call that
+        // cannot succeed should not open a one-way door on its way out.
+        self.check_families_live(&prepared)?;
         if prepared.order.iter().any(|&i| self.writes[i].is_range()) {
             // The check `commit` makes, for the reason it makes it: the write
             // order gives a key the slot of its first write, so a range
@@ -2654,6 +2657,10 @@ impl Txn {
         let bytes = crate::db::prepared_bytes(self.buf.len(), prepared.order.len());
 
         let _guard = self.db.commit_mu.lock();
+        // A drop or clear marks its family retiring under this lock, in the
+        // critical section that found no prepare naming it; this is the other
+        // half. From here to the registration the answer cannot change.
+        self.check_families_live(&prepared)?;
         // Level validation FIRST, so a prepare that would have lost a conflict
         // at commit loses it here instead — the whole point of moving the
         // decision forward.
@@ -2791,6 +2798,30 @@ impl Txn {
         self.read_log.clear();
         self.read_cfs.clear();
         self.savepoints.clear();
+        Ok(())
+    }
+
+    /// Refuse a writeset that names a family dropped or cleared since the
+    /// write was buffered (`NotFound`, as every other use of a stale handle).
+    ///
+    /// An ordinary commit through a stale handle writes entries no family
+    /// owns, which the next flush discards. A prepare cannot be let through
+    /// the same way: it is a promise that the commit will apply, it holds
+    /// reservations until then, and a family re-created under the same name
+    /// takes the same derived id — the stale commit would land in it.
+    fn check_families_live(&self, prepared: &PreparedCommit) -> Result<()> {
+        let mut last: Option<&Arc<ColumnFamily>> = None;
+        for &i in &prepared.order {
+            let cf = &self.writes[i].cf;
+            // Writes cluster by family; one lock per run of them.
+            if last.is_some_and(|l| Arc::ptr_eq(l, cf)) {
+                continue;
+            }
+            if cf.is_dropped() {
+                return Err(OndaError::NotFound);
+            }
+            last = Some(cf);
+        }
         Ok(())
     }
 

@@ -2168,6 +2168,36 @@ impl DbInner {
         }
     }
 
+    /// The first step of a drop or clear of `cf`: refuse with `Busy` while an
+    /// unresolved prepared transaction names it, and otherwise mark it
+    /// retiring — **in one `commit_mu` critical section**.
+    ///
+    /// `Txn::prepare` registers under `commit_mu` and refuses a retiring
+    /// family there, so the two decisions cannot pass each other: a prepare
+    /// that registered first is seen here, and one that comes after sees the
+    /// mark. Checked under the registry mutex alone, a prepare could register
+    /// between the look and the drop and leave a reservation — keys, spans
+    /// and a commit still to come — for a family that was gone; a family
+    /// re-created under the same name takes the same derived id and would
+    /// have inherited all of it.
+    ///
+    /// Lock order: the caller holds `cf_lifecycle_mu`; `commit_mu` is taken
+    /// under it and released before the caller goes on to `manifest_mu`
+    /// (`cf_lifecycle_mu` → `commit_mu` → `manifest_mu`, never the reverse).
+    /// After an `Ok` the caller owes [`ColumnFamily::begin_retire`] (the wait)
+    /// and, if its catalog edit fails, `abort_retire`.
+    fn retire_unless_prepared(&self, name: &str, cf: &ColumnFamily) -> Result<()> {
+        let _commit = self.commit_mu.lock();
+        if self.prepared.lock().touches_cf(cf.id()) {
+            return Err(OndaError::Busy(format!(
+                "column family {name:?} is named by an unresolved prepared transaction; \
+                 resolve it with commit_prepared or abort_prepared (see list_prepared)"
+            )));
+        }
+        cf.mark_retiring();
+        Ok(())
+    }
+
     /// Remove a column family from the registries, returning the old handle.
     /// The other half of [`register_cf`](Self::register_cf).
     pub(crate) fn unregister_cf(&self, name: &str, _p: &Publish) -> Option<Arc<ColumnFamily>> {
@@ -3037,9 +3067,16 @@ fn recovered_entry(
             kind: r.kind,
         });
     }
+    // The families the RECORDS name, as a live prepare's list is built. The
+    // frame's own list is not carried over: nothing ties it to the record
+    // prefixes (neither engine's decoder checks one against the other), and
+    // `list_prepared` should say what the prepare will write.
+    let mut cf_ids: Vec<u64> = writes.iter().map(|w| w.cf_id).collect();
+    cf_ids.sort_unstable();
+    cf_ids.dedup();
     Ok(crate::prepared::PreparedEntry {
         id: p.id,
-        cf_ids: p.cf_ids.clone(),
+        cf_ids,
         bytes: prepared_bytes(buf.len(), writes.len()),
         buf,
         writes,
@@ -3757,12 +3794,7 @@ impl DB {
         // A prepared transaction naming THIS family blocks the drop; one naming
         // another does not. In unified mode the WAL is database-wide, so a
         // prepare on CF `a` must not stop an operator dropping CF `b`.
-        if self.inner.prepared.lock().touches_cf(cf.id()) {
-            return Err(OndaError::Busy(format!(
-                "column family {name:?} is named by an unresolved prepared transaction; \
-                 resolve it with commit_prepared or abort_prepared (see list_prepared)"
-            )));
-        }
+        self.inner.retire_unless_prepared(name, &cf)?;
         // No rotation or flush of the family may still be in flight when its
         // directory goes: a rotation would create its next WAL there (in the
         // *re-created* family's directory once the name is reused, where a
@@ -3826,16 +3858,12 @@ impl DB {
             .get(name)
             .cloned()
             .ok_or(OndaError::NotFound)?;
-        // A prepared writeset names the family by its unified id; committing it
-        // after the id changed would apply it to nobody.
-        if self.inner.prepared.lock().touches_cf(old.id()) {
-            return Err(OndaError::Busy(format!(
-                "column family {name:?} is named by an unresolved prepared transaction; \
-                 resolve it with commit_prepared or abort_prepared (see list_prepared)"
-            )));
-        }
         let cfg = old.effective_config();
         let cmp = comparator_for(&self.inner.opts, name, &cfg.comparator_name)?;
+        // A prepared writeset names the family by its unified id; committing it
+        // after the id changed would apply it to nobody. Last of the checks
+        // that can refuse: it marks the family retiring.
+        self.inner.retire_unless_prepared(name, &old)?;
         // Never the old id: its entries are exactly what is being cleared.
         let unified_id = self.inner.choose_unified_id(name, &[old.id()]);
         // As in `drop_column_family`: nothing of the old family may still be

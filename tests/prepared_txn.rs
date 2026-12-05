@@ -824,7 +824,98 @@ fn drop_cf_named_by_prepare_is_busy() {
     db.close().unwrap();
 }
 
-/// `snapshot_to` links SSTables and the manifest and never copies WAL files, so
+/// A drop or a clear decides "no prepare names this family" and a prepare
+/// decides "this family is live" under the same lock, so the two cannot pass
+/// each other. Before, the drop looked at the registry under the registry
+/// mutex alone: a prepare registering just after the look left a reservation
+/// for a family that was gone — and, the derived id being free again, a
+/// re-created family of the same name inherited it, commit and all. The hook
+/// parks the prepare between its durable frame and its registration while
+/// another thread drops (or clears) the family.
+#[test]
+fn drop_and_clear_cannot_pass_a_prepare_in_flight() {
+    for clear in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_unified(dir.path().to_str().unwrap());
+        let a = cf(&db, "a");
+        db.put(&a, b"seed", b"v", Duration::ZERO).unwrap();
+
+        let (in_window, window) = std::sync::mpsc::channel::<()>();
+        let in_window = std::sync::Mutex::new(in_window);
+        db.set_prepare_durable_hook_for_tests(Some(Arc::new(move || {
+            in_window.lock().unwrap().send(()).unwrap();
+            // Long enough for an unobstructed drop to finish.
+            std::thread::sleep(Duration::from_millis(700));
+        })));
+        let raced = std::thread::scope(|s| {
+            let db = &db;
+            let dropper = s.spawn(move || {
+                window.recv().unwrap();
+                if clear {
+                    db.clear_column_family("a").map(|_| ())
+                } else {
+                    db.drop_column_family("a")
+                }
+            });
+            let mut t = db.begin();
+            t.put(&a, b"k", b"prepared", Duration::ZERO).unwrap();
+            t.prepare(&id(1)).unwrap();
+            dropper.join().unwrap()
+        });
+        db.set_prepare_durable_hook_for_tests(None);
+        let err = raced.expect_err("the family is named by a prepare that was already durable");
+        assert_eq!(err.kind(), "busy", "clear={clear}: {err}");
+
+        // The family, the reservation and the commit are all intact.
+        let live = db.get_column_family("a").expect("still registered");
+        assert_eq!(live.id(), a.id(), "clear={clear}: the family kept its id");
+        assert_eq!(db.list_prepared().len(), 1);
+        assert_eq!(db.put(&a, b"k", b"v", Duration::ZERO).unwrap_err().kind(), "conflict");
+        db.commit_prepared(&id(1)).unwrap();
+        assert_eq!(db.get(&live, b"k").unwrap(), b"prepared", "clear={clear}");
+        assert_eq!(db.get(&live, b"seed").unwrap(), b"v");
+        db.close().unwrap();
+    }
+}
+
+/// The other order: once a family is dropped or cleared, a transaction still
+/// holding its handle cannot prepare into it. A prepare is a promise that the
+/// commit will apply, and there is no family left to apply it to — worse, a
+/// family re-created under the same name takes the same derived id, and the
+/// stale prepare's commit would land in it.
+#[test]
+fn prepare_through_a_dropped_or_cleared_handle_is_refused() {
+    for clear in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_unified(dir.path().to_str().unwrap());
+        let a = cf(&db, "a");
+        let b = cf(&db, "b");
+        let mut t = db.begin();
+        t.put(&b, b"other", b"v", Duration::ZERO).unwrap();
+        t.put(&a, b"k", b"stale", Duration::ZERO).unwrap();
+        if clear {
+            db.clear_column_family("a").unwrap();
+        } else {
+            db.drop_column_family("a").unwrap();
+            cf(&db, "a");
+        }
+        let err = t.prepare(&id(1)).expect_err("the handle is stale");
+        assert_eq!(err.kind(), "not_found", "clear={clear}: {err}");
+        assert!(db.list_prepared().is_empty(), "clear={clear}: nothing was registered");
+        // Nothing is reserved, in the new family or beside it.
+        let fresh = db.get_column_family("a").unwrap();
+        db.put(&fresh, b"k", b"new", Duration::ZERO).unwrap();
+        db.put(&b, b"other", b"new", Duration::ZERO).unwrap();
+        assert_eq!(db.get(&fresh, b"k").unwrap(), b"new");
+        // The id is free for a later prepare.
+        let mut again = db.begin();
+        again.put(&fresh, b"k", b"prepared", Duration::ZERO).unwrap();
+        again.prepare(&id(1)).unwrap();
+        db.commit_prepared(&id(1)).unwrap();
+        assert_eq!(db.get(&fresh, b"k").unwrap(), b"prepared");
+        db.close().unwrap();
+    }
+}/// `snapshot_to` links SSTables and the manifest and never copies WAL files, so
 /// a checkpoint contains no prepared state at all. Refusing the checkpoint
 /// would deny an operator a backup at exactly the moment an abandoned prepare
 /// makes one most useful.

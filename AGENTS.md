@@ -334,7 +334,16 @@ registry (`prepared.rs`) keeps each family's reserved spans sorted by start
 under that family's comparator, beside the point map, under the same mutex and
 decided under the same `commit_mu`, so the rule-5 probe answers "is this key
 inside a reserved span" and "does this span touch a reservation" for every
-commit path. See `docs/concurrency-and-safety.md` § Prepared transactions.
+commit path. Three rules bind a change here: a prepare holds a **writer slot**
+from its append to the pin of its generation (`UnifiedStore::writer_slot` —
+rotation takes no `commit_mu`); a drop or clear decides "no prepare names this
+family" and marks it retiring under `commit_mu`
+(`DbInner::retire_unless_prepared`), where `Txn::prepare` refuses a retiring
+family, in the lock order `cf_lifecycle_mu` → `commit_mu` → `manifest_mu`;
+and no path may skip a record of a prepare frame, because record `i` installs
+at the decision's first sequence `+ i` in both installers. Not covered:
+ingestion and `attach_part` do not probe the registry. See
+`docs/concurrency-and-safety.md` § Prepared transactions.
 
 **The replay floor** (`CAP_WAL_FLOOR`, `docs/formats.md` § Replay floor)
 keeps such a kept generation from bringing back what a flush already wrote:

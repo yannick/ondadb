@@ -348,12 +348,11 @@ impl UnifiedStore {
                     // prepared writeset is uncommitted and may yet be aborted.
                     crate::wal::ReplayRecord::Prepare {
                         id,
-                        cf_ids,
+                        cf_ids: _,
                         records,
                     } => {
                         recovered.add_prepare(crate::prepared::RecoveredPrepare {
                             id,
-                            cf_ids,
                             records,
                             gen: *g,
                         })?;

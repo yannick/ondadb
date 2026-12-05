@@ -192,6 +192,12 @@ Order among the four that meet: `cf_lifecycle_mu` → `manifest_mu` → `cfs` �
 `create_column_family` and friends serialize on `cf_lifecycle_mu` instead of on
 the registry lock they used before 2.2.
 
+`commit_mu` sits between the first two: `cf_lifecycle_mu` → `commit_mu` →
+`manifest_mu`, **never the reverse**. A drop or clear takes `commit_mu` under
+`cf_lifecycle_mu` for one short critical section
+(`DbInner::retire_unless_prepared`, below) and releases it before its catalog
+transaction; a commit that has to write the catalog (`Txn::prepare` taking a
+capability does so before the lock) never asks for `cf_lifecycle_mu`.
 A checkpoint's cut takes the longest chain in the engine, all of it in that
 direction: `cf_lifecycle_mu` → `enable_mu` → `commit_mu` → `manifest_mu` →
 `ColumnFamily::rot` → `state` (§ Checkpoint cut).
@@ -276,6 +282,37 @@ point by `put_batch` — and inserts no span-index markers: it calls
 `SpanIndex::note_overflow(first + n - 1)`, which makes every Snapshot or
 Serializable writer that read below the block conflict, for points and ranges
 alike. That is coarser than a marker per record and never unsound.
+
+**Drop and clear against a prepare.** A family named by an unresolved prepare
+— a key or a span — refuses `drop_column_family` and `clear_column_family`
+with `Busy`: the commit still to come would otherwise apply to nobody, or,
+since a family re-created under the same name takes the same derived id, to
+its successor. Both decisions are made under `commit_mu`. The drop or clear
+runs `DbInner::retire_unless_prepared`: *no prepare writes to this family*
+(`PreparedRegistry::touches_cf`) and *mark it retiring*, in one critical
+section; `Txn::prepare` checks `ColumnFamily::is_dropped` for every family of
+its writeset in the critical section that registers it (`NotFound` through a
+stale handle). So a prepare that registered first is seen, and one that comes
+after sees the mark — checked under the registry mutex alone, a prepare could
+register between the look and the drop. The wait for the family's in-flight
+rotations and flushes (`begin_retire`) stays outside `commit_mu`: it can last
+a flush, and every commit in the database takes that lock.
+
+`touches_cf` is asked of the registered **writes**, and a recovered prepare's
+`cf_ids` are rebuilt from its records' prefixes: the family-id list in a
+prepare frame is not checked against the records by either engine's decoder,
+so nothing that decides whether a family may go trusts it.
+
+**Known gaps** (documented, not closed here):
+
+- Bulk ingestion and `attach_part` do not probe the reservation registry. A
+  table ingested over a reserved key or span lands, exactly as it lands beside
+  an ordinary range delete racing it; the prepared commit then installs above
+  or below it by sequence as usual.
+- `by_key` is a hash of the key's bytes. Under a comparator whose equality is
+  coarser than byte equality, a different spelling of a reserved key is not
+  refused by the point probe. (A reserved *span* is probed with the
+  comparator and does not have this gap.)
 
 **Measured cost** (`bench-results/3.2/2026-08-30/`), and it has two faces:
 

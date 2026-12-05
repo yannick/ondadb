@@ -508,9 +508,16 @@ impl PreparedRegistry {
         out
     }
 
-    /// Whether any unresolved prepare names `cf_id`.
+    /// Whether any unresolved prepare writes to `cf_id` — a key or a span.
+    ///
+    /// Asked of the writes, not of [`PreparedEntry::cf_ids`]: for a recovered
+    /// prepare that list came from the frame, where nothing ties it to the
+    /// records' prefixes (neither engine's decoder checks one against the
+    /// other), and this answer is what lets a family be dropped.
     pub fn touches_cf(&self, cf_id: u64) -> bool {
-        self.by_id.values().any(|e| e.cf_ids.contains(&cf_id))
+        self.by_id
+            .values()
+            .any(|e| e.writes.iter().any(|w| w.cf_id == cf_id))
     }
 }
 
@@ -692,7 +699,8 @@ impl WalGenState {
 #[derive(Debug)]
 pub(crate) struct RecoveredPrepare {
     pub id: [u8; 16],
-    pub cf_ids: Vec<u64>,
+    // The frame's family-id list is not kept: the records' prefixes say which
+    // families a prepare writes, and they are what recovery routes by.
     /// Records exactly as the frame carried them: keys still cf-id prefixed,
     /// every `seq` the `0` sentinel.
     pub records: Vec<crate::wal::Record>,
@@ -931,9 +939,14 @@ mod tests {
         assert!(reg.spans.is_empty());
     }
 
-    /// Spans are ordered by the family's own comparator, not by bytes.
+    /// The registry orders a family's spans by whatever comparator it is
+    /// handed for that family, not by bytes. **The registry alone**: nothing
+    /// here shows that the engine hands it the right comparator or that a
+    /// range delete in such a family then deletes what the span reserved.
+    /// The engine side is `tests/composition.rs`
+    /// (`a_recovered_span_is_ordered_by_a_registered_comparator`).
     #[test]
-    fn spans_follow_the_family_comparator() {
+    fn the_registry_orders_spans_by_the_comparator_it_is_given() {
         let reverse: ComparatorRef = std::sync::Arc::new(crate::comparator::ReverseBytewise);
         let mut reg = PreparedRegistry::new(1 << 20);
         // Under the reversed order `[m, d)` runs from m down to d, exclusive.
@@ -947,6 +960,27 @@ mod tests {
         }
         assert!(reg.conflict_for_span(7, &reverse, b"p", b"l").is_some());
         assert!(reg.conflict_for_span(7, &reverse, b"d", b"a").is_none());
+    }
+
+    /// `touches_cf` answers from the writes. A recovered prepare's family
+    /// list is whatever its frame said, and nothing ties that to the record
+    /// prefixes — a family the list omits must still refuse its drop, and one
+    /// it merely mentions must not.
+    #[test]
+    fn touches_cf_is_asked_of_the_writes_not_of_the_list() {
+        let mut reg = PreparedRegistry::new(1 << 20);
+        let mut point = entry(1, 7, b"k", 8);
+        point.cf_ids = vec![99];
+        reg.register(point, bytewise);
+        let mut span = ranged(2, &[(8, b"a", b"c")]);
+        span.cf_ids = Vec::new();
+        reg.register(span, bytewise);
+        assert!(reg.touches_cf(7), "a key in family 7");
+        assert!(reg.touches_cf(8), "a span in family 8");
+        assert!(!reg.touches_cf(99), "listed, never written");
+        reg.resolve(&[1u8; 16]).expect("registered");
+        reg.resolve(&[2u8; 16]).expect("registered");
+        assert!(!reg.touches_cf(7) && !reg.touches_cf(8));
     }
 
     /// A span whose end does not sort after its start holds no key. No writer
@@ -1122,7 +1156,6 @@ mod tests {
         let mut r = RecoveredPrepares::default();
         let mk = |gen| RecoveredPrepare {
             id: [7u8; 16],
-            cf_ids: vec![1],
             records: Vec::new(),
             gen,
         };

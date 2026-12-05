@@ -454,6 +454,23 @@
   frame and its records, so rotation waits for it. Nothing on disk changes.
   Found by the review of prepared range deletes.
 
+- **A drop or clear could pass a prepare in flight.** `drop_column_family`
+  and `clear_column_family` refuse a family an unresolved prepared
+  transaction names, but looked under the registry mutex alone, while a
+  prepare registers under the commit lock: a prepare registering just after
+  the look left its reservation, and its commit still to come, for a family
+  that was gone. A family then re-created under the same name takes the same
+  derived id and would have received that commit. The same end state was
+  reachable without a race, by preparing through a handle obtained before
+  the drop. Now the drop or clear decides and marks the family retiring in
+  one commit-lock critical section, and `Txn::prepare` refuses a writeset
+  naming a dropped or cleared family with `NotFound`, under the same lock
+  (lock order `cf_lifecycle_mu` → `commit_mu` → `manifest_mu`). The decision
+  is also taken from the prepare's records rather than from the family-id
+  list its frame carries, which no decoder checks against them; for a
+  recovered prepare `list_prepared` reports the families its records name.
+  Nothing on disk changes. Found by the review of prepared range deletes.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which
