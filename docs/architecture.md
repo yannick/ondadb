@@ -165,8 +165,9 @@ as does every single-op helper), and differs in exactly three steps:
 - **step 4** opens with *admission*: under `commit_mu`, before any conflict
   check, `seq` must exceed both `visible_seq()` and the transaction's read
   sequence, or the commit is `SequenceRejected` and consumes nothing. After
-  the ordinary validation a managed commit also checks its read sequence
-  against the span index's horizon (`docs/concurrency-and-safety.md`
+  the ordinary validation a managed commit whose read sequence is below
+  the span index's horizon is validated against the range tombstones in
+  the tree instead (`docs/concurrency-and-safety.md`
   § Managed sequence mode);
 - **step 5** reserves nothing. Every record of the commit carries `seq`
   (`apply_prepared` with a step of 0 where an allocating commit steps by 1),
@@ -174,18 +175,26 @@ as does every single-op helper), and differs in exactly three steps:
   (`Txn::check_single_sequence`);
 - **step 8** is `DbInner::observe_seq(seq)`: `next_seq`, the publish cursor
   and `visible` move to `seq` in one step, closing the sequences the
-  sequencer skipped as gaps.
+  sequencer skipped as gaps. A commit that returns `Ok` then records `seq`
+  as the last commit (`ManagedState::committed`); one that failed after
+  admission leaves its sequence consumed and unrecorded.
 
 Steps 1–3, 6, 7, 9 and 10 are unchanged, in both layouts: one frame, the same
 bytes an allocating commit of the same records at those sequences would write.
 An empty transaction takes `commit_mu`, is admitted, and publishes; it writes
-nothing.
+nothing. In both layouts a managed segment is one WAL stream, never four
+stripes.
 
 Reads at a caller-chosen sequence (`DB::snapshot_at`, `begin_at`,
 `get_at_seq`) are ordinary snapshot pins at that sequence, refused above the
 visible sequence and below the **discard floor** — `DB::set_discard_seq`, one
 catalog transaction (`SetManagedState`) that is durable before the floor takes
-effect.
+effect. The catalog names the last commit beside the floor, and names only
+a durable one: what it records is a watermark that only a flush and fsync
+of every WAL segment raises (`DbInner::sync_admitted`, run before
+`set_discard_seq`'s edit and before a close, checkpoint or backup writes its
+snapshot), to the last successful commit as read before that sync — never
+`visible_seq()`.
 
 ### Prepared transactions (`prepared.rs`, 3.2)
 
@@ -1082,7 +1091,8 @@ into epoch 1 and swapped into place, refused, or opened read-only through
    inserted.
 3. `observe_seq` bumps `next_seq`/`visible` past the highest replayed seq.
    A managed database (`managed::finish_open`) also observes the catalog's
-   `last_managed_commit`, refuses a discard floor above the result as
+   `last_managed_commit` (the last commit that was durable when the catalog
+   was written), refuses a discard floor above the result as
    `Corruption`, and replays through `Wal::replay_checked`, which asserts that
    data sequences never decrease within a stripe. Replay *is* re-admission:
    every record returns at the sequence its frame recorded.

@@ -348,7 +348,7 @@ critical section is RV-M3's job.
 assigns every commit sequence (`Txn::commit_at`), reads at any sequence it
 still retains (`DB::snapshot_at` / `begin_at` / `get_at_seq`), and moves a
 durable discard floor (`DB::set_discard_seq`). It is wavesdb 3.1's managed
-mode in the common profile, with wavesdb's catalog bytes. Four rules bind
+mode in the common profile, with wavesdb's catalog bytes. Six rules bind
 every later change:
 
 1. **Nothing in a managed database allocates a sequence.** A new write path
@@ -363,23 +363,47 @@ every later change:
 3. **What history is dead is `DbInner::retention_floor()`**, never
    `oldest_snapshot()` read directly: compaction's collapse, tombstone and TTL
    drops, folding, the density pickers and excise all go through it, and it
-   reads the discard floor *before* the snapshot registry (a reader registers,
-   then re-checks the floor). Span-index pruning is the one deliberate
+   reads the discard floor *before* the snapshot registry. No pin is ever
+   below it: a reader checks the floor and registers in one critical section
+   of the registry (`pin_at`), the same one in which `set_discard_seq` finds
+   no pin below the new floor and turns readers away (`raise_reader_floor`).
+   Span-index pruning is the one deliberate
    exception, and `SpanIndex::horizon` is what makes that safe for a
-   transaction begun below the visible sequence.
+   transaction begun below the visible sequence: below it, point writes are
+   validated against the range tombstones in the tree
+   (`Txn::check_span_horizon`), and a transaction holding a range delete
+   conflicts.
 4. **The floor is durable before it is used.** `set_discard_seq` stages
    `discard_durable`, commits a `SetManagedState` edit through
    `catalog_txn_built`, and only then moves the word readers and compaction
    consult.
+5. **The catalog never names a commit a crash could take back.**
+   `last_managed_commit` and a managed snapshot's `global_seq` are
+   `ManagedState::committed_durable`, never `visible_seq()`: the highest
+   commit that returned `Ok` (`note_committed`, so a commit that failed
+   after admission is not in it) as read **before** a flush and fsync of
+   every WAL segment that then succeeded (`DbInner::sync_admitted`, called
+   before `manifest_mu`, never under it). A new catalog write that must
+   name a newer commit calls `sync_admitted` first; one that does not just
+   records the watermark.
+6. **A managed segment is one WAL stream** (`Wal::open_ordered`), so a torn
+   tail drops a suffix of what was admitted. Replay still reads every
+   stripe a segment has. Across the logs of the per-family layout nothing
+   orders the tails; that hole is documented
+   (`Options::managed_mode`), not closed.
 
 Refused in this mode, each with its reason in
 `docs/concurrency-and-safety.md` § Managed sequence mode: `Txn::commit` and
-the single-op writes, ingestion, `attach_part_by_ref`, prepared transactions,
+the single-op writes, ingestion, `attach_part_by_ref`, `attach_part` of a
+table above the discard floor, prepared transactions,
 pessimistic transactions, `commit_at` below `Snapshot` isolation, and
 `migrate_to_unified`. Tests: `tests/managed_mode.rs`,
 `tests/epoch1_managed_corpus.rs`, and the cross-feature rules in
 `tests/composition.rs` (`managed_*`, `a_managed_*`,
-`a_historical_writer_below_the_span_index_conflicts`).
+`a_historical_writer_below_the_span_index_is_validated_against_the_tables`).
+The crash tests in `tests/managed_mode.rs` kill a child process
+(`managed_crash_helper`, `run_crash`) with the database open; a test that
+only drops the handle is not a crash test, because `Drop` closes.
 
 **S3 tiering (P7, behind the `s3` feature)** is implemented: `S3Storage`
 (`storage_s3.rs`) is a no-mmap `Storage` backend that reads SSTable blocks with

@@ -147,7 +147,8 @@ File set per generation (a generation = one memtable lifetime; its files are a
 
 ```
 wal-<gen>.log            stripe 0 — its presence marks the generation
-wal-<gen>.log.s1 .. .s3  stripes 1..3   (only for SyncMode::None/Interval)
+wal-<gen>.log.s1 .. .s3  stripes 1..3   (only for SyncMode::None/Interval,
+                         and never in a managed database)
 ```
 
 `SyncMode::Full` uses a single stripe so group commit can amortize the fsync.
@@ -869,14 +870,22 @@ either engine can read the other's managed catalog in the common profile.
   both words 0, or without the bit, the section is `Corruption`.
 - **`discard_seq`** is the floor: history below it may have been reclaimed.
   It only rises.
-- **`last_managed_commit`** is the visible sequence at the moment the catalog
-  was written — in every snapshot, and in every `SetManagedState` edit. It
+- **`last_managed_commit`** is the highest commit that **succeeded and is
+  durable**: the last sequence whose `commit_at` returned `Ok` (an empty
+  one included), as read before a flush and fsync of every WAL segment that
+  then completed (`DbInner::sync_admitted`). It is never the in-memory
+  visible sequence, which also counts a commit that failed after admission
+  and commits whose frames are still in a write buffer or the page cache: a
+  reopen believes this word, so it may name nothing a crash could take
+  back. A managed snapshot's `global_seq` is the same value, for the same
+  reason. Both are in every snapshot, and the word is in every
+  `SetManagedState` edit. It
   exists for the commits that leave no other trace (an empty transaction
   consumes its sequence and writes nothing): recovery raises the global
   sequence to it (§ Recovery, step 7), which is what keeps `discard_seq` at or below
   what a reopen calls visible. It is a lower bound, not a log: a commit
-  admitted after the last catalog write is recovered from its WAL frame or its
-  table, and an empty one not at all.
+  admitted after the last synced catalog write is recovered from its WAL
+  frame or its table, and an empty one not at all.
 - **The edit.** Op 15, `SetManagedState`: `mask uvarint`, then the values the
   mask names as uvarints in ascending bit order — `0x1` `discard_seq`, `0x2`
   `last_managed_commit`. The payload is byte for byte that of wavesdb's
@@ -884,12 +893,21 @@ either engine can read the other's managed catalog in the common profile.
   `Corruption`. Preconditions: `CAP_MANAGED_MODE` durable (an earlier op of
   the same edit counts), neither value decreases, and the resulting
   `discard_seq <= last_managed_commit`. `set_discard_seq` writes both fields in
-  one edit, built under `manifest_mu` so its last-commit half cannot be older
-  than a snapshot a concurrent transaction wrote.
+  one edit, after syncing the WAL, and built under `manifest_mu` so its
+  last-commit half cannot be older than a snapshot a concurrent transaction
+  wrote. A floor above the last commit that succeeded is refused, so the
+  third precondition holds for the value written and not only for the
+  visible sequence.
 - **No WAL byte.** A managed commit is an ordinary frame, in either layout,
   whose records all carry the admitted sequence; there is no ownership record
   and no floor record. Kinds 32 and 33, once set aside for those, have no body
-  and are never written. What managed mode adds to replay is an assertion:
+  and are never written. A managed database writes **one stripe per
+  segment** in every sync mode (§ WAL), so within one log a torn tail drops a
+  suffix of what was admitted and never a commit below a surviving one
+  (across the logs of the per-family layout nothing orders the tails:
+  `docs/concurrency-and-safety.md` § Managed sequence mode, Recovery);
+  replay reads whatever stripes a segment has. What managed mode adds to
+  replay is an assertion:
   within one stripe file a data record's sequence never decreases, and a log
   that says otherwise is `Corruption` (`Wal::replay_checked`).
 - **No table byte.** Tables are unchanged. Compaction keeps every version at

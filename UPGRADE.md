@@ -178,7 +178,12 @@ assigns every commit sequence. Nothing takes this bit for you — only
 `Options::managed_mode` on the open that **creates** a database does, and an
 existing database with data can never become managed (nor a managed one
 ordinary). A managed database must be opened with the option every time, and
-a binary older than this one refuses it as `UnsupportedFormat`. See
+a binary older than this one refuses it as `UnsupportedFormat`. A managed
+database writes each WAL segment as one stream in every sync mode, and
+`set_discard_seq`, close, checkpoint and backup fsync the WAL before they
+write the catalog, whatever the family's `SyncMode`; under the per-family
+layout a recovered history that is a prefix across families needs
+`SyncMode::Full` or the unified layout. See
 `docs/concurrency-and-safety.md` § Managed sequence mode.
 
 ## Rollback and mixed versions

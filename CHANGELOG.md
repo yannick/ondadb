@@ -17,16 +17,42 @@
   carries `seq`. A sequence out of order is `SequenceRejected` and a conflict
   is the ordinary `Conflict`; neither consumes the sequence. `Txn::commit`,
   the single-op `DB::put`/`delete`/`merge`/`delete_range`, ingestion and
-  by-reference part mounts refuse with `ManagedMode`.
+  by-reference part mounts refuse with `ManagedMode`. `DB::attach_part`
+  refuses a table above the discard floor the same way: a copy was
+  compacted under another floor, and may hold one collapsed version where
+  this database promises every one.
+- **A failed commit is not a commit.** A commit that fails after admission
+  (a WAL error) leaves its sequence skipped for the life of the handle and
+  is recorded nowhere: the catalog's `last_managed_commit` is the highest
+  sequence whose `commit_at` returned `Ok`, a floor above that is
+  `SequenceRejected`, and a reopen recovers a visible sequence below the
+  failed one unless its frame had reached the log.
 - **History.** `DB::snapshot_at(seq)`, `DB::begin_at(seq)` and
   `DB::get_at_seq(cf, key, seq)` read at a caller-chosen sequence; above the
   visible sequence they are `SequenceRejected`, below the discard floor
-  `HistoryDiscarded`.
+  `HistoryDiscarded`. A transaction begun below what the committed-span
+  index still records (after a restart: any replayed transaction) has its
+  point writes validated against the range tombstones in the tree; only one
+  holding a range delete of its own is a `Conflict` there.
 - **The discard floor.** `DB::set_discard_seq(seq)` durably declares that
   nothing below `seq` will be read again; `DB::discard_seq()` and
   `DB::visible_seq()` report the two ends of what is retained. Compaction
   collapses versions at `min(oldest snapshot, discard floor)`, so with no
-  floor set a managed database keeps every version it was given.
+  floor set a managed database keeps every version it was given. The call
+  **fsyncs the WAL** before its catalog edit, and turns readers away from
+  below the new floor before that edit: a reader that got in is never
+  passed by the floor.
+- **Durability.** The catalog never names a commit a crash could take back:
+  `last_managed_commit` (and a managed snapshot's `global_seq`) is the last
+  successful commit as of a completed flush-and-fsync of every WAL segment,
+  not the in-memory visible sequence. A managed database writes **one WAL
+  stream per segment** in every sync mode, so a log that loses its tail
+  loses a suffix of what was admitted, never a commit below a surviving one.
+  That is per log: under the per-family layout families lose their tails
+  independently, and a recovered history that is a prefix across families
+  needs `SyncMode::Full` on every family or the unified layout. In managed
+  mode `DB::sync_wal` syncs every segment that backs an unflushed memtable,
+  not only the active one.
 - **On disk**: manifest database section `0x8` (`discard_seq`,
   `last_managed_commit`) and edit op 15 `SetManagedState`, both wavesdb's
   encodings byte for byte (`docs/formats.md` § Managed-sequence state); no new
