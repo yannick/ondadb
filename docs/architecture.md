@@ -1091,8 +1091,9 @@ into epoch 1 and swapped into place, refused, or opened read-only through
    comparator and hands the store the id → comparator registry, because a
    replayed range delete is ordered as its family orders it the moment it is
    inserted.
-   One kind of table **is** opened at load: in a unified database, a table
-   with range fragments in a family whose comparator is not byte order. The
+   One kind of table **is** opened at load: in a unified database (epoch 1,
+   or a 0.9 directory read through `legacy_onda`), a table with range
+   fragments in a family whose comparator is not byte order. The
    unified flush of ondaDB 0.9.0 to 0.20.x cut such a family's fragments in
    byte order and summarized them in byte order for the catalog. The reader
    rebuilds the fragment list (`docs/formats.md` § Aux block and the
@@ -1103,7 +1104,8 @@ into epoch 1 and swapped into place, refused, or opened read-only through
    reader reports a rebuilt list it replaces the handle's summary with one
    derived from that list, in memory. Nothing is written; one line on stderr
    per process names the family and asks for a compaction of it, which
-   rewrites the table.
+   rewrites the table (not for a 0.9 directory, whose remedy is the upgrade:
+   it transcodes the rebuilt list).
 3. `observe_seq` bumps `next_seq`/`visible` past the highest replayed seq.
    A managed database (`managed::finish_open`) also observes the catalog's
    `last_managed_commit` (the last commit that was durable when the catalog

@@ -388,17 +388,28 @@ impl Reader {
             // otherwise is corrupt.
             if !crate::range_tombstone::fragments_well_formed(&r.cmp, &fragments) {
                 // With one exception, which is not corruption but the output
-                // of a released writer: the unified flush of ondaDB up to
+                // of a released writer: the unified flush of ondaDB 0.9.0 to
                 // 0.20.x cut a family's fragments in byte order. A list that
-                // is well formed in byte order, in a table of our own format
-                // whose family is not ordered by bytes, is that writer's, and
+                // is well formed in byte order, in a table ondaDB wrote for a
+                // family that is not ordered by bytes, is that writer's, and
                 // the spans it was cut from can be recovered exactly
                 // (`salvage_byte_order_fragments`). In memory only: the file
-                // stays as it is until a compaction rewrites it. Never for a
-                // byte-ordered family, where failing the check and passing it
-                // are the same test, and never for another engine's table.
+                // stays as it is until a compaction, or the format upgrade,
+                // rewrites it. Never for a byte-ordered family, where failing
+                // the check and passing it are the same test, and never for
+                // another engine's table. A 0.9 table qualifies like an
+                // epoch-1 one: the flush was the same, and the upgrade reads
+                // its source through this reader, so it transcodes the
+                // rebuilt list and verifies against it.
+                let ondadb_wrote_it = match profile {
+                    FormatProfile::Epoch1 => true,
+                    #[cfg(feature = "legacy-onda")]
+                    FormatProfile::Onda09 => true,
+                    #[cfg(feature = "waves08")]
+                    FormatProfile::Waves08 => false,
+                };
                 let byte_order = crate::comparator::default_comparator();
-                if profile != FormatProfile::Epoch1
+                if !ondadb_wrote_it
                     || r.bytewise
                     || !crate::range_tombstone::fragments_well_formed(&byte_order, &fragments)
                 {

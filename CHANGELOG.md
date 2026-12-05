@@ -226,9 +226,11 @@
   in one line on stderr. The corrected summary reaches the catalog with its
   next snapshot.
 
-  It applies to exactly this shape: a table in the epoch-1 format, a family
-  whose comparator is not byte order, a fragment list that is well formed in
-  byte order and not in the family's. Everything else stays `Corruption`,
+  It applies to exactly this shape: a table ondaDB wrote (the epoch-1 format,
+  or a 0.9 table read through the 0.9 decoders; never a wavesdb table), a
+  family whose comparator is not byte order, a fragment list that is well
+  formed in byte order and not in the family's. Everything else stays
+  `Corruption`,
   including a list in byte order that no set of spans explains. And the check
   itself is now complete, which is a fix of its own: it compared each fragment
   with its successor and never looked at the first fragment's own bounds, so
@@ -236,11 +238,17 @@
   be a non-empty interval in the family's order, in every format the reader
   opens.
 
+  A **0.9 directory** can hold the same tables: 0.9.x had the same flush. It
+  is read the same way. A read-only open (`FormatUpgrade::ReadOnlyLegacy`)
+  answers as the deletes meant, and the format upgrade, on `DB::open` or by
+  `yolodb upgrade`, transcodes the rebuilt lists, so the epoch-1 directory it
+  writes holds them in the family's order and needs no rebuilding. Before,
+  the upgrade failed on a table of the first kind with the `Corruption`
+  above, and carried one of the second kind over as it was.
+
   What it cannot bring back: a table of the misread kind that an older
   release has already compacted (the output is well formed and wrong, and the
-  keys it hid may be gone), and the spans the old flush dropped. A 0.9
-  directory holding such a table is refused by the format upgrade; upgrade it
-  with 0.20.1 first, then open it with this release.
+  keys it hid may be gone), and the spans the old flush dropped.
 
 - **A flush that panicked hung `DB::close`.** A panic in a flush worker (a
   comparator of the caller's, a failed assertion) unwound out of the worker

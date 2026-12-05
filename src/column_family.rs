@@ -89,10 +89,16 @@ pub type CompactionFilterFn = Arc<dyn Fn(&[u8], &[u8]) -> FilterDecision + Send 
 /// A table that does not open keeps its catalog summary: the open's error is
 /// the read's to report, as it is for any table.
 fn salvaged_range_summary(ctx: &CfCtx, family: &str, cmp: &ComparatorRef, handle: &mut SstHandle) {
-    if ctx.unified.is_none()
-        || ctx.format != crate::format::FormatProfile::Epoch1
-        || cmp.is_bytewise()
-        || !handle.meta.has_ranges()
+    // A 0.9 directory read through `legacy_onda` qualifies too: 0.9's flush
+    // was the same, and its catalog carries the same summary.
+    let ondadb_wrote_it = match ctx.format {
+        crate::format::FormatProfile::Epoch1 => true,
+        #[cfg(feature = "legacy-onda")]
+        crate::format::FormatProfile::Onda09 => true,
+        #[cfg(feature = "waves08")]
+        crate::format::FormatProfile::Waves08 => false,
+    };
+    if ctx.unified.is_none() || !ondadb_wrote_it || cmp.is_bytewise() || !handle.meta.has_ranges()
     {
         return;
     }
@@ -104,9 +110,12 @@ fn salvaged_range_summary(ctx: &CfCtx, family: &str, cmp: &ComparatorRef, handle
     }
     crate::parts::adopt_range_summary(&reader, &mut handle.meta);
     // Once per process, like the 0.9 notice: the operator has one thing to
-    // do, and it is the same for every such table.
+    // do, and it is the same for every such table. Not for a 0.9 directory,
+    // which cannot be compacted: its remedy is the format upgrade, which
+    // writes the rebuilt list and which the 0.9 notice already asks for.
     static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !NOTED.swap(true, Ordering::Relaxed) {
+    if ctx.format == crate::format::FormatProfile::Epoch1 && !NOTED.swap(true, Ordering::Relaxed)
+    {
         crate::util::log_warn(&format!(
             "column family {family:?}: table {} holds range tombstones an ondaDB release up to \
              0.20.x wrote in byte order; they are read in the family's order now. Compact the \

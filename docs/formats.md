@@ -731,10 +731,11 @@ was taken from the same list: the least `start` and greatest `end` in byte
 order.
 
 A reader MAY accept such a table, and ondaDB does, under exactly these
-conditions: the table is in the epoch-1 format with ondaDB bodies; its
-comparator is not byte order; the list is not well formed in the comparator's
-order; the same list **is** well formed in byte order. It then rebuilds the
-list instead of using it:
+conditions: ondaDB wrote the table (the epoch-1 format with ondaDB bodies, or
+the 0.9 format, whose reader applies the same rule on the way into the
+upgrade); its comparator is not byte order; the list is not well formed in
+the comparator's order; the same list **is** well formed in byte order. It
+then rebuilds the list instead of using it:
 
 1. Every sequence names one range delete, and a flush writes whole spans, so
    the fragments carrying a sequence are one run in which each `end` equals
@@ -746,8 +747,9 @@ list instead of using it:
 
 The rebuilt list replaces the stored one for every use, and the range summary
 is derived from it rather than read from the catalog. The file is not
-rewritten; a compaction writes the table in the comparator's order. Any list
-that fits none of this stays `Corruption`.
+rewritten; a compaction writes the table in the comparator's order, and so
+does the format upgrade of a 0.9 directory, which transcodes and verifies the
+rebuilt list. Any list that fits none of this stays `Corruption`.
 
 **Where fragments come from.** A flush emits its memtable's range tombstones
 fragmented over the whole keyspace — one L0 file, one owned interval — in the

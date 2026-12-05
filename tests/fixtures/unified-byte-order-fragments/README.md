@@ -1,6 +1,6 @@
 # Tables with range fragments cut in byte order
 
-Four ondaDB directories written by a release that had the bug they record:
+Five ondaDB directories written by releases that had the bug they record:
 the unified flush of ondaDB 0.9.0 to 0.20.x fragmented a family's range
 tombstones in byte order, whatever the family's comparator
 (`CHANGELOG.md`, the release after 0.20.1). `tests/unified_fragment_salvage.rs`
@@ -31,8 +31,22 @@ Each scenario ran in its own process, flushed, read every key back, and closed
 cleanly. `LOCK` was removed afterwards; nothing else was touched. `SHA256SUMS`
 pins every file (`shasum -a 256`, paths relative to this directory).
 
-All four are in the unified layout (`Options::unified_memtable`), with
-`CAP_RANGE_DELETES`, and hold one family `r`.
+These four are in the unified layout (`Options::unified_memtable`), with
+`CAP_RANGE_DELETES`, in the epoch-1 format, and hold one family `r`.
+
+The fifth, `onda09-two-families`, is a **0.9** directory: 0.9.x had the same
+flush. It was written by `generator-0.9.rs`, built in release mode from a
+clean export of the tag `v0.9.1` (`bf6678a`), the newest 0.9 release:
+
+```sh
+git archive v0.9.1 | tar -x -C /tmp/onda-0.9.1
+cp generator-0.9.rs /tmp/onda-0.9.1/tests/byte_order_fixtures.rs
+cd /tmp/onda-0.9.1
+BYTE_ORDER_FIXTURES=/tmp/out cargo test --release --test byte_order_fixtures -- --nocapture
+```
+
+Nothing in this crate encodes the 0.9 format; this directory is the output of
+0.9.1 itself.
 
 ## The directories, and what the old binary read from them
 
@@ -83,3 +97,27 @@ catalog's summary of `2.klog` starts at `B`; the fragments really start at
 - Should read: as above.
 - 7a4f6c5 read: A, d, Z, z, **and a = `v`** (not deleted: below the summary's
   lower edge, so `2.klog` was not asked); **Aa not found**.
+
+### `onda09-two-families` — a 0.9 directory with both shapes
+
+Unified layout, `CAP_RANGE_DELETES`, two families. The points of both are
+flushed first (`cf-i/2.klog`, `cf-c/1.klog`); then, in one memtable:
+
+- `i` (`int64`): `delete_range [1, 300)`, `delete_range [-300, -1)`, a put of
+  -2 = `back`;
+- `c` (`case_insensitive`), over the keys Aa Ab Ba bb Ca cb Da Za zb:
+  `delete_range [a, c)`, a put of Aa = `again`, `delete_range [B, d)`;
+
+and a second flush (`cf-i/4.klog`, `cf-c/3.klog`): `i`'s list is unsorted in
+its order, `c`'s starts with the inverted `[B, a)`. The keys of `c` differ in
+more than letter case because 0.9.x called keys that differ only in case
+equal, a separate defect (fixed in 0.10.1) this fixture stays clear of.
+
+- Should read, `i`: -2 = `back`, -1, 0, 300; deleted: -300, 1, 2.
+  0.9.1 read: `corruption` for -2 and -1; **-300, 1 and 2 as their values**
+  (the catalog's summary of `4.klog` is "from 1 to -1", so it was not asked).
+- Should read, `c`: Aa = `again`, Da, Za, zb; deleted: Ab, Ba, bb, Ca, cb.
+  0.9.1 read: the same, except **Aa not found**.
+
+A release without the rebuild cannot upgrade this directory: the transcode of
+`cf-i/4.klog` ends in the `Corruption` above.

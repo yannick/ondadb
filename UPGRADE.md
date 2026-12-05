@@ -261,14 +261,19 @@ old version last touched it:
    loads one it prints one line on stderr. Run `DB::compact` on the family to
    rewrite its tables in the family's order.
 
-Three limits:
+Two limits:
 
 - Keys the old version wrongly deleted are back only if their versions are
   still on disk. A compaction by the old version may have dropped them.
 - A table of the second kind that the old version already compacted cannot
   be told from a correct one any more.
-- A **0.9 directory** holding such a table is refused by the format upgrade
-  with `Corruption`. Upgrade it with 0.20.1, then open it with this release.
+
+A **0.9 directory** is covered by all of this: 0.9.x had the same flush. Its
+WAL is replayed correctly when it is upgraded, and tables of the third kind
+are read as the deletes meant, by a read-only open of the 0.9 directory and by
+the upgrade, which writes them into the new directory in the family's order
+(before this release the upgrade failed on a family whose reads failed with
+`Corruption`). Nothing to compact afterwards.
 
 Nothing on disk changes format. An older release reads every table this
 release writes and keeps refusing or misreading the ones it wrote itself; going
