@@ -242,6 +242,16 @@
   directory holding such a table is refused by the format upgrade; upgrade it
   with 0.20.1 first, then open it with this release.
 
+- **A flush that panicked hung `DB::close`.** A panic in a flush worker (a
+  comparator of the caller's, a failed assertion) unwound out of the worker
+  with the job's bookkeeping undone: `DB::close` and `flush_memtable` waited
+  for a flush count nothing would lower, and a later drop of the family
+  waited for a flush claim nobody held. The worker now catches the panic and
+  treats it as a failed flush: the database fail-stops with the panic's
+  message, the calls return, the sealed memtable stays readable and its WAL
+  stays for the next open. Found through the entry above, where a debug
+  build's assertion fired in the flush thread.
+
 - **A table published across the enabling of `CAP_PERIODIC_AGE` had no age.**
   Enabling the capability stamps every table in the level set. A flush, an
   ingestion or a compaction that was writing at that moment had built its

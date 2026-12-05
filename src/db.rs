@@ -4794,13 +4794,32 @@ fn flush_per_cf(db: &Arc<DbInner>, cf: Arc<ColumnFamily>, imm: Arc<ImmMemtable>)
     // A family being dropped is not flushed: its memtable is discarded with it.
     // The claim is held until the edit is appended, so a drop waits for this
     // flush rather than removing the directory under it (`begin_retire`).
-    if !cf.begin_flush() {
+    let Some(_claim) = FlushClaim::take(&cf) else {
         return;
-    }
+    };
     #[cfg(debug_assertions)]
     cf_park::park_if_armed(&cf, cf_park::Point::FlushBeforeWrite);
     flush_per_cf_claimed(db, &cf, imm);
-    cf.end_flush();
+}
+
+/// A family's flush claim ([`ColumnFamily::begin_flush`]), released on drop.
+///
+/// On drop rather than by a call at the end of the flush, because a flush can
+/// end by unwinding (see `flush_worker`), and a claim that outlived its job
+/// would park every later drop or clear of the family in `begin_retire`.
+struct FlushClaim(Arc<ColumnFamily>);
+
+impl FlushClaim {
+    /// `None` when the family is being dropped or cleared: it is not flushed.
+    fn take(cf: &Arc<ColumnFamily>) -> Option<FlushClaim> {
+        cf.begin_flush().then(|| FlushClaim(cf.clone()))
+    }
+}
+
+impl Drop for FlushClaim {
+    fn drop(&mut self) {
+        self.0.end_flush();
+    }
 }
 
 fn flush_per_cf_claimed(db: &Arc<DbInner>, cf: &Arc<ColumnFamily>, imm: Arc<ImmMemtable>) {
@@ -4887,7 +4906,7 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
     // Families whose flush claim this job holds, released only after the edit:
     // a drop waits for them instead of removing a directory a slice is being
     // written into, or appending its `DropCF` ahead of this `AddTable`.
-    let mut claimed: Vec<Arc<ColumnFamily>> = Vec::new();
+    let mut claimed: Vec<FlushClaim> = Vec::new();
     // Range tombstones are split by the same cf-id prefix the point entries
     // carry. A family that has spans but no point entry in this memtable still
     // gets a table: `slices` is the union of both splits.
@@ -4905,10 +4924,10 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
         };
         // A family being dropped (or cleared) loses its slice, as a family
         // that is already gone does above.
-        if !cf.begin_flush() {
+        let Some(claim) = FlushClaim::take(&cf) else {
             continue;
-        }
-        claimed.push(cf.clone());
+        };
+        claimed.push(claim);
         #[cfg(debug_assertions)]
         cf_park::park_if_armed(&cf, cf_park::Point::FlushBeforeWrite);
         let frags = ranges
@@ -4997,32 +5016,60 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
             schedule_compaction_after_flush(db, cf);
         }
     }
-    for cf in &claimed {
-        cf.end_flush();
-    }
+    drop(claimed);
     if let Some(unified) = &db.unified {
         unified.remove_imm(&imm);
     }
 }
 
 fn process_flush_job(db: &Arc<DbInner>, job: FlushJob) {
-    match job {
-        // A flush that returns without having published says so in the
-        // memtable's slot (a no-op after `published`): a checkpoint waiting
-        // for this memtable fails instead of copying a catalog without it.
-        FlushJob::PerCf { cf, imm } => {
-            let flushed = imm.flushed.clone();
-            flush_per_cf(db, cf.clone(), imm);
-            flushed.abandoned();
-            cf.pending_flushes.fetch_sub(1, Ordering::SeqCst);
-        }
-        FlushJob::Unified { imm } => {
-            let flushed = imm.flushed.clone();
-            flush_unified(db, imm);
-            flushed.abandoned();
+    // The job is counted out however it ends. `DB::close` and
+    // `flush_memtable` wait for these counters to reach zero and nothing
+    // else would ever lower them for a job that unwound.
+    struct Counted<'a> {
+        db: &'a DbInner,
+        cf: Option<Arc<ColumnFamily>>,
+    }
+    impl Drop for Counted<'_> {
+        fn drop(&mut self) {
+            if let Some(cf) = &self.cf {
+                cf.pending_flushes.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.db.pending_flush.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    db.pending_flush.fetch_sub(1, Ordering::SeqCst);
+    let mut counted = Counted { db, cf: None };
+    // A flush that ends without having published says so in the memtable's
+    // slot (a no-op after `published`): a checkpoint waiting for this
+    // memtable fails instead of copying a catalog without it. A guard, like
+    // the counts, so a flush that panics says so too — and the checkpoint
+    // does not wait on it for ever.
+    struct Abandon(Arc<crate::column_family::FlushSlot>);
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            self.0.abandoned();
+        }
+    }
+    match job {
+        FlushJob::PerCf { cf, imm } => {
+            let _slot = Abandon(imm.flushed.clone());
+            counted.cf = Some(cf.clone());
+            flush_per_cf(db, cf, imm);
+        }
+        FlushJob::Unified { imm } => {
+            let _slot = Abandon(imm.flushed.clone());
+            flush_unified(db, imm);
+        }
+    }
+}
+
+/// What a caught panic said, for the fail-stop reason.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 fn flush_worker(db: Arc<DbInner>, rx: Receiver<FlushJob>, stop: Arc<AtomicBool>) {
@@ -5030,7 +5077,22 @@ fn flush_worker(db: Arc<DbInner>, rx: Receiver<FlushJob>, stop: Arc<AtomicBool>)
     crate::ioctrl::set_class(crate::ioctrl::IoClass::Flush);
     loop {
         match rx.recv_timeout(WORKER_TICK) {
-            Ok(job) => process_flush_job(&db, job),
+            Ok(job) => {
+                // A flush that panics — a user comparator, a failed assertion,
+                // a bug — is a flush that failed, and is treated as one: the
+                // database fail-stops, the sealed memtable stays queued and
+                // readable, its WAL stays on disk for the next open. Left to
+                // unwind, the panic took the worker with it and the job's
+                // count with the worker, and `DB::close` waited for that
+                // count for ever.
+                let run = std::panic::AssertUnwindSafe(|| process_flush_job(&db, job));
+                if let Err(payload) = std::panic::catch_unwind(run) {
+                    db.fail_stop(format!(
+                        "background flush panicked: {}",
+                        panic_message(payload.as_ref())
+                    ));
+                }
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::SeqCst) {
                     break;

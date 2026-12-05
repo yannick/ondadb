@@ -1203,6 +1203,17 @@ reads left a snapshot older than the log's base, which it reports as
 `Corruption`.
 
 Tests: `tests/checkpoint_cut.rs`.
+**A flush that panics is a flush that failed.** `flush_worker` runs each job
+under `catch_unwind` and fail-stops the database with the panic's message. A
+flush can panic through code that is not the engine's (a registered
+comparator) as well as through an assertion, and unwinding out of the worker
+used to strand three pieces of bookkeeping, each with a waiter: the pending
+flush counts `DB::close` and `flush_memtable` poll (both hung), the family's
+flush claim `begin_retire` waits for, and the seal-order turn of every later
+memtable. The counts and the claims are now released by guards
+(`process_flush_job`'s `Counted`, `FlushClaim`), and the fail-stop releases the
+turn. The sealed memtable stays in the queue, readable, and its WAL stays on
+disk: the next open replays it.
 
 Unified rotation uses the same `rot → state` lock order. Writers additionally
 wait while the sealed unified queue is at
