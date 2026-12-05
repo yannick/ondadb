@@ -1832,7 +1832,7 @@ fn prefixed(id: u64, key: &[u8]) -> Vec<u8> {
 /// Append `frames` to a fresh unified generation above every one on disk, as
 /// another engine sharing the directory would have left them. The database
 /// must not be open.
-fn append_unified_generation(path: &str, frames: impl FnOnce(&Wal)) {
+fn append_unified_generation(path: &str, frames: impl FnOnce(&Wal)) -> std::path::PathBuf {
     let newest = std::fs::read_dir(path)
         .unwrap()
         .flatten()
@@ -1845,8 +1845,9 @@ fn append_unified_generation(path: &str, frames: impl FnOnce(&Wal)) {
         .expect("a crashed database keeps a unified generation");
     let floor = ondadb::manifest_edit::recover_catalog(path).unwrap().wal_floor;
     let generation = (newest + 1).max(floor);
+    let segment = std::path::Path::new(path).join(format!("unified-wal-{generation}.log"));
     let wal = Wal::open(
-        std::path::Path::new(path).join(format!("unified-wal-{generation}.log")),
+        &segment,
         ondadb::config::SyncMode::Full,
         Duration::ZERO,
         SegmentId::unified(generation),
@@ -1854,6 +1855,36 @@ fn append_unified_generation(path: &str, frames: impl FnOnce(&Wal)) {
     .unwrap();
     frames(&wal);
     wal.close().unwrap();
+    segment
+}
+
+/// One envelope record, field by field (`docs/formats.md` § Extended records):
+/// kind, modifiers, the two slot lengths and the sequence as uvarints, then
+/// the slots. For the frames no writer of this crate will produce.
+fn raw_record(kind: u64, a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut r = Vec::new();
+    for field in [kind, 0, a.len() as u64, b.len() as u64, 0] {
+        ondadb::encoding::append_uvarint(&mut r, field);
+    }
+    r.extend_from_slice(a);
+    r.extend_from_slice(b);
+    r
+}
+
+/// Append one schema-2 envelope frame of `records` to the segment at
+/// `segment`, CRC and all: bytes as another writer could have left them.
+fn append_raw_unified_frame(segment: &std::path::Path, records: &[Vec<u8>]) {
+    let mut payload = vec![0xff];
+    ondadb::encoding::append_uvarint(&mut payload, ENVELOPE_SCHEMA_UNIFIED);
+    ondadb::encoding::append_uvarint(&mut payload, records.len() as u64);
+    for r in records {
+        payload.extend_from_slice(r);
+    }
+    let mut bytes = std::fs::read(segment).unwrap();
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&ondadb::encoding::checksum(&payload).to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    std::fs::write(segment, bytes).unwrap();
 }
 
 /// A put, as one record of a prepare frame (sequence 0: the sentinel).
@@ -2223,4 +2254,64 @@ fn a_prepare_keeps_range_deletes_sharing_a_start_beside_a_merge() {
     assert_eq!(db.visible_seq_for_tests(), first + 2);
     assert_eq!(family(&db, &cf, &keys), rows(&[("zz", "old|op")]));
     db.close().unwrap();
+}
+
+/// Every record of a unified prepare frame names its family in its key's
+/// 8-byte prefix. A point record without one cannot be installed, and it must
+/// not be skipped either: the decision counts its block over every record of
+/// the frame, so a dropped record shifts the sequence of each one after it —
+/// the live `commit_prepared` counted over the kept records while replay
+/// counted over the frame, and a range delete behind the gap landed outside
+/// the decided block. No writer produces such a frame; it is `Corruption`,
+/// as wavesdb's decoder has it.
+#[test]
+fn a_prepare_record_without_a_family_prefix_is_corruption() {
+    for decided in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let (cf_id, first) = {
+            let db = open_ranged_2pc(&path);
+            let cf = db.create_column_family("a", ColumnFamilyConfig::default()).unwrap();
+            db.put(&cf, b"k3", b"old", Duration::ZERO).unwrap();
+            db.enable_format_capabilities(CAP_PREPARED_RANGE_DELETES).unwrap();
+            db.sync_wal().unwrap();
+            let at = (cf.id(), db.visible_seq_for_tests() + 1);
+            crash(db);
+            at
+        };
+        // The writer refuses the record too, so the frame is spelled out.
+        let segment = append_unified_generation(&path, |wal| {
+            let err = wal
+                .append_prepare(ENVELOPE_SCHEMA_UNIFIED, &[0xc1; 16], &[cf_id], &[frame_put(b"short!!", b"lost")])
+                .expect_err("no writer produces it");
+            assert_eq!(err.kind(), "invalid_args", "{err}");
+        });
+        let (start, end) = (prefixed(cf_id, b"k0"), prefixed(cf_id, b"k8"));
+        append_raw_unified_frame(
+            &segment,
+            &[
+                raw_record(16, &[0xc1; 16], &cf_id.to_le_bytes()),
+                // Seven bytes: one short of a prefix.
+                raw_record(KIND_PUT, b"short!!", b"lost"),
+                raw_record(KIND_RANGE_DELETE, &start, &end),
+                raw_record(KIND_PUT, &prefixed(cf_id, b"k9"), b"v"),
+            ],
+        );
+        if decided {
+            let mut commit = first.to_le_bytes().to_vec();
+            commit.extend_from_slice(&3u64.to_le_bytes());
+            append_raw_unified_frame(&segment, &[raw_record(17, &[0xc1; 16], &commit)]);
+        }
+        for read_only in [true, false] {
+            let mut opts = Options::new(&path);
+            opts.unified_memtable = true;
+            opts.merge_fns = vec![Arc::new(Concat)];
+            opts.read_only = read_only;
+            let err = DB::open(opts)
+                .err()
+                .unwrap_or_else(|| panic!("decided={decided}, read_only={read_only}: the frame was accepted"));
+            assert_eq!(err.kind(), "corruption", "decided={decided}, read_only={read_only}: {err}");
+            assert!(err.to_string().contains("family prefix"), "{err}");
+        }
+    }
 }

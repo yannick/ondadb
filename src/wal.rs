@@ -769,6 +769,12 @@ fn encode_prepare_frame(
                 seq: 0,
             }));
         } else if crate::format::is_point_kind(r.kind) || r.kind == crate::format::KIND_MERGE {
+            if schema == ENVELOPE_SCHEMA_UNIFIED && r.key.len() < 8 {
+                return Err(OndaError::InvalidArgs(format!(
+                    "a prepared record's key carries its family's 8-byte prefix; this one is {} bytes",
+                    r.key.len()
+                )));
+            }
             frame.push(EnvelopeRecord::Point(RecordRef { seq: 0, ..*r }));
         } else {
             return Err(OndaError::InvalidArgs(format!(
@@ -877,6 +883,14 @@ fn decode_control_frame(
                     return Err(corrupt(
                         "prepare holds a record that is neither a point write nor a range delete",
                     ));
+                } else if schema == ENVELOPE_SCHEMA_UNIFIED && r.a.len() < 8 {
+                    // A record recovery cannot route must not be skipped: the
+                    // decision counts its block over every record of the
+                    // frame, so a dropped one shifts each record after it.
+                    return Err(corrupt(&format!(
+                        "prepared record key of {} bytes has no family prefix",
+                        r.a.len()
+                    )));
                 }
                 records.push(raw_to_point(r));
             }
@@ -3555,6 +3569,33 @@ mod tests {
             let _ = decode_envelope_caps(&case, 0);
         }
     }
+    /// A unified prepare frame's records all sit behind a family prefix; a
+    /// point record whose key is shorter than the prefix is bytes no writer
+    /// produces. Accepted, recovery had to skip it, and a skipped record
+    /// shifts the sequence of every record after it in the decided block.
+    #[test]
+    fn prepare_point_record_without_a_family_prefix_is_corruption() {
+        let head = control_body(crate::format::KIND_PREPARE, 0, &TXN_ID, &7u64.to_le_bytes(), 0);
+        for kind in [
+            crate::format::KIND_PUT,
+            crate::format::KIND_DELETE,
+            crate::format::KIND_SINGLE_DELETE,
+            crate::format::KIND_MERGE,
+        ] {
+            for key in [&b""[..], b"k", b"1234567"] {
+                let mut body = head.clone();
+                body.extend_from_slice(&control_body(kind, 0, key, b"v", 0));
+                let err = decode_envelope_any(&control_payload(2, &body))
+                    .expect_err("a prepared record with no family prefix");
+                assert_eq!(err.kind(), "corruption", "kind {kind}, key {key:?}: {err}");
+            }
+            // Exactly the prefix is a family's empty key, which a point write
+            // may have.
+            let mut body = head.clone();
+            body.extend_from_slice(&control_body(kind, 0, &7u64.to_be_bytes(), b"v", 0));
+            decode_envelope_any(&control_payload(2, &body)).expect("an empty user key");
+        }
+    }
     /// A control frame's record count comes straight from the frame, and the
     /// frame's CRC proves only that the bytes are the ones written. A count
     /// the payload cannot hold is `Corruption` before anything is sized from
@@ -4263,8 +4304,9 @@ mod tests {
         // An fsync covers only what the OS has: sync must flush first.
         wal.sync().unwrap();
         assert!(len_of(&stripe) > SEGMENT_HEADER_LEN as u64);
-        // A 2PC prepare frame is synced on the same handle by its caller.
-        let p = rec("p", "x", 9);
+        // A 2PC prepare frame is synced on the same handle by its caller. Its
+        // key sits behind a family prefix, as every prepared record's must.
+        let p = rec("\0\0\0\0\0\0\0\x01p", "x", 9);
         wal.append_prepare(ENVELOPE_SCHEMA_UNIFIED, &[7; 16], &[1], &[p.as_ref()])
             .unwrap();
         let before = len_of(&stripe);

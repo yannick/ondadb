@@ -129,6 +129,13 @@
     without the bit is `Corruption`, as is one with a modifier, an empty bound,
     or bounds behind different family prefixes. A wavesdb-native catalog
     (`CAP_WAVES08_BODIES`) carrying bit 12 is `UnsupportedFormat`.
+    A prepare frame holding a *point* record whose key is shorter than the
+    family prefix is `Corruption` as well, where recovery used to skip the
+    record: the decision counts its block over every record of the frame, so
+    a skipped one shifted the sequence of each record after it — in the live
+    `commit_prepared` and not in replay. No writer produces such a frame
+    (`Wal::append_prepare` now refuses it with `InvalidArgs`), and wavesdb
+    reads it the same way.
   - Unchanged: a range delete and a point write it covers in one transaction
     are still refused together (`InvalidArgs`), at `prepare` as at `commit`.
     The frame itself may order them — the other engine may write that — and

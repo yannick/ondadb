@@ -384,6 +384,10 @@ violation of invariant 5.
 - a kind-5 record in a prepare frame has no modifier, and each bound is the
   8-byte cf-id prefix followed by at least one byte, the same prefix on both —
   anything else is `Corruption`, as is one under schema 1;
+- every other record of a schema-2 prepare frame has a key of at least the
+  8-byte cf-id prefix (exactly the prefix is a family's empty key) — a shorter
+  one is `Corruption`, never skipped: the decision counts its block over every
+  record of the frame, so a dropped record would shift each one after it;
 - a frame whose first record is kind 17 or 18 has `count == 1` and `seq == 0`,
   and its `b` slot is exactly 16 bytes (17) or empty (18);
 - a control kind appearing anywhere but as a frame's **first** record is

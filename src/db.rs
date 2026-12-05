@@ -1265,7 +1265,7 @@ impl DbInner {
                     // Registered — keys and the spans of its range deletes —
                     // before the open returns, so the first write after it
                     // meets the reservation exactly as it would have.
-                    let entry = recovered_entry(&p, now);
+                    let entry = recovered_entry(&p, now)?;
                     let mut reg = self.prepared.lock();
                     reg.register_recovered(entry, cmp_of);
                     if reg.over_capacity() {
@@ -1302,30 +1302,28 @@ impl DbInner {
         };
         // Recovered keys are still cf-id prefixed, exactly as the frame carried
         // them; `apply_memtable_only` re-prefixes, so strip once here. A range
-        // delete's end bound carries the same prefix (the decoder checked it)
-        // and is stripped with it. The ordinal is the record's index in the
-        // FRAME, taken before the filter: the decision counted its block over
-        // every record, so one that cannot be installed must not shift the
-        // sequences of those after it.
-        let items: Vec<(u64, crate::wal::RecordRef<'_>)> = p
+        // delete's end bound carries the same prefix and is stripped with it.
+        // The ordinal is the record's index in the FRAME, and every record is
+        // installed or the open fails (`recovered_record`): the decision
+        // counted its block over all of them.
+        let items = p
             .records
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.key.len() >= 8)
             .map(|(ordinal, r)| {
-                let cf_id = u64::from_be_bytes(r.key[..8].try_into().unwrap());
-                (
+                let (cf_id, key, value) = recovered_record(r)?;
+                Ok((
                     cf_id,
                     crate::wal::RecordRef {
-                        key: &r.key[8..],
-                        value: recovered_value(r),
+                        key,
+                        value,
                         seq: ordinal as u64,
                         ttl: r.ttl,
                         kind: r.kind,
                     },
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<Vec<(u64, crate::wal::RecordRef<'_>)>>>()?;
         if items.is_empty() {
             return Ok(());
         }
@@ -2975,19 +2973,35 @@ fn run_prepared_hooks(
     }
 }
 
-/// The value slot of a recovered prepare record as the registry and the apply
-/// path hold it: a range delete's exclusive end bound with its cf-id prefix
-/// stripped — the frame spells it behind the start's prefix, and everything
-/// past the WAL holds user keys — and any other record's value as it is.
+/// One record of a recovered prepare frame as everything past the WAL holds
+/// it: its family, its user key, and its value slot — a range delete's
+/// exclusive end bound with the cf-id prefix stripped (the frame spells it
+/// behind the start's prefix), any other record's value as it is.
 ///
-/// The decoder guarantees the prefix (`wal::check_prepared_range`); the length
-/// test keeps this total rather than trusting that at a distance.
-fn recovered_value(r: &crate::wal::Record) -> &[u8] {
-    if r.kind == crate::format::KIND_RANGE_DELETE && r.value.len() >= 8 {
-        &r.value[8..]
+/// **Total, or an error.** The decoder guarantees both prefixes
+/// (`wal::decode_control_frame`), and a record that lacks one is refused here
+/// again rather than skipped: the decision counts its block over every record
+/// of the frame, so skipping one would shift the sequence of each record
+/// after it — in one installer and not the other, when only one of them
+/// counted over the kept records.
+fn recovered_record(r: &crate::wal::Record) -> Result<(u64, &[u8], &[u8])> {
+    let unprefixed = |what: &str, len: usize| {
+        OndaError::Corruption(format!(
+            "wal: a prepared record's {what} of {len} bytes has no family prefix"
+        ))
+    };
+    let Some((prefix, user_key)) = r.key.split_first_chunk::<8>() else {
+        return Err(unprefixed("key", r.key.len()));
+    };
+    let value = if r.kind == crate::format::KIND_RANGE_DELETE {
+        match r.value.split_first_chunk::<8>() {
+            Some((end_prefix, end)) if end_prefix == prefix => end,
+            _ => return Err(unprefixed("range end", r.value.len())),
+        }
     } else {
-        &r.value
-    }
+        &r.value[..]
+    };
+    Ok((u64::from_be_bytes(*prefix), user_key, value))
 }
 
 /// Rebuild a registry entry from a recovered prepare frame.
@@ -2998,28 +3012,26 @@ fn recovered_value(r: &crate::wal::Record) -> &[u8] {
 fn recovered_entry(
     p: &crate::prepared::RecoveredPrepare,
     now: i64,
-) -> crate::prepared::PreparedEntry {
+) -> Result<crate::prepared::PreparedEntry> {
     let mut buf = Vec::new();
     let mut writes = Vec::with_capacity(p.records.len());
+    // One write per record, in the frame's order: `commit_prepared` installs
+    // write `i` at the decision's first sequence `+ i`.
     for r in &p.records {
-        if r.key.len() < 8 {
-            continue; // a schema-2 key always carries the 8-byte cf id
-        }
-        let cf_id = u64::from_be_bytes(r.key[..8].try_into().unwrap());
+        let (cf_id, key, value) = recovered_record(r)?;
         let koff = buf.len();
-        buf.extend_from_slice(&r.key[8..]);
-        let value = recovered_value(r);
+        buf.extend_from_slice(key);
         let voff = buf.len();
         buf.extend_from_slice(value);
         writes.push(crate::prepared::PreparedWrite {
             cf_id,
-            key: (koff, r.key.len() - 8),
+            key: (koff, key.len()),
             value: (voff, value.len()),
             ttl: r.ttl,
             kind: r.kind,
         });
     }
-    crate::prepared::PreparedEntry {
+    Ok(crate::prepared::PreparedEntry {
         id: p.id,
         cf_ids: p.cf_ids.clone(),
         bytes: prepared_bytes(buf.len(), writes.len()),
@@ -3031,7 +3043,7 @@ fn recovered_entry(
         // across restarts when it cannot be.
         prepared_at: now,
         prepare_gen: p.gen,
-    }
+    })
 }
 
 /// Bytes one prepare charges against `max_prepared_bytes`: its arena plus
