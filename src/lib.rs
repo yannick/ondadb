@@ -104,6 +104,7 @@ pub mod storage;
 pub mod storage_s3;
 pub mod table_cache;
 pub mod tailing;
+pub mod tuning;
 pub mod txn;
 pub(crate) mod txn_lock;
 pub mod unified;
@@ -133,6 +134,7 @@ pub use error::{OndaError, Result};
 pub use ingest::Ingestion;
 pub use iterator::Iterator;
 pub use maintenance::{CfStats, DbStats};
+pub use tuning::ColumnFamilyTuning;
 pub use parts::{
     DetachedPart, MovePhase, MovePhaseEvent, MovePhaseObserver, PartManifest, PartTable,
     PartitionInfo,

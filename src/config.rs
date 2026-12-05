@@ -1795,14 +1795,21 @@ pub(crate) fn tier_for_key<'a>(rules: &'a [TierRule], user_key: &[u8]) -> Option
         .max_by_key(|r| r.prefix.len())
 }
 
+/// The codec for a table written into `level`: `per_level[min(level, len-1)]`,
+/// or `uniform` when `per_level` is empty. One rule for the config and for a
+/// family's live tuning (`crate::tuning::LiveTuning`).
+pub(crate) fn level_compression(uniform: Compression, per_level: &[Compression], level: u32) -> Compression {
+    match per_level {
+        [] => uniform,
+        v => v[(level as usize).min(v.len() - 1)],
+    }
+}
+
 impl ColumnFamilyConfig {
     /// Compression algorithm for SSTables written at `level` (see
     /// `compression_per_level`).
     pub fn compression_for_level(&self, level: u32) -> Compression {
-        match self.compression_per_level.as_slice() {
-            [] => self.compression,
-            v => v[(level as usize).min(v.len() - 1)],
-        }
+        level_compression(self.compression, &self.compression_per_level, level)
     }
 
     /// Bloom false-positive rate for a table written into `level`, or `None`

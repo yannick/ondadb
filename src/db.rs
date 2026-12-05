@@ -392,9 +392,11 @@ pub struct DbInner {
     ///
     /// Cached as one atomic so the compaction worker's default path is a single
     /// relaxed load per tick rather than a lock on the CF map: a database that
-    /// never sets the option must gain no per-tick work at all. Per-CF configs
-    /// are immutable once opened, so this only ever moves when a family is
-    /// created or opened.
+    /// never sets the option must gain no per-tick work at all. Creating or
+    /// opening a family can only lower it ([`note_periodic_cf`](Self::note_periodic_cf));
+    /// [`DB::alter_column_family`] recomputes it from every live family
+    /// ([`recompute_periodic_check`](Self::recompute_periodic_check)), so a
+    /// lengthened or disabled interval raises it again.
     pub(crate) periodic_check: AtomicU64,
 
     /// Admission for the **extra** threads a compaction job spawns to run its
@@ -1931,12 +1933,46 @@ impl DbInner {
     /// every site that registers a column family, so a family created after
     /// open starts the scan just as one recovered at open does.
     pub(crate) fn note_periodic_cf(&self, cf: &ColumnFamily) {
-        let interval = cf.opts.periodic_compaction_interval;
+        let interval = cf.tuning().periodic_compaction_interval;
         if interval.is_zero() {
             return;
         }
         let check = periodic_check_interval(interval).as_nanos() as u64;
         self.periodic_check.fetch_min(check, Ordering::Relaxed);
+    }
+
+    /// Recompute [`periodic_check`](Self::periodic_check) from every live
+    /// family's interval: the minimum derived cadence, or
+    /// [`PERIODIC_DISABLED`] when no family enables the feature.
+    ///
+    /// Caller holds `cf_lifecycle_mu`. That is what makes the plain store
+    /// safe against [`note_periodic_cf`](Self::note_periodic_cf): every path
+    /// that registers a family after open (create, clear, copy) runs under the
+    /// same lock, so no family can be added between the walk and the store.
+    ///
+    /// No wake-up is needed after a shortening: the worker reloads the cadence
+    /// on every iteration, and an idle worker iterates every `WORKER_TICK`
+    /// (50 ms), below the 1 s floor `periodic_check_interval` clamps to.
+    pub(crate) fn recompute_periodic_check(&self) {
+        let check = self
+            .cfs
+            .read()
+            .values()
+            .map(|cf| cf.tuning().periodic_compaction_interval)
+            .filter(|interval| !interval.is_zero())
+            .map(|interval| periodic_check_interval(interval).as_nanos() as u64)
+            .min()
+            .unwrap_or(PERIODIC_DISABLED);
+        self.periodic_check.store(check, Ordering::Relaxed);
+    }
+
+    /// Whether `cf` is the registered instance of its name (not dropped, not
+    /// replaced by a clear).
+    pub(crate) fn is_registered(&self, cf: &Arc<ColumnFamily>) -> bool {
+        self.cfs
+            .read()
+            .get(cf.name())
+            .is_some_and(|current| Arc::ptr_eq(current, cf))
     }
 
     /// One pass of the periodic scan: enqueue every column family holding a
@@ -1958,7 +1994,7 @@ impl DbInner {
         let cfs: Vec<Arc<ColumnFamily>> = self.cfs.read().values().cloned().collect();
         let mut queued = 0usize;
         for cf in &cfs {
-            if cf.opts.periodic_compaction_interval.is_zero()
+            if cf.tuning().periodic_compaction_interval.is_zero()
                 || cf.opts.compaction_style == crate::config::CompactionStyle::Fifo
             {
                 continue;
@@ -3744,6 +3780,145 @@ impl DB {
     pub fn column_family_config(&self, name: &str) -> Result<crate::config::ColumnFamilyConfig> {
         let cf = self.get_column_family(name).ok_or(OndaError::NotFound)?;
         Ok(cf.config())
+    }
+
+    /// Change the alterable options of a live column family, durably, and
+    /// return its resulting effective config.
+    ///
+    /// The fields of [`ColumnFamilyTuning`](crate::ColumnFamilyTuning) that
+    /// are `Some` are overlaid on the family's effective config and the
+    /// result is validated as a whole ([`ColumnFamilyConfig::validate`]);
+    /// then one `SetCfConfig` catalog edit carries it, and only once that edit
+    /// is durable do readers of the options see the new values. All fields of
+    /// one call land together or not at all. Options that define the meaning
+    /// of existing data (comparator, merge operator, partition scheme,
+    /// compaction style, `klog_value_threshold`, `use_btree`, ...) are not
+    /// alterable, and nothing already on disk is rewritten: write-side options
+    /// apply to tables written after the call (force a rewrite with
+    /// [`compact_range`](Self::compact_range) if one is wanted). A job already
+    /// running — a compaction, a flush, an ingestion's writer — finishes on
+    /// the values it read when it started. No new format capability is
+    /// involved: every option already has its config tag.
+    ///
+    /// **Idempotent:** a call that changes nothing (every field `None` or
+    /// equal to the current value) writes nothing and returns `Ok`, so it is
+    /// cheap to reconcile on every open — see
+    /// [`ColumnFamilyTuning::diff`](crate::ColumnFamilyTuning::diff).
+    ///
+    /// Side effects after the edit is durable:
+    ///
+    /// * the periodic scan cadence is recomputed over every live family, so a
+    ///   shortened interval is scanned for at its new cadence and a lengthened
+    ///   or disabled one stops costing scans;
+    /// * a change to the periodic interval or the tombstone-density options
+    ///   enqueues the family for compaction once, so the picker re-evaluates
+    ///   an idle family under the new settings instead of at its next write;
+    /// * raising or disabling the hard pending-compaction limit wakes writers
+    ///   parked on the old ceiling;
+    /// * a changed `max_cached_vlog_value_bytes` drops the family's readers
+    ///   from the table cache, so the next read opens them with the new limit.
+    ///   A reader an in-flight read or an open iterator already holds keeps
+    ///   the old limit until it is released; it is never invalidated.
+    ///
+    /// `periodic_compaction_interval` is persisted without
+    /// [`CAP_PERIODIC_AGE`](crate::format::CAP_PERIODIC_AGE) but stays inert
+    /// until that capability is enabled. Turning `enable_prefix_delta_keys`
+    /// on requires [`CAPS_PREFIX_DELTA_WRITE`](crate::format::CAPS_PREFIX_DELTA_WRITE)
+    /// to be held already; the call never enables a capability.
+    ///
+    /// Allowed in managed sequence mode: it writes no data and allocates no
+    /// sequence.
+    ///
+    /// Errors: [`ReadOnly`](OndaError::ReadOnly) on a read-only handle
+    /// (including any legacy or wavesdb directory, which only opens
+    /// read-only), [`Poisoned`](OndaError::Poisoned) on a fail-stopped
+    /// database, [`NotFound`](OndaError::NotFound) when `cf` has been dropped
+    /// or cleared (a handle to the old family), and
+    /// [`InvalidArgs`](OndaError::InvalidArgs) when the resulting config fails
+    /// validation or prefix-delta is turned on without its capability. A
+    /// failure to make the edit durable fail-stops the database, as every
+    /// catalog failure does, and leaves the old config in memory and on disk.
+    pub fn alter_column_family(
+        &self,
+        cf: &Arc<ColumnFamily>,
+        tuning: crate::tuning::ColumnFamilyTuning,
+    ) -> Result<crate::config::ColumnFamilyConfig> {
+        use crate::tuning::LiveTuning;
+        if self.inner.opts.read_only {
+            return Err(OndaError::ReadOnly("database is read-only".into()));
+        }
+        self.inner.poison.check()?;
+        // Plan and publish under one hold, as the partition-rule calls do: a
+        // racing alter (or rule change) then builds its candidate from this
+        // one's result instead of from the config before it, and a drop or
+        // clear cannot unregister the family in between. Taken first, before
+        // `enable_mu` → `commit_mu` → `manifest_mu` (the transaction's).
+        let _lifecycle = self.inner.cf_lifecycle_mu.lock();
+        if !self.inner.is_registered(cf) {
+            return Err(OndaError::NotFound);
+        }
+        let candidate = cf.plan_tuning(&tuning)?;
+        let old = cf.tuning();
+        let new = LiveTuning::of(&candidate);
+        if new == *old {
+            return Ok(candidate);
+        }
+        if new.enable_prefix_delta_keys
+            && !old.enable_prefix_delta_keys
+            && self.inner.caps() & crate::format::CAPS_PREFIX_DELTA_WRITE
+                != crate::format::CAPS_PREFIX_DELTA_WRITE
+        {
+            return Err(OndaError::InvalidArgs(
+                "enable_prefix_delta_keys needs CAPS_PREFIX_DELTA_WRITE \
+                 (DB::enable_format_capabilities) before it can be turned on"
+                    .into(),
+            ));
+        }
+        let edit = VersionEdit::new(vec![crate::manifest_edit::Op::SetCfConfig {
+            name: cf.name().to_string(),
+            config: candidate.encode(),
+        }]);
+        // The rollback runs only on the pre-2.2 path (no edit log), which
+        // publishes before its snapshot rewrite: a failed rewrite puts the old
+        // values back. With the log, a failed append publishes nothing.
+        let replaced: std::cell::RefCell<Option<Arc<LiveTuning>>> = std::cell::RefCell::new(None);
+        self.inner.catalog_txn_for_with_rollback(
+            cf,
+            edit,
+            |p| {
+                *replaced.borrow_mut() = Some(cf.publish_tuning(new.clone(), p));
+            },
+            |p| {
+                if let Some(prev) = replaced.borrow_mut().take() {
+                    cf.publish_tuning((*prev).clone(), p);
+                }
+            },
+        )?;
+        if new.periodic_compaction_interval != old.periodic_compaction_interval {
+            self.inner.recompute_periodic_check();
+        }
+        let hard_relaxed = new.hard_pending_compaction_bytes != old.hard_pending_compaction_bytes
+            && (new.hard_pending_compaction_bytes == 0
+                || (old.hard_pending_compaction_bytes != 0
+                    && new.hard_pending_compaction_bytes > old.hard_pending_compaction_bytes));
+        if hard_relaxed {
+            cf.notify_debt_waiters();
+        }
+        if new.max_cached_vlog_value_bytes != old.max_cached_vlog_value_bytes {
+            cf.evict_cached_readers();
+        }
+        let picker_inputs_changed = new.periodic_compaction_interval
+            != old.periodic_compaction_interval
+            || new.tombstone_density_trigger.to_bits() != old.tombstone_density_trigger.to_bits()
+            || new.tombstone_density_min_entries != old.tombstone_density_min_entries;
+        if picker_inputs_changed {
+            // The same send the periodic scan makes: the picker re-derives
+            // eligibility under its own locks, so a family with nothing to do
+            // costs one empty pick. A closing database's disconnected channel
+            // is a benign miss.
+            let _ = self.inner.ctx.compact_tx.try_send(cf.clone());
+        }
+        Ok(candidate)
     }
 
     /// Total successful physical WAL `sync_data` calls this DB has performed,
@@ -5966,6 +6141,36 @@ mod tests {
             "creating a family arms the scan at its derived cadence"
         );
         drop(cf);
+        db.close().unwrap();
+    }
+
+    /// `alter_column_family` moves the cadence both ways: the minimum over
+    /// every live family, and disabled again once no family has an interval.
+    #[test]
+    fn altering_the_interval_recomputes_the_scan_cadence() {
+        use crate::tuning::ColumnFamilyTuning;
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        let cadence = |db: &DB| db.inner.periodic_check.load(Ordering::Relaxed);
+        let a = db
+            .create_column_family("a", crate::config::ColumnFamilyConfig::default())
+            .unwrap();
+        let b = db
+            .create_column_family("b", crate::config::ColumnFamilyConfig::default())
+            .unwrap();
+        let every = |secs| ColumnFamilyTuning::default().periodic_compaction_interval(Duration::from_secs(secs));
+        let quarter = |secs: u64| Duration::from_secs(secs / 4).as_nanos() as u64;
+        db.alter_column_family(&a, every(600)).unwrap();
+        assert_eq!(cadence(&db), quarter(600), "set: armed");
+        db.alter_column_family(&b, every(400)).unwrap();
+        assert_eq!(cadence(&db), quarter(400), "shortened by another family");
+        db.alter_column_family(&b, every(2000)).unwrap();
+        assert_eq!(cadence(&db), quarter(600), "lengthened: back to the minimum");
+        db.alter_column_family(&a, every(0)).unwrap();
+        assert_eq!(cadence(&db), quarter(2000), "one family disabled");
+        db.alter_column_family(&b, every(0)).unwrap();
+        assert_eq!(cadence(&db), PERIODIC_DISABLED, "none left");
+        drop((a, b));
         db.close().unwrap();
     }
 
