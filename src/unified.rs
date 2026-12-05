@@ -151,6 +151,16 @@ fn prefixed_key(prefix: [u8; 8], user_key: &[u8]) -> Vec<u8> {
     key
 }
 
+/// A writer slot of a [`UnifiedStore`], released when dropped — on every
+/// path out of the scope that took it, an early `?` included.
+pub(crate) struct WriterSlot<'a>(&'a UnifiedStore);
+
+impl Drop for WriterSlot<'_> {
+    fn drop(&mut self) {
+        self.0.exit_writer();
+    }
+}
+
 /// A sealed unified memtable awaiting a split flush.
 #[derive(Debug)]
 pub(crate) struct UnifiedImm {
@@ -663,6 +673,20 @@ impl UnifiedStore {
         let mut g = self.rot.lock();
         g.active_writers -= 1;
         self.cond.notify_all();
+    }
+
+    /// Take a writer slot and hold it until the guard drops.
+    ///
+    /// For a writer whose WAL frame and bookkeeping must land in one
+    /// generation without touching the memtable: `Txn::prepare`, whose frame
+    /// must be pinned in the generation that holds it before any flush of
+    /// that generation can finish. Rotation waits for the slot, so while it
+    /// is held [`wal_handle`](Self::wal_handle) names the generation every
+    /// append goes to, and that generation cannot be sealed, flushed or
+    /// unlinked.
+    pub(crate) fn writer_slot(&self) -> WriterSlot<'_> {
+        self.enter_writer();
+        WriterSlot(self)
     }
 
     /// Insert a prepared writeset into `mem`, cf-id prefixed: the record whose

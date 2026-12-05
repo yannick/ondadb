@@ -346,6 +346,11 @@ pub struct DbInner {
     /// not a mutex acquisition. Written only under `commit_mu`, so a commit
     /// that reads it under the same lock cannot observe a stale zero.
     pub(crate) prepared_live: AtomicUsize,
+    /// Test lever: run by `Txn::prepare` once its frame is durable and before
+    /// the prepare is registered and its generation pinned — the window a
+    /// concurrent rotation and flush must not be able to enter. `None` in
+    /// production; see `DB::set_prepare_durable_hook_for_tests`.
+    pub(crate) prepare_durable_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// WAL generation pins and the retirement sweep (3.2).
     ///
     /// A leaf lock: flush workers take it holding nothing, and no path holds it
@@ -2798,6 +2803,7 @@ fn build_db_inner(
             opts.max_prepared_bytes,
         )),
         prepared_live: AtomicUsize::new(0),
+        prepare_durable_hook: Mutex::new(None),
         wal_gens: Mutex::new(crate::prepared::WalGenState::default()),
         wal_floor: AtomicU64::new(manifest.wal_floor),
         next_file_id: AtomicU64::new(manifest.next_file_id.max(1)),
@@ -4421,6 +4427,15 @@ impl DB {
         if let Some(u) = &self.inner.unified {
             let _ = u.rotate(true);
         }
+    }
+
+    /// Install (or clear) a callback `Txn::prepare` runs after its frame is
+    /// durable and before it registers the prepare and pins its generation.
+    /// A test lever for "a rotation and flush race a prepare": that window is
+    /// a few instructions wide in production.
+    #[doc(hidden)]
+    pub fn set_prepare_durable_hook_for_tests(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.inner.prepare_durable_hook.lock() = hook;
     }
 
     /// Flushes enqueued but not yet completed. A test lever, so a test can wait

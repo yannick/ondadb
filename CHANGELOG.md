@@ -439,6 +439,21 @@
   their counts. Nothing on disk changes. Found by the review of prepared
   range deletes.
 
+- **A flush racing a prepare could unlink the generation holding it.**
+  `Txn::prepare` appended and fsynced its frame, and only afterwards
+  registered the prepare and pinned its WAL generation, holding no writer
+  slot in between. A rotation that takes no commit lock (`DB::flush_memtable`
+  does not) could seal that generation right after the fsync, and its flush
+  could finish and unlink the files before the pin existed: the prepare
+  returned `Ok`, held its reservation until the process ended, and was gone
+  after a restart. A rotation that won the other way closed the handle first
+  and the prepare failed with "wal closed". The window is a few instructions
+  wide and needs a concurrent explicit flush. A prepare now holds a writer
+  slot from before its append until its generation is pinned
+  (`UnifiedStore::writer_slot`), as a commit decision already did for its
+  frame and its records, so rotation waits for it. Nothing on disk changes.
+  Found by the review of prepared range deletes.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

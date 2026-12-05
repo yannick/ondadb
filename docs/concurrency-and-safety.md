@@ -208,8 +208,14 @@ takes `prepared` to release retired ids.
 **`DbInner::prepared` — the reservation registry.** `Txn::prepare` validates at
 the transaction's own isolation level, checks the registry for overlap (keys
 and, below, spans), checks the
-id, checks the byte cap, appends and fsyncs the prepare frame, and registers —
-all under **one** `commit_mu` acquisition. From that moment the reserved keys are
+id, checks the byte cap, appends and fsyncs the prepare frame, registers and
+pins the frame's generation — all under **one** `commit_mu` acquisition, and
+the last four under one **writer slot** of the unified store
+(`UnifiedStore::writer_slot`). `commit_mu` keeps other commits out; the slot
+keeps *rotation* out, which `commit_mu` does not (`DB::flush_memtable` takes
+no commit lock): without it a rotation could seal the generation between the
+fsync and the pin and its flush unlink the files, leaving a prepare that
+returned `Ok` with no durable copy. From that moment the reserved keys are
 protected from every other writer, which is what makes the central guarantee
 true: *a `prepare` that returns `Ok` cannot subsequently lose a conflict*, so
 `commit_prepared` can only fail on durability.

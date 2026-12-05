@@ -2688,10 +2688,19 @@ impl Txn {
             reg.check_capacity(bytes)?;
         }
 
-        // Capture the handle and the generation in ONE acquisition: rotation
-        // replaces the handle and bumps the generation together, and syncing
-        // through the store would re-clone the *current* WAL and miss a frame a
-        // concurrent rotation has just closed out.
+        // A writer slot, held from here to the pin below. The frame, the
+        // registration and the pin are one step as far as a flush can tell:
+        // rotation waits for the slot, so the generation this frame is
+        // appended to cannot be sealed — let alone flushed and unlinked —
+        // before it is pinned. Without it a rotation (`DB::flush_memtable`
+        // takes no `commit_mu`) could seal the generation right after the
+        // fsync below, and its flush could finish and unlink the files before
+        // the pin existed: a prepare that returned `Ok` with no durable copy.
+        // A rotation that won the other way closed the handle first, and the
+        // append failed with "wal closed".
+        let slot = unified.writer_slot();
+        // The handle and the generation in ONE acquisition, and synced through
+        // the handle rather than the store, as every control frame is.
         let (wal, prepare_gen) = unified.wal_handle();
         let wal = wal.ok_or_else(|| OndaError::InvalidDb("unified wal closed".into()))?;
         let recs: Vec<RecordRef<'_>> = slots
@@ -2718,6 +2727,10 @@ impl Txn {
         // Durable before the registration: a reservation the WAL does not know
         // about would vanish on restart while the coordinator believed it held.
         wal.sync()?;
+        let hook = self.db.prepare_durable_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
 
         let writes: Vec<crate::prepared::PreparedWrite> = prepared
             .order
@@ -2771,6 +2784,7 @@ impl Txn {
             self.db.txn_locks.deny_all(self.txn_id);
         }
         self.db.wal_gens.lock().pin(prepare_gen);
+        drop(slot);
         drop(_guard);
         self.clear_writes();
         self.read_set.clear();
