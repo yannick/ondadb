@@ -252,7 +252,9 @@ could displace the candidate, because `consider` keeps only a strictly newer
 version. The gate is per table, not a `break`, because position does not order
 sequences — an ingestion carries the sequence reserved at its *start*, so a
 table flushed after it (and stored above it in L0) can hold an older version of
-the same key. In the ordinary flow it degenerates to "a memtable hit reads no
+the same key (compaction is held to the same fact before it drops anything at
+the bottom: `docs/concurrency-and-safety.md` § Versions above a compaction's
+inputs). In the ordinary flow it degenerates to "a memtable hit reads no
 table, an L0 hit reads nothing older". A winning merge operand still walks every
 table in `fold_point_chain`, and a miss still probes every candidate.
 `multi_get` applies the same gate per key and skips a table outright when every

@@ -138,6 +138,15 @@ pub struct SstHandle {
     /// at twenty-five and still opening. See [`crate::table_cache`].
     tref: crate::table_cache::TableRef,
     cache: Arc<crate::table_cache::TableCache>,
+    /// A lower bound on every point entry's sequence, or `None` when unknown.
+    ///
+    /// Known only for a table this process wrote through a flush or an
+    /// ingestion (the writer saw every entry); no format field carries it, so a
+    /// table loaded from the catalog, attached or rewritten by a compaction
+    /// says `None`. A bottom compaction reads it to skip asking this table
+    /// whether it holds an older version of a key it is about to drop
+    /// (`compaction::OutsideAbove`); `None` only means it has to ask.
+    pub(crate) seq_floor: Option<u64>,
 }
 
 impl SstHandle {
@@ -768,6 +777,138 @@ impl PointReadSources {
     }
 }
 
+/// Every source positioned **above** a compaction job's inputs, captured once
+/// when the job starts ([`ColumnFamily::capture_above`]).
+///
+/// A compaction that drops a tombstone or an expired value at the bottom, folds
+/// an operand chain, or lets the filter remove a value outright, does so on the
+/// strength of "nothing older than this version exists outside my inputs". By
+/// position that is normally true — a source above the inputs was written after
+/// them — but position does not order sequences: an ingestion carries the
+/// sequence reserved at its *start* and is installed at the top of L0 at its
+/// *finish* (`src/ingest.rs`). Its table can sit above data newer than it, and
+/// a memtable (later, the table it flushes to) can sit above it holding data
+/// older than it. Dropping the newer version then hands the key back to the
+/// older one. So each such decision asks [`holds_older`](Self::holds_older)
+/// first, and reads keep comparing sequences as they always did.
+///
+/// Captured, not read live: a version that moves while the job runs — a
+/// sealed memtable flushing into L0 — is still found where it was captured.
+/// Anything committed after the capture is newer than every version the job
+/// can drop (its retention floor was read first), and an ingestion that will
+/// land later pins that floor below its own sequence for as long as it runs.
+pub(crate) struct AboveInputs {
+    /// Each memtable with the unified id its keys are prefixed with, if it is
+    /// the shared store's.
+    mems: Vec<(Arc<Memtable>, Option<u64>)>,
+    /// L0's tables that are not inputs, in any order.
+    l0: Vec<Arc<SstHandle>>,
+    /// Each sorted level above the target, minus the inputs.
+    levels: Vec<Vec<Arc<SstHandle>>>,
+    cmp: ComparatorRef,
+    now: i64,
+}
+
+impl AboveInputs {
+    /// Whether a source above the inputs holds a version of `key` older than
+    /// `seq` — one a dropped or folded version at `seq` would hand the key
+    /// back to.
+    ///
+    /// A source whose sequences are all known to be at or above `seq` is
+    /// skipped without a probe: every memtable, every table a flush or an
+    /// ingestion of this process wrote. That is every source of an L0→L1 job
+    /// in the common case, so it asks nothing. Any version counts, a tombstone
+    /// included; erring towards "older" only keeps a version.
+    pub(crate) fn holds_older(&self, key: &[u8], seq: u64) -> Result<bool> {
+        let Some(below) = seq.checked_sub(1) else {
+            return Ok(false);
+        };
+        for (mem, prefix) in &self.mems {
+            if mem.min_seq().is_none_or(|m| m >= seq) {
+                continue;
+            }
+            let found = match prefix {
+                Some(id) => mem.get(&crate::unified::prefixed(*id, key), below, self.now),
+                None => mem.get(key, below, self.now),
+            }
+            .found;
+            if found {
+                return Ok(true);
+            }
+        }
+        for t in &self.l0 {
+            if ColumnFamily::key_in_range(t, &self.cmp, key)
+                && self.table_holds(t, key, seq, below)?
+            {
+                return Ok(true);
+            }
+        }
+        for lvl in &self.levels {
+            if let Some(i) = ColumnFamily::find_overlapping(lvl, &self.cmp, key) {
+                if self.table_holds(&lvl[i], key, seq, below)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn table_holds(&self, t: &SstHandle, key: &[u8], seq: u64, below: u64) -> Result<bool> {
+        if t.seq_floor.is_some_and(|f| f >= seq) {
+            return Ok(false);
+        }
+        let rd = t.reader()?;
+        if !rd.bloom_may_contain_hash(rd.bloom_hash(key)) {
+            return Ok(false);
+        }
+        Ok(rd.get_unfiltered(key, below, self.now)?.2)
+    }
+
+    /// [`holds_older`](Self::holds_older) for every key in `[start, end)`: may
+    /// a range tombstone at `seq` over that interval be dropped?
+    ///
+    /// Tables are walked over the interval (a dropped span would uncover any
+    /// key in it). Memtables are not: one holding anything older than `seq`
+    /// keeps the span — by position a memtable is newer than every table, so
+    /// that happens only beside an ingestion.
+    pub(crate) fn holds_older_in(&self, start: &[u8], end: &[u8], seq: u64) -> Result<bool> {
+        if self
+            .mems
+            .iter()
+            .any(|(mem, _)| mem.min_seq().is_some_and(|m| m < seq))
+        {
+            return Ok(true);
+        }
+        let overlaps = |t: &SstHandle| {
+            self.cmp.compare(&t.meta.max_key, start).is_ge()
+                && self.cmp.compare(&t.meta.min_key, end).is_lt()
+        };
+        let candidates = self
+            .l0
+            .iter()
+            .chain(self.levels.iter().flatten())
+            .filter(|t| overlaps(t));
+        for t in candidates {
+            if t.seq_floor.is_some_and(|f| f >= seq) {
+                continue;
+            }
+            let rd = t.reader()?;
+            let mut it = rd.iter();
+            it.seek(start, u64::MAX);
+            while it.valid() && self.cmp.compare(it.user_key(), end).is_lt() {
+                if it.seq() < seq {
+                    return Ok(true);
+                }
+                it.next();
+            }
+            if let Some(error) = it.err() {
+                return Err(error.duplicate());
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// One state snapshot covering a whole batch of point reads.
 ///
 /// The single-key [`PointReadSources`] stays as it is: `get` is the hot path
@@ -960,6 +1101,16 @@ impl ColumnFamily {
     /// tier reads through the buffered path).
     /// Build the handle for `meta`, without opening its reader.
     pub(crate) fn handle_for(&self, meta: SstMeta) -> Arc<SstHandle> {
+        self.handle_with_floor(meta, None)
+    }
+
+    /// [`handle_for`](Self::handle_for), carrying a known lower bound on the
+    /// table's sequences ([`SstHandle::seq_floor`]).
+    pub(crate) fn handle_with_floor(
+        &self,
+        meta: SstMeta,
+        seq_floor: Option<u64>,
+    ) -> Arc<SstHandle> {
         let tref = crate::table_cache::TableRef {
             klog: self.klog_path_for(&meta),
             storage: self.ctx.tiers.storage_for(meta.tier.as_deref()),
@@ -975,6 +1126,7 @@ impl ColumnFamily {
             meta,
             tref,
             cache: Arc::clone(&self.ctx.tables),
+            seq_floor,
         })
     }
 
@@ -1139,6 +1291,8 @@ impl ColumnFamily {
                 meta: s.clone(),
                 tref,
                 cache: Arc::clone(&ctx.tables),
+                // Loaded from the catalog: the format does not say.
+                seq_floor: None,
             };
             salvaged_range_summary(&ctx, &name, &cmp, &mut handle);
             levels[s.level as usize].push(Arc::new(handle));
@@ -1770,8 +1924,11 @@ impl ColumnFamily {
     ) -> Result<Arc<SstHandle>> {
         // Flush/ingest output always lands on the default tier (L0), so
         // `meta.tier` is None and `open_reader_for` resolves the default path.
-        let meta = self.stamp_l0_meta(w.finish()?.to_sst_meta(file_id, 0));
-        Ok(self.handle_for(meta))
+        let file = w.finish()?;
+        let meta = self.stamp_l0_meta(file.to_sst_meta(file_id, 0));
+        // A table with no point entry holds nothing a compaction could
+        // uncover, so it bounds nothing: `u64::MAX`.
+        Ok(self.handle_with_floor(meta, Some(file.min_seq.unwrap_or(u64::MAX))))
     }
 
     /// The per-table state a fresh L0 table carries beyond what the writer
@@ -3098,6 +3255,49 @@ impl ColumnFamily {
             }
         }
         Ok(best)
+    }
+
+    /// Capture every source above a compaction job writing into `target` from
+    /// `inputs` — see [`AboveInputs`].
+    ///
+    /// The shared store is read before the family's state: a unified flush
+    /// installs the family's table before it removes the sealed memtable, so a
+    /// version leaving the store between the two reads is already in the level
+    /// set the second one sees. A per-family flush swaps both under one lock.
+    pub(crate) fn capture_above(
+        &self,
+        target: usize,
+        inputs: &[Arc<SstHandle>],
+        now: i64,
+    ) -> AboveInputs {
+        let mut mems: Vec<(Arc<Memtable>, Option<u64>)> = Vec::new();
+        if let Some(u) = &self.ctx.unified {
+            mems.extend(u.memtables().into_iter().map(|m| (m, Some(self.id))));
+        }
+        let inputs: std::collections::HashSet<u64> = inputs.iter().map(|t| t.meta.id).collect();
+        let outside = |lvl: &Vec<Arc<SstHandle>>| -> Vec<Arc<SstHandle>> {
+            lvl.iter()
+                .filter(|t| !inputs.contains(&t.meta.id))
+                .cloned()
+                .collect()
+        };
+        let s = self.state.read();
+        mems.push((s.mem.clone(), None));
+        mems.extend(s.imm.iter().map(|imm| (imm.mem.clone(), None)));
+        // A job into L0 (a one-level family's bottom rewrite) takes the whole
+        // level: nothing but memtables is above it.
+        let l0 = match s.levels.first() {
+            Some(l0) if target > 0 => outside(l0),
+            _ => Vec::new(),
+        };
+        let levels = s.levels.iter().take(target).skip(1).map(outside).collect();
+        AboveInputs {
+            mems,
+            l0,
+            levels,
+            cmp: self.cmp.clone(),
+            now,
+        }
     }
 
     /// The newest range delete covering `user_key`, at any sequence: what

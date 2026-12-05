@@ -1278,7 +1278,14 @@ fn compact_into(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retention {
     Drop,
-    Keep { filter_eligible: bool },
+    /// A bottom drop — a tombstone, or an expired value — that is only
+    /// correct if nothing older than it exists above the inputs either. The
+    /// caller asks (`FrozenJob::older_above`) and otherwise keeps it as an
+    /// ordinary version, through [`VersionRetention::kept_instead`].
+    DropIfNothingOlderAbove,
+    Keep {
+        filter_eligible: bool,
+    },
 }
 
 struct VersionRetention {
@@ -1349,7 +1356,7 @@ impl VersionRetention {
             // dropped anyway — but it is also what compaction folding needs to
             // see, and a stray bottom tombstone costs one entry.
             if tombstone && self.bottom && !self.live_operands {
-                return Retention::Drop;
+                return Retention::DropIfNothingOlderAbove;
             }
         }
         // Carve-out 3: operands carry no TTL in v1, so the bottom TTL drop
@@ -1369,7 +1376,7 @@ impl VersionRetention {
             && ttl <= self.now
             && seq <= self.oldest_snapshot
         {
-            return Retention::Drop;
+            return Retention::DropIfNothingOlderAbove;
         }
         self.live_operands = merge;
         Retention::Keep {
@@ -1383,6 +1390,14 @@ impl VersionRetention {
                 && seq <= self.oldest_snapshot
                 && (ttl == 0 || ttl > self.now),
         }
+    }
+
+    /// Keep the version [`decide`](Self::decide) offered to drop as
+    /// [`Retention::DropIfNothingOlderAbove`], because something older sits
+    /// above the inputs: from here on it is an ordinary kept version, and it
+    /// is a base, not an operand.
+    fn kept_instead(&mut self) {
+        self.live_operands = false;
     }
 }
 
@@ -1830,6 +1845,11 @@ struct FrozenJob {
     bottom: bool,
     oldest_snapshot: u64,
     now: i64,
+    /// The sources above the inputs, asked before every decision that is
+    /// only safe if nothing older exists outside them: a bottom drop, a
+    /// fold, a bottom filter removal, a bottom fragment drop. `None` for a
+    /// job that can make none of them.
+    above: Option<crate::column_family::AboveInputs>,
     /// `max_entry_time` carried onto every output, from the inputs.
     carry_entry_time: Option<i64>,
     partitioner: Option<crate::config::PartitionResolver>,
@@ -1872,16 +1892,27 @@ impl FrozenJob {
         // cutting and the output filter policy must all agree on whether this
         // output is bottom, even if a concurrent compaction changes the shape.
         let bottom = is_bottom_target(cf, target);
+        // The retention floor: the oldest live snapshot, lowered in managed
+        // mode to the discard floor, above which every version stays readable
+        // without a snapshot (`DbInner::retention_floor`). Everything below
+        // that keys off `oldest_snapshot` — version collapse, tombstone and
+        // fragment drops, folding, the filter — inherits it.
+        let oldest_snapshot = db.retention_floor();
+        let now = now_nanos();
+        let merge_fold = cf
+            .merge_op()
+            .filter(|_| db.opts.enable_merge_folding)
+            .filter(|_| !inputs.iter().any(|t| is_foreign_mount(db, &t.meta)))
+            .cloned();
+        // After the floor, never before: what the capture misses was committed
+        // after it, so is newer than anything the floor lets this job drop. Only
+        // a job that may drop at the bottom or fold needs it.
+        let above = (bottom || merge_fold.is_some()).then(|| cf.capture_above(target, inputs, now));
         Ok(FrozenJob {
             bottom,
-            // The retention floor: the oldest live snapshot, lowered in
-            // managed mode to the discard floor, above which every version
-            // stays readable without a snapshot (`DbInner::retention_floor`).
-            // Everything below that keys off `oldest_snapshot` — version
-            // collapse, tombstone and fragment drops, folding, the filter —
-            // inherits it.
-            oldest_snapshot: db.retention_floor(),
-            now: now_nanos(),
+            oldest_snapshot,
+            now,
+            above,
             carry_entry_time: inputs
                 .iter()
                 .filter_map(|handle| handle.meta.max_entry_time)
@@ -1895,11 +1926,7 @@ impl FrozenJob {
                 None
             },
             filter: cf.compaction_filter(),
-            merge_fold: cf
-                .merge_op()
-                .filter(|_| db.opts.enable_merge_folding)
-                .filter(|_| !inputs.iter().any(|t| is_foreign_mount(db, &t.meta)))
-                .cloned(),
+            merge_fold,
             cancel: std::sync::atomic::AtomicBool::new(false),
             ranges: collect_input_ranges(inputs)?,
             foreign_spans: cf.with_levels(|levels| {
@@ -1924,6 +1951,23 @@ impl FrozenJob {
         self.foreign_spans
             .iter()
             .any(|(lo, hi)| cmp.compare(lo, end).is_lt() && cmp.compare(start, hi).is_le())
+    }
+
+    /// Whether a source above the inputs holds a version of `key` older than
+    /// `seq` ([`AboveInputs::holds_older`](crate::column_family::AboveInputs::holds_older)).
+    fn older_above(&self, key: &[u8], seq: u64) -> Result<bool> {
+        match &self.above {
+            Some(above) => above.holds_older(key, seq),
+            None => Ok(false),
+        }
+    }
+
+    /// [`older_above`](Self::older_above) for every key of `[start, end)`.
+    fn older_above_in(&self, start: &[u8], end: &[u8], seq: u64) -> Result<bool> {
+        match &self.above {
+            Some(above) => above.holds_older_in(start, end, seq),
+            None => Ok(false),
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -2002,18 +2046,26 @@ fn run_span(
     } else {
         crate::range_tombstone::fragment_spans(cmp, &frozen.ranges, span_lo, span_hi)
     };
-    let retained: Vec<crate::range_tombstone::Fragment> = covering
-        .iter()
-        .filter_map(|f| {
-            let droppable = frozen.bottom && !frozen.mount_overlaps(cmp, &f.start, &f.end);
-            let seqs = retained_fragment_seqs(&f.seqs, frozen.oldest_snapshot, droppable);
-            (!seqs.is_empty()).then(|| crate::range_tombstone::Fragment {
+    let mut retained: Vec<crate::range_tombstone::Fragment> = Vec::new();
+    for f in &covering {
+        // The one sequence at or below the floor that `retained_fragment_seqs`
+        // would drop at the bottom still has to mask whatever older version
+        // sits above the inputs (see `AboveInputs`).
+        let droppable = frozen.bottom
+            && !frozen.mount_overlaps(cmp, &f.start, &f.end)
+            && match f.seqs.iter().find(|s| **s <= frozen.oldest_snapshot) {
+                Some(&seq) => !frozen.older_above_in(&f.start, &f.end, seq)?,
+                None => true,
+            };
+        let seqs = retained_fragment_seqs(&f.seqs, frozen.oldest_snapshot, droppable);
+        if !seqs.is_empty() {
+            retained.push(crate::range_tombstone::Fragment {
                 start: f.start.clone(),
                 end: f.end.clone(),
                 seqs,
-            })
-        })
-        .collect();
+            });
+        }
+    }
 
     let mut outputs = CompactionOutputBuilder::new(
         db,
@@ -2089,9 +2141,17 @@ fn run_span(
             iterators[index].next();
             continue;
         }
-        if let Retention::Keep { filter_eligible } =
-            retention.decide(&key, seq, kind, tombstone, ttl)
-        {
+        let decision = match retention.decide(&key, seq, kind, tombstone, ttl) {
+            Retention::DropIfNothingOlderAbove if frozen.older_above(&key, seq)? => {
+                retention.kept_instead();
+                Retention::Keep {
+                    filter_eligible: false,
+                }
+            }
+            Retention::DropIfNothingOlderAbove => Retention::Drop,
+            decision => decision,
+        };
+        if let Retention::Keep { filter_eligible } = decision {
             let value = iterators[index].value()?;
             // Fold only a contiguous suffix wholly at or below
             // `oldest_snapshot`: above it a live snapshot could sit between two
@@ -2116,7 +2176,9 @@ fn run_span(
                 // would later delete the operands' contribution too, where the
                 // unfolded chain resolves to `existing = None` plus the
                 // operands. Emit the operands unchanged instead.
-                if foldable && ttl == 0 {
+                // Nor is one with an older version above the inputs: the
+                // suffix may belong on that version, not on this base.
+                if foldable && ttl == 0 && !frozen.older_above(&p.key, p.newest_seq)? {
                     let base = if tombstone { None } else { Some(value) };
                     emit_fold(p, base, &mut outputs, frozen)?;
                     iterators[index].next();
@@ -2128,7 +2190,10 @@ fn run_span(
                 && frozen.filter.as_ref().is_some_and(|filter| {
                     filter(&key, &value) == crate::column_family::FilterDecision::Remove
                 });
-            if !(filter_removes && frozen.bottom) {
+            // Removed outright only at the bottom, and only if nothing older
+            // above the inputs would take its place.
+            let removed = filter_removes && frozen.bottom && !frozen.older_above(&key, seq)?;
+            if !removed {
                 // A filtered-out version is replaced by an ordinary tombstone
                 // above the bottom; `filter_eligible` is false for an operand,
                 // so this can never rewrite a merge operand's kind.
@@ -2163,6 +2228,8 @@ struct PendingFold {
 /// `existing = None` and the suffix folds. Above the bottom the base may live
 /// in a deeper level, and folding against `None` would invent history — the
 /// operands are written back unchanged instead.
+/// The same holds at the bottom when an older version sits *above* the inputs
+/// (see `AboveInputs`): the suffix may stack on it.
 fn flush_pending(
     pending: &mut Option<PendingFold>,
     outputs: &mut CompactionOutputBuilder<'_>,
@@ -2171,7 +2238,7 @@ fn flush_pending(
     let Some(p) = pending.take() else {
         return Ok(());
     };
-    if frozen.bottom {
+    if frozen.bottom && !frozen.older_above(&p.key, p.newest_seq)? {
         return emit_fold(p, None, outputs, frozen);
     }
     emit_operands(p, outputs)
@@ -2186,6 +2253,9 @@ fn emit_operands(p: PendingFold, outputs: &mut CompactionOutputBuilder<'_>) -> R
 }
 
 /// Collapse a suffix and its base into the single value they fold to.
+///
+/// Callers have already found nothing older above the inputs, so a bottom
+/// filter removal here uncovers nothing.
 fn emit_fold(
     p: PendingFold,
     base: Option<Vec<u8>>,
@@ -3026,8 +3096,14 @@ mod tests {
             }
         );
         assert_eq!(bottom.decide_point(b"a", 9, false, 0), Retention::Drop);
-        assert_eq!(bottom.decide_point(b"b", 8, true, 0), Retention::Drop);
-        assert_eq!(bottom.decide_point(b"c", 8, false, 99), Retention::Drop);
+        assert_eq!(
+            bottom.decide_point(b"b", 8, true, 0),
+            Retention::DropIfNothingOlderAbove
+        );
+        assert_eq!(
+            bottom.decide_point(b"c", 8, false, 99),
+            Retention::DropIfNothingOlderAbove
+        );
         // An expired value above the floor stays: it still masks the
         // version under it, which the floor keeps. Dropping only the newer of
         // the two would bring the older one back for every later reader.
@@ -3143,7 +3219,10 @@ mod tests {
             "the base of a live chain is not bottom debris"
         );
         // A delete with no operands above it is still reclaimed at the bottom.
-        assert_eq!(r.decide_point(b"other", 8, true, 0), Retention::Drop);
+        assert_eq!(
+            r.decide_point(b"other", 8, true, 0),
+            Retention::DropIfNothingOlderAbove
+        );
         // ...and so is one whose chain was terminated by an intervening base.
         let mut r = VersionRetention::new(true, 100, 0, default_comparator());
         assert!(matches!(
@@ -3168,7 +3247,10 @@ mod tests {
             Retention::Keep { .. }
         ));
         // The same expiry on a point kind is reclaimed, as it always was.
-        assert_eq!(r.decide_point(b"other", 9, false, 1), Retention::Drop);
+        assert_eq!(
+            r.decide_point(b"other", 9, false, 1),
+            Retention::DropIfNothingOlderAbove
+        );
     }
 
     /// A merge operand is not filter-eligible: the bloom answers "is there a
@@ -5522,5 +5604,152 @@ mod tests {
                 "NOT MET"
             }
         );
+    }
+
+    /// Concatenating operator for the ingestion-skew tests below.
+    #[derive(Debug)]
+    struct SkewConcat;
+
+    impl crate::config::MergeOperator for SkewConcat {
+        fn name(&self) -> &str {
+            "test.compaction.skew-concat"
+        }
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            existing: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> std::result::Result<Vec<u8>, String> {
+            let mut out = existing.map(<[u8]>::to_vec).unwrap_or_default();
+            for op in operands {
+                out.push(b'+');
+                out.extend_from_slice(op);
+            }
+            Ok(out)
+        }
+    }
+
+    fn skew_db(dir: &tempfile::TempDir) -> (crate::DB, Arc<crate::column_family::ColumnFamily>) {
+        let mut opts = crate::config::Options::new(dir.path().to_str().unwrap());
+        opts.merge_fns = vec![Arc::new(SkewConcat)];
+        let db = crate::DB::open(opts).unwrap();
+        let cf = skew_cf(&db);
+        (db, cf)
+    }
+
+    fn skew_cf(db: &crate::DB) -> Arc<crate::column_family::ColumnFamily> {
+        if let Some(cf) = db.get_column_family("p") {
+            return cf;
+        }
+        db.enable_format_capabilities(crate::format::CAP_RANGE_DELETES)
+            .unwrap();
+        db.create_column_family(
+            "p",
+            crate::config::ColumnFamilyConfig {
+                // Only the jobs a test runs by hand.
+                l1_file_count_trigger: 1 << 20,
+                merge_operator_name: Some("test.compaction.skew-concat".into()),
+                ..crate::config::ColumnFamilyConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn get_str(
+        db: &crate::DB,
+        cf: &Arc<crate::column_family::ColumnFamily>,
+        key: &[u8],
+    ) -> std::result::Result<String, String> {
+        db.get(cf, key)
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The oldest L0 table alone, pushed to the bottom with the newer ones
+    /// left above it — the window `build_job` takes when L0 outgrows
+    /// `l1_file_count_trigger`.
+    fn compact_oldest_l0(db: &crate::DB, cf: &Arc<crate::column_family::ColumnFamily>) {
+        let oldest = cf.with_levels(|levels| levels[0].last().cloned().unwrap());
+        assert!(
+            super::is_bottom_target(cf, 1),
+            "fixture: L1 must be the bottom, or nothing is dropped"
+        );
+        super::compact_inputs(&db.inner, cf, 0, 1, vec![oldest]).unwrap();
+    }
+
+    /// Writes committed while an ingestion loads are newer than it, and its
+    /// table is installed *above* the table they flushed to. Pushing that table
+    /// alone to the bottom must not treat it as holding the oldest versions:
+    /// a delete, a range delete and an operand there all still have the
+    /// ingested version above them to hide or stack on.
+    #[test]
+    fn a_bottom_job_under_an_ingested_table_keeps_what_the_table_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, cf) = skew_db(&dir);
+        let mut ing = db.start_ingestion(&cf).unwrap();
+        db.delete(&cf, b"d").unwrap();
+        db.merge(&cf, b"m", b"op").unwrap();
+        db.delete_range(&cf, b"r0", b"r9").unwrap();
+        db.flush_memtable(&cf).unwrap();
+        for key in [&b"d"[..], b"m", b"r5"] {
+            ing.write(key, b"ing", std::time::Duration::ZERO).unwrap();
+        }
+        ing.finish().unwrap();
+        assert_eq!(cf.with_levels(|levels| levels[0].len()), 2);
+        let expect = |when: &str| {
+            assert_eq!(
+                [&b"d"[..], b"m", b"r5"].map(|k| get_str(&db, &cf, k)),
+                [
+                    Err("not found".into()),
+                    Ok("ing+op".into()),
+                    Err("not found".into())
+                ],
+                "{when}: d, m, r5"
+            );
+        };
+        expect("before the compaction");
+        compact_oldest_l0(&db, &cf);
+        expect("after pushing the older table down alone");
+        db.compact(&cf).unwrap();
+        expect("after a full compaction");
+        db.close().unwrap();
+    }
+
+    /// Across a reopen nothing remembers which table holds older versions: a
+    /// table loaded from the catalog carries no sequence bound, so a bottom
+    /// job has to ask it.
+    #[test]
+    fn a_bottom_job_under_a_reopened_older_table_keeps_the_ingested_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (db, cf) = skew_db(&dir);
+            db.put(&cf, b"k", b"old", std::time::Duration::ZERO)
+                .unwrap();
+            db.merge(&cf, b"m", b"op").unwrap();
+            let mut ing = db.start_ingestion(&cf).unwrap();
+            ing.write_tombstone(b"k").unwrap();
+            ing.write_tombstone(b"m").unwrap();
+            ing.finish().unwrap();
+            // The older versions flush *above* the ingested tombstones.
+            db.flush_memtable(&cf).unwrap();
+            db.close().unwrap();
+        }
+        let (db, cf) = skew_db(&dir);
+        assert_eq!(cf.with_levels(|levels| levels[0].len()), 2);
+        assert!(cf.with_levels(|levels| levels[0].iter().all(|t| t.seq_floor.is_none())));
+        assert_eq!(get_str(&db, &cf, b"k"), Err("not found".into()));
+        assert_eq!(get_str(&db, &cf, b"m"), Err("not found".into()));
+        compact_oldest_l0(&db, &cf);
+        assert_eq!(
+            get_str(&db, &cf, b"k"),
+            Err("not found".into()),
+            "after the compaction"
+        );
+        assert_eq!(
+            get_str(&db, &cf, b"m"),
+            Err("not found".into()),
+            "after the compaction"
+        );
+        db.close().unwrap();
     }
 }

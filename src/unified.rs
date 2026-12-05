@@ -43,7 +43,7 @@ pub(crate) fn cf_id(name: &str) -> u64 {
     crate::format::fnv1a64(name.as_bytes())
 }
 
-fn prefixed(id: u64, user_key: &[u8]) -> Vec<u8> {
+pub(crate) fn prefixed(id: u64, user_key: &[u8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(8 + user_key.len());
     k.extend_from_slice(&id.to_be_bytes());
     k.extend_from_slice(user_key);
@@ -826,6 +826,16 @@ impl UnifiedStore {
             }
         }
         Lookup::default()
+    }
+
+    /// The active memtable and every sealed one not yet flushed: what a
+    /// compaction captures as sources above its inputs
+    /// (`ColumnFamily::capture_above`).
+    pub(crate) fn memtables(&self) -> Vec<Arc<Memtable>> {
+        let s = self.state.read();
+        std::iter::once(s.mem.clone())
+            .chain(s.imm.iter().map(|i| i.mem.clone()))
+            .collect()
     }
 
     /// Whether the shared store holds any range tombstone.

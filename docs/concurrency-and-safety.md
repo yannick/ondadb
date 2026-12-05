@@ -1171,6 +1171,52 @@ waiter holds a flush claim `begin_retire` is waiting for) and a fail-stop
 WAL; its written table is an orphan the open sweeps. The fail-stop is not
 signalled on the condvar, so the wait polls it every 10 ms.
 
+### Versions above a compaction's inputs (`AboveInputs`)
+
+Seal-order publication keeps position and sequence in step for flushes. An
+ingestion does not: it carries the sequence reserved at `start_ingestion` and
+is installed at the top of L0 at `finish`, so its table can sit **above** data
+committed while it loaded (newer than it) and **below** a memtable holding data
+committed before it started (older than it), and the memtable's later table
+lands above it too. Reads compare sequences and never cared. Compaction did: a
+bottom job dropped a tombstone or an expired value, folded an operand suffix
+onto no base, let the filter remove a value outright, or dropped a range
+fragment's last sequence, each on the assumption that nothing older than the
+dropped version exists outside its inputs — and the older version above them
+came back. Found as a `multi_get` that disagreed with the `get` after it in
+`point_read_early_exit_matches_exhaustive`: a background compaction landed
+between the two.
+
+Two rules close it:
+
+- **An ingestion pins the retention floor below its sequence while it loads**
+  (`Ingestion::pin`, taken with `acquire_visible_snapshot` *before*
+  `reserve_seq`, released on drop). Everything committed meanwhile is newer
+  than what it will install, so no compaction may drop or fold any of it before
+  the table arrives.
+- **Each of those decisions asks the sources above the inputs first**
+  (`FrozenJob::older_above` → `AboveInputs::holds_older`, and
+  `holds_older_in` for a fragment's interval). `ColumnFamily::capture_above`
+  captures them once per job that may drop at the bottom or fold: the shared
+  store's memtables, then — under one `state` read — the family's memtables,
+  L0's tables that are not inputs and the levels between. The retention floor
+  is read **before** the capture, so whatever the capture misses was committed
+  after the floor and is newer than anything the job may drop; the shared store
+  is read before the family's state because a unified flush installs its table
+  before it removes the sealed memtable. A source whose sequences are known to
+  be at or above the version in question is skipped without a probe:
+  `Memtable::min_seq`, and `SstHandle::seq_floor` for every table a flush or an
+  ingestion of this process wrote. That is every source above an L0→L1 job in
+  the ordinary flow. A table loaded from the catalog, attached, or written by a
+  compaction has no bound (no format field carries one), so it is asked: a
+  bloom check, and on a hit a point lookup below the version's sequence. A
+  version found there keeps the dropped one; erring that way only keeps a
+  version.
+
+Not repaired: a version an older release already dropped this way.
+Regression tests: `tests/ingest_resurrection.rs`, and
+`compaction::tests::a_bottom_job_under_*`.
+
 ### Checkpoint cut (`DbInner::cut_for_snapshot`)
 
 A checkpoint, a backup and an object-store checkpoint copy tables and no WAL,

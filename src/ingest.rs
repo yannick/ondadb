@@ -15,6 +15,13 @@
 //!   `start_ingestion`. A snapshot taken *during* the ingestion therefore has
 //!   a read sequence past it and will see the data once installed — the same
 //!   visibility quirk fjall's ingestion has. Take snapshots before or after.
+//! - Position therefore does not order sequences: the tables land at the top
+//!   of L0, above writes committed during the load (newer) and below a
+//!   memtable holding writes committed before it (older). Reads compare
+//!   sequences; compaction asks the sources above its inputs before dropping
+//!   anything at the bottom, and the ingestion pins the retention floor below
+//!   its sequence while it loads (`docs/concurrency-and-safety.md` § Versions
+//!   above a compaction's inputs).
 //! - Dropping an `Ingestion` without `finish` aborts: the partially written
 //!   files are deleted (they were never referenced by the manifest).
 
@@ -34,6 +41,9 @@ pub struct Ingestion {
     db: Arc<DbInner>,
     cf: Arc<ColumnFamily>,
     seq: u64,
+    /// The snapshot pin `start_ingestion` took below `seq`, released on drop
+    /// (after `finish` installed the tables, or on abort).
+    pin: Option<u64>,
     writer: Option<(Writer, u64)>, // (writer, file_id)
     /// Finished-but-not-installed tables, installed together in `finish`.
     done: Vec<Arc<SstHandle>>,
@@ -58,6 +68,14 @@ impl DB {
             "DB::start_ingestion",
             "write through a transaction and Txn::commit_at",
         )?;
+        // Pin the retention floor below the sequence about to be reserved, for
+        // as long as the load runs. Everything committed from here on is newer
+        // than the ingested versions, and a compaction that ran before they
+        // land could otherwise drop such a write at the bottom — a delete, or
+        // an operand folded onto no base — that must still hide or stack on
+        // what arrives at `finish`. Pinned first, so no compaction can read a
+        // floor at or above the reserved sequence before the pin exists.
+        let pin = self.inner.acquire_visible_snapshot();
         // One commit sequence for the whole ingestion, published immediately so
         // the gap-free visibility cursor never stalls behind a long load.
         let seq = self.inner.reserve_seq(1);
@@ -66,6 +84,7 @@ impl DB {
             db: self.inner.clone(),
             cf: cf.clone(),
             seq,
+            pin: Some(pin),
             writer: None,
             done: Vec::new(),
             pending_files: Vec::new(),
@@ -212,6 +231,9 @@ impl Ingestion {
 
 impl Drop for Ingestion {
     fn drop(&mut self) {
+        if let Some(pin) = self.pin.take() {
+            self.db.release_snapshot(pin);
+        }
         if self.finished {
             return;
         }

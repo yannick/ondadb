@@ -210,6 +210,15 @@ pub struct Memtable {
     approx_size: AtomicI64,
     num_entries: AtomicI64,
     max_seq: AtomicU64,
+    /// Smallest sequence of any point entry inserted, `u64::MAX` while empty.
+    ///
+    /// Normally the oldest thing in a memtable is newer than every table, but
+    /// an ingestion carries the sequence reserved at its *start*, so a
+    /// memtable can hold versions older than a table installed below it. A
+    /// bottom compaction reads this to know how far it may drop history
+    /// (`compaction::outside_floor`). Range deletes are not counted: an older
+    /// delete above the compaction cannot be uncovered by anything it drops.
+    min_seq: AtomicU64,
     /// Word-granular atomic bloom over user keys: point reads skip the
     /// shard skip-list descend entirely on a definite miss (in read-mostly
     /// workloads the vast majority of gets don't hit the memtable but were
@@ -367,6 +376,7 @@ impl Memtable {
             approx_size: AtomicI64::new(0),
             num_entries: AtomicI64::new(0),
             max_seq: AtomicU64::new(0),
+            min_seq: AtomicU64::new(u64::MAX),
             filter: std::sync::OnceLock::new(),
             ranges,
         })
@@ -462,6 +472,7 @@ impl Memtable {
     fn after_insert(&self, added: usize, seq: u64) {
         self.approx_size.fetch_add(added as i64, AtOrd::Relaxed);
         self.num_entries.fetch_add(1, AtOrd::Relaxed);
+        self.note_min_seq(seq);
         let mut cur = self.max_seq.load(AtOrd::Relaxed);
         while seq > cur {
             match self
@@ -517,11 +528,13 @@ impl Memtable {
 
         let mut added = 0usize;
         let mut batch_max = 0u64;
+        let mut batch_min = u64::MAX;
         for r in recs {
             added += r.key.len() + r.value.len() + 64;
             if r.seq > batch_max {
                 batch_max = r.seq;
             }
+            batch_min = batch_min.min(r.seq);
         }
 
         for s in 0..NUM_SHARDS {
@@ -550,6 +563,7 @@ impl Memtable {
 
         self.approx_size.fetch_add(added as i64, AtOrd::Relaxed);
         self.num_entries.fetch_add(n as i64, AtOrd::Relaxed);
+        self.note_min_seq(batch_min);
         let mut cur = self.max_seq.load(AtOrd::Relaxed);
         while batch_max > cur {
             match self
@@ -689,6 +703,23 @@ impl Memtable {
     /// Largest sequence number inserted.
     pub fn max_seq(&self) -> u64 {
         self.max_seq.load(AtOrd::Relaxed)
+    }
+
+    /// Smallest sequence of any point entry inserted, or `None` while there is
+    /// none. See the field for why compaction needs it.
+    pub fn min_seq(&self) -> Option<u64> {
+        let s = self.min_seq.load(AtOrd::Relaxed);
+        (s != u64::MAX).then_some(s)
+    }
+
+    /// Lower `min_seq` to `seq`. Commits arrive in roughly ascending order, so
+    /// after the first insert this is one relaxed load and a compare that
+    /// fails: the shared line is read, not written.
+    #[inline]
+    fn note_min_seq(&self, seq: u64) {
+        if seq < self.min_seq.load(AtOrd::Relaxed) {
+            self.min_seq.fetch_min(seq, AtOrd::Relaxed);
+        }
     }
 
     /// Whether the memtable holds no entries.

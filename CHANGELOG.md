@@ -504,6 +504,38 @@
   last sequence; it no longer does. Neither engine writes any of these.
   Nothing on disk changes. Found by the review of prepared range deletes.
 
+- **A compaction could bring back a version an ingestion had replaced or
+  deleted.** An ingestion carries the sequence reserved when it *starts* and
+  lands at the top of L0 when it *finishes*, so its table can sit above
+  writes committed while it loaded and below a memtable holding writes from
+  before it. Reads compare sequences and were right. A compaction to the
+  bottom level was not: it dropped a tombstone or an expired value, folded
+  merge operands onto no base, let the compaction filter remove a value, or
+  dropped a range delete, each on the assumption that nothing older than
+  that version existed outside its inputs. Three ways it went wrong: an
+  ingested tombstone (or expired value) was dropped while the memtable above
+  it still held the key's older version, which came back; a delete, range
+  delete or merge operand committed during the load was dropped or folded
+  before the ingested value it hid or stacked on had arrived, so the ingested
+  value read through it; and, after the load, the same with the ingested
+  table sitting above the table those writes flushed to. Durable once
+  compacted, and it survived a reopen. Now an ingestion pins the retention
+  floor below its sequence while it loads, and each of those compaction
+  decisions first asks the sources above its inputs — memtables, L0 tables
+  that are not inputs, the levels between — whether they hold an older
+  version of the key, and keeps the version if one does
+  (`docs/concurrency-and-safety.md` § Versions above a compaction's inputs).
+  Without an ingestion the sources above are all newer: every memtable and
+  every table a flush wrote in this process carries a lower bound that skips
+  the question, and a table loaded at open, attached or rewritten by a
+  compaction costs a bloom probe per dropped version. Nothing on disk
+  changes; a version an older release dropped this way is not brought back.
+  Found in CI as an intermittent mismatch in the randomized read oracle
+  (`point_read_early_exit_matches_exhaustive`): `multi_get` answered
+  `NotFound` for a key an ingestion had deleted, a background compaction
+  then dropped the tombstone, and the `get` right after it read the
+  memtable's older merge operand. Tests in `tests/ingest_resurrection.rs`.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

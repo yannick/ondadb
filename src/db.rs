@@ -2083,7 +2083,7 @@ impl DbInner {
         }
         let mut meta = handle.meta.clone();
         meta.last_compaction_time = Some(self.now());
-        cf.handle_for(meta)
+        cf.handle_with_floor(meta, handle.seq_floor)
     }
 
     /// Stage the in-memory catalog changes `bits` implies, returning what the
@@ -2543,7 +2543,7 @@ fn restamp(
                                 changed.insert(table.meta.id);
                                 let mut meta = table.meta.clone();
                                 meta.last_compaction_time = stamp;
-                                cf.handle_for(meta)
+                                cf.handle_with_floor(meta, table.seq_floor)
                             }
                             None => table.clone(),
                         })
