@@ -2640,3 +2640,94 @@ fn a_pessimistic_transaction_prepares_a_range_delete() {
     assert_eq!(family(&db, &cf, &SPAN_KEYS), rows(&[("a", "old"), ("d", "old"), ("x", "px")]));
     db.close().unwrap();
 }
+
+/// A commit decision and its prepare agree on how many records there are, or
+/// nothing is installed. The decision's count is how far the watermark moves
+/// and the prepare's record count is how many sequences the install takes, so
+/// a disagreement is either records installed past the watermark — sequences
+/// the next commits are then handed again — or a block reserved wider than
+/// what was installed. Neither engine writes it (the count *is* the record
+/// count), and wavesdb refuses it too: `Corruption`, at the open, both modes.
+/// A decision whose block overflows the sequence space is refused the same
+/// way, before any arithmetic touches it.
+#[test]
+fn a_commit_decision_that_disagrees_with_its_prepare_is_corruption() {
+    // (first sequence, count) of the decision over a two-record prepare;
+    // `None` stands for "the next free sequence".
+    let cases: [(Option<u64>, u64, &str); 6] = [
+        (None, 0, "a count of zero over two records"),
+        (None, 1, "one record short"),
+        (None, 3, "one record over"),
+        (None, u64::MAX, "a count no prepare has"),
+        (Some(u64::MAX), 2, "a block past the end of the sequence space"),
+        (Some(u64::MAX - 1), 3, "a block one sequence too long"),
+    ];
+    for (at, count, what) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let (cf_id, first) = {
+            let db = open_ranged_2pc(&path);
+            let cf = db.create_column_family("a", ColumnFamilyConfig::default()).unwrap();
+            db.put(&cf, b"k3", b"old", Duration::ZERO).unwrap();
+            db.enable_format_capabilities(CAP_PREPARED_RANGE_DELETES).unwrap();
+            db.sync_wal().unwrap();
+            let at = (cf.id(), db.visible_seq_for_tests() + 1);
+            crash(db);
+            at
+        };
+        let segment = append_unified_generation(&path, |_| {});
+        append_raw_unified_frame(
+            &segment,
+            &[
+                raw_record(16, &[0xd0; 16], &cf_id.to_le_bytes()),
+                raw_record(KIND_RANGE_DELETE, &prefixed(cf_id, b"k0"), &prefixed(cf_id, b"k8")),
+                raw_record(KIND_PUT, &prefixed(cf_id, b"k9"), b"v"),
+            ],
+        );
+        let mut commit = at.unwrap_or(first).to_le_bytes().to_vec();
+        commit.extend_from_slice(&count.to_le_bytes());
+        append_raw_unified_frame(&segment, &[raw_record(17, &[0xd0; 16], &commit)]);
+
+        for read_only in [true, false] {
+            let mut opts = Options::new(&path);
+            opts.unified_memtable = true;
+            opts.merge_fns = vec![Arc::new(Concat)];
+            opts.read_only = read_only;
+            let err = DB::open(opts)
+                .err()
+                .unwrap_or_else(|| panic!("{what}, read_only={read_only}: the open succeeded"));
+            assert_eq!(err.kind(), "corruption", "{what}, read_only={read_only}: {err}");
+        }
+    }
+
+    // The control: the same frames with the count the prepare has.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let (cf_id, first) = {
+        let db = open_ranged_2pc(&path);
+        let cf = db.create_column_family("a", ColumnFamilyConfig::default()).unwrap();
+        db.put(&cf, b"k3", b"old", Duration::ZERO).unwrap();
+        db.enable_format_capabilities(CAP_PREPARED_RANGE_DELETES).unwrap();
+        db.sync_wal().unwrap();
+        let at = (cf.id(), db.visible_seq_for_tests() + 1);
+        crash(db);
+        at
+    };
+    let segment = append_unified_generation(&path, |_| {});
+    append_raw_unified_frame(
+        &segment,
+        &[
+            raw_record(16, &[0xd0; 16], &cf_id.to_le_bytes()),
+            raw_record(KIND_RANGE_DELETE, &prefixed(cf_id, b"k0"), &prefixed(cf_id, b"k8")),
+            raw_record(KIND_PUT, &prefixed(cf_id, b"k9"), b"v"),
+        ],
+    );
+    let mut commit = first.to_le_bytes().to_vec();
+    commit.extend_from_slice(&2u64.to_le_bytes());
+    append_raw_unified_frame(&segment, &[raw_record(17, &[0xd0; 16], &commit)]);
+    let db = open_ranged_2pc(&path);
+    let cf = db.get_column_family("a").unwrap();
+    assert_eq!(db.visible_seq_for_tests(), first + 1);
+    assert_eq!(family(&db, &cf, &["k3", "k9"]), rows(&[("k9", "v")]));
+    db.close().unwrap();
+}

@@ -483,6 +483,27 @@
   affected. Nothing on disk changes. Found by the review of prepared range
   deletes.
 
+- **A malformed commit decision reached arithmetic, or installed a
+  transaction beside its own block.** Two things recovery took on trust from
+  a prepared transaction's commit decision, a frame whose CRC says only that
+  its bytes are the ones written:
+  - its block, `commit_seq + count - 1`: one that overflows a `u64` panicked a
+    debug build and wrapped in a release build, moving the watermark to a
+    small number. It is now `Corruption` at decode, the writer refuses to
+    produce it, and every later use forms the sum through one checked
+    function (`wal::decision_block_end`);
+  - its count against the prepare it resolves: the count moved the watermark
+    while the prepare's record count decided how many sequences the install
+    took, and nothing compared them. A count of zero over a prepare of two
+    records installed both and reserved neither, so the next two commits were
+    handed sequences already in the memtable. A commit decision whose count
+    is not its prepare's record count is now `Corruption` at the open, as
+    wavesdb has it, and nothing is installed.
+
+  The read-only wavesdb decoder formed `commit_seq + 1` for a commit at the
+  last sequence; it no longer does. Neither engine writes any of these.
+  Nothing on disk changes. Found by the review of prepared range deletes.
+
 ## 0.20.1 — 2026-12-04
 
 A fix release, four fixes. Upgrade if you run more than one flush worker, which

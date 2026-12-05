@@ -370,6 +370,13 @@ would leave no record carrying those sequences, `next_seq` would restart below
 `commit_seq`, and the next ordinary commit would **reuse** them — a direct
 violation of invariant 5.
 
+`count` **is** the prepare's record count, and recovery holds the pair to it:
+a commit decision whose count differs from the number of records in the
+prepare it resolves is `Corruption` at the open, on either side of the replay
+floor, as in wavesdb. The count moves the watermark and the record count is
+how many sequences the install takes; fewer counted than installed would hand
+the next commits sequences already in the memtable.
+
 **Kind 18 — abort decision.** One frame, `count = 1`: kind 18, `alen = 16`
 (the id), `blen = 0`.
 
@@ -390,6 +397,10 @@ violation of invariant 5.
   record of the frame, so a dropped record would shift each one after it;
 - a frame whose first record is kind 17 or 18 has `count == 1` and `seq == 0`,
   and its `b` slot is exactly 16 bytes (17) or empty (18);
+- a commit decision's block fits the sequence space: `commit_seq + count - 1`
+  does not overflow a `u64` (an empty block, `count = 0`, is any
+  `commit_seq`) — otherwise `Corruption`, and the writer refuses to produce
+  it;
 - a control kind appearing anywhere but as a frame's **first** record is
   `Corruption` — it names a placement no writer produces;
 - an id that is not 16 bytes, or a cf-id list whose length is not a multiple of

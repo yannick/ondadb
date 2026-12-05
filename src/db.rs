@@ -1209,8 +1209,8 @@ impl DbInner {
         // record mentions.
         for d in &recovered.decisions {
             if let Some((commit_seq, count)) = d.commit {
-                if count > 0 {
-                    self.observe_seq(commit_seq + count - 1);
+                if let Some(last) = crate::wal::decision_block_end(commit_seq, count)? {
+                    self.observe_seq(last);
                 }
             }
         }
@@ -1222,11 +1222,29 @@ impl DbInner {
             let decision = recovered.decision_for(&p.id);
             match decision.map(|d| (d.commit, d.gen)) {
                 Some((Some((commit_seq, count)), decision_gen)) => {
+                    // The decision and its prepare agree on the size of the
+                    // block, or nothing is installed. `count` moves the
+                    // watermark and the record count is how many sequences
+                    // the install takes: fewer counted than installed and the
+                    // next commits are handed sequences already in the
+                    // memtable; more, and the block is not this prepare's.
+                    // No writer produces either (the count IS the record
+                    // count), so it is refused whole — also below the floor,
+                    // where nothing would be installed: the pair is damaged
+                    // whichever side of the floor it lies on.
+                    if count != p.records.len() as u64 {
+                        return Err(OndaError::Corruption(format!(
+                            "wal: commit decision of prepared transaction {:02x?} names {count} \
+                             records, its prepare holds {}",
+                            p.id,
+                            p.records.len()
+                        )));
+                    }
                     // Watermark BEFORE data: a decision whose records fail to
                     // apply must still have reserved its sequences, or the next
                     // ordinary commit reuses them (invariant 5).
-                    if count > 0 {
-                        self.observe_seq(commit_seq + count - 1);
+                    if let Some(last) = crate::wal::decision_block_end(commit_seq, count)? {
+                        self.observe_seq(last);
                     }
                     // Below the replay floor the decision's generation was
                     // flushed, and its records went into that generation's
@@ -1332,6 +1350,9 @@ impl DbInner {
         if items.is_empty() {
             return Ok(());
         }
+        // Record `i` lands at `commit_seq + i`; the block is checked once,
+        // here, rather than trusted from the decoder at a distance.
+        crate::wal::decision_block_end(commit_seq, items.len() as u64)?;
         unified.apply_memtable_only(&items, commit_seq)
     }
 

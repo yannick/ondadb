@@ -690,6 +690,25 @@ fn raw_to_point(r: &RawRecord<'_>) -> Record {
     }
 }
 
+/// The last sequence of the block a commit decision names — `commit_seq` to
+/// `commit_seq + count - 1` — or `None` for an empty block.
+///
+/// The one place that sum is formed. A block that runs past the end of the
+/// sequence space is `Corruption`: no writer reserves one, and the decoder
+/// refuses it through this function, as does everything that later moves the
+/// watermark or installs records by a decision, so none of them depends on
+/// the decoder having been the first to look.
+pub(crate) fn decision_block_end(commit_seq: u64, count: u64) -> Result<Option<u64>> {
+    let Some(last) = count.checked_sub(1) else {
+        return Ok(None);
+    };
+    commit_seq.checked_add(last).map(Some).ok_or_else(|| {
+        OndaError::Corruption(format!(
+            "wal: commit decision's block {commit_seq}+{count} overflows the sequence space"
+        ))
+    })
+}
+
 /// The 16-byte transaction id in a control record's `a` slot.
 fn control_id(a: &[u8]) -> Result<[u8; 16]> {
     a.try_into().map_err(|_| {
@@ -919,6 +938,7 @@ fn decode_control_frame(
             }
             let commit_seq = u64::from_le_bytes(head.b[..8].try_into().unwrap());
             let count = u64::from_le_bytes(head.b[8..].try_into().unwrap());
+            decision_block_end(commit_seq, count)?;
             Ok(ReplayRecord::Decision {
                 id,
                 commit: Some((commit_seq, count)),
@@ -1538,6 +1558,12 @@ impl Wal {
         let mut payload = Vec::new();
         let kind = match commit {
             Some((commit_seq, count)) => {
+                // What a reader would refuse is refused before it is written.
+                if decision_block_end(commit_seq, count).is_err() {
+                    return Err(OndaError::InvalidArgs(format!(
+                        "commit decision's block {commit_seq}+{count} overflows the sequence space"
+                    )));
+                }
                 payload.extend_from_slice(&commit_seq.to_le_bytes());
                 payload.extend_from_slice(&count.to_le_bytes());
                 crate::format::KIND_COMMIT_DECISION
@@ -3595,6 +3621,56 @@ mod tests {
             body.extend_from_slice(&control_body(kind, 0, &7u64.to_be_bytes(), b"v", 0));
             decode_envelope_any(&control_payload(2, &body)).expect("an empty user key");
         }
+    }
+    /// A commit decision names a block of sequences, `commit_seq` to
+    /// `commit_seq + count - 1`, and everything recovery does with it is
+    /// arithmetic on those two fields. A block that runs past the end of the
+    /// sequence space is bytes no writer produces: `Corruption` here, so no
+    /// later addition can wrap (release) or panic (debug) on it.
+    #[test]
+    fn commit_decision_whose_block_overflows_is_corruption() {
+        let decode = |seq: u64, count: u64| {
+            let frame = decision_frame(&TXN_ID, Some((seq, count)));
+            decode_envelope_any(&frame[HEADER_SIZE..])
+        };
+        for (seq, count) in [
+            (u64::MAX, 2),
+            (2, u64::MAX),
+            (u64::MAX - 5, 7),
+            (u64::MAX, u64::MAX),
+            (1 << 63, (1 << 63) + 1),
+        ] {
+            let err = decode(seq, count).expect_err("the block overflows u64");
+            assert_eq!(err.kind(), "corruption", "({seq}, {count}): {err}");
+        }
+        // The edges that do fit: an empty block anywhere, and a block ending
+        // exactly at the last sequence.
+        for (seq, count) in [(u64::MAX, 0), (u64::MAX, 1), (1, u64::MAX), (u64::MAX - 5, 6), (0, 0)] {
+            let got = decode(seq, count).unwrap_or_else(|e| panic!("({seq}, {count}): {e}"));
+            assert!(
+                matches!(&got[..], [ReplayRecord::Decision { commit: Some(c), .. }] if *c == (seq, count)),
+                "({seq}, {count})"
+            );
+        }
+        assert_eq!(decision_block_end(7, 0).unwrap(), None);
+        assert_eq!(decision_block_end(7, 3).unwrap(), Some(9));
+        assert_eq!(decision_block_end(u64::MAX, 2).unwrap_err().kind(), "corruption");
+
+        // The writer never produces one either.
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(
+            dir.path().join("unified-wal-0.log"),
+            SyncMode::Full,
+            Duration::ZERO,
+            SegmentId::unified(0),
+        )
+        .unwrap();
+        let err = wal
+            .append_decision(ENVELOPE_SCHEMA_UNIFIED, &TXN_ID, Some((u64::MAX, 2)))
+            .expect_err("no writer produces it");
+        assert_eq!(err.kind(), "invalid_args", "{err}");
+        wal.append_decision(ENVELOPE_SCHEMA_UNIFIED, &TXN_ID, Some((u64::MAX, 1))).unwrap();
+        wal.close().unwrap();
     }
     /// A control frame's record count comes straight from the frame, and the
     /// frame's CRC proves only that the bytes are the ones written. A count
