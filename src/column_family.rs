@@ -171,15 +171,17 @@ impl Drop for PreparedRotation {
         let Some((_, new_path, new_wal)) = self.next.take() else {
             return;
         };
-        {
-            let mut g = self.cf.rot.lock();
-            g.preparing = false;
-            self.cf.cond.notify_all();
-        }
+        // The segment goes first and the claim last. A forced rotation
+        // waiting for the claim opens this same generation's path: let in
+        // while the files were still there it adopted them as the active WAL,
+        // and the unlink below then removed the log under every later commit.
         if let Some(w) = new_wal {
             let _ = w.close();
             crate::wal::remove_wal_files(&new_path);
         }
+        let mut g = self.cf.rot.lock();
+        g.preparing = false;
+        self.cf.cond.notify_all();
     }
 }
 
@@ -4340,6 +4342,47 @@ mod tests {
     /// flushes, ingestions and compactions, in both layouts, read at the head
     /// and at pinned snapshots — `get`, `get_into` and `multi_get` must answer exactly what
     /// the exhaustive reference (every candidate table probed) answers.
+    /// As `unified::tests::a_dropped_prepared_rotation_releases_its_claim_after_its_segment`:
+    /// a forced rotation waiting for an abandoned one's claim must not find
+    /// that rotation's segment still on its way out.
+    #[test]
+    fn a_dropped_prepared_rotation_releases_its_claim_after_its_segment() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::db::DB::open(crate::config::Options::new(dir.path().to_str().unwrap()))
+                .unwrap();
+            let cf = db
+                .create_column_family("m", crate::config::ColumnFamilyConfig::default())
+                .unwrap();
+            db.put(&cf, b"a", b"1", std::time::Duration::ZERO).unwrap();
+            let first = cf.state.read().wal_gen;
+            let next = cf.prepare_rotation(true).expect("a non-empty memtable");
+            let waiter = {
+                let cf = cf.clone();
+                std::thread::spawn(move || cf.rotate_memtable(true))
+            };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(next);
+            waiter.join().unwrap();
+
+            assert_eq!(cf.state.read().wal_gen, first + 1);
+            assert!(
+                std::path::Path::new(&cf.wal_path(first + 1)).exists(),
+                "the active WAL segment was unlinked by the abandoned rotation"
+            );
+            // A commit after it survives a reopen that has only the WAL.
+            db.put(&cf, b"b", b"2", std::time::Duration::ZERO).unwrap();
+            drop(cf);
+            drop(db);
+            let db = crate::db::DB::open(crate::config::Options::new(dir.path().to_str().unwrap()))
+                .unwrap();
+            let cf = db.get_column_family("m").unwrap();
+            assert_eq!(db.get(&cf, b"a").unwrap(), b"1");
+            assert_eq!(db.get(&cf, b"b").unwrap(), b"2");
+            db.close().unwrap();
+        }
+    }
+
     #[test]
     fn point_read_early_exit_matches_exhaustive() {
         use std::time::Duration;

@@ -177,15 +177,14 @@ impl Drop for PreparedUnifiedRotation {
         let Some((_, new_path, new_wal)) = self.next.take() else {
             return;
         };
-        {
-            let mut g = self.store.rot.lock();
-            g.preparing = false;
-            self.store.cond.notify_all();
-        }
+        // The segment first, the claim last: see `PreparedRotation`'s drop.
         if let Some(w) = new_wal {
             let _ = w.close();
             wal::remove_wal_files(&new_path);
         }
+        let mut g = self.store.rot.lock();
+        g.preparing = false;
+        self.store.cond.notify_all();
     }
 }
 
@@ -1580,6 +1579,42 @@ mod tests {
         let s = store.state.read();
         assert_eq!(s.wal_gen, first + 1);
         assert_eq!(s.imm.len(), 1);
+    }
+
+    /// The claim is the last thing an abandoned rotation gives back. A forced
+    /// rotation waiting for it opens the same generation's path: released
+    /// before the unused segment was unlinked, the claim let the waiter adopt
+    /// that segment as the active WAL, and the unlink then took it away under
+    /// every commit that followed.
+    #[test]
+    fn a_dropped_prepared_rotation_releases_its_claim_after_its_segment() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = test_store(&dir);
+            let first = store.state.read().wal_gen;
+            store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
+            let next = store.prepare_rotation(true).expect("a non-empty memtable");
+            let waiter = {
+                let store = store.clone();
+                std::thread::spawn(move || store.rotate(true))
+            };
+            // Let the forced rotation reach its wait for the claim.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(next);
+            waiter.join().unwrap();
+
+            assert_eq!(store.state.read().wal_gen, first + 1);
+            let active = wal_path(dir.path().to_str().unwrap(), first + 1);
+            assert!(
+                std::path::Path::new(&active).exists(),
+                "the active WAL segment was unlinked by the abandoned rotation"
+            );
+            // And it is the file commits go to.
+            let before = wal_len(&dir, first + 1);
+            store.apply_with_ranges(&[(7, record(b"b", 2))], &[]).unwrap();
+            store.sync_wal().unwrap();
+            assert!(wal_len(&dir, first + 1) > before, "a commit reached no file");
+        }
     }
 
     #[test]
