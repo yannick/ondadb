@@ -23,6 +23,9 @@ use crate::storage::{ReadHandle, Storage};
 pub struct Reader {
     klog_path: String,
     vlog_path: String,
+    /// The klog's length in bytes, taken once at open: what bounds every
+    /// block handle the index names (`index_handle`).
+    klog_len: u64,
     storage: Arc<dyn Storage>,
     bc: Arc<BlockCache>,
     file_id: u64,
@@ -177,6 +180,58 @@ const VLOG_SLOT_EMPTY: u64 = u64::MAX;
 /// drives by hand returns.
 pub(crate) type PointResult = (Option<Vec<u8>>, u64, bool, bool, u64);
 
+/// The deepest B+tree index the reader follows, root included.
+///
+/// The walk recurses once per level, and the levels are whatever the bytes
+/// say. A tree in which every internal node has at least two children is at
+/// most 64 deep over any number of blocks a `u64` can count (the writer's
+/// fan-out of 256 gives eight), so no table a writer produces comes near
+/// this, and a table that does is refused before it can run the stack out.
+const MAX_BTREE_DEPTH: usize = 64;
+
+/// The fewest bytes one index entry can take. A leaf or flat-index entry is a
+/// key length, a sequence and a block handle's offset and length, one uvarint
+/// byte each with an empty key; an internal B+tree entry has no sequence.
+const MIN_LEAF_ENTRY_BYTES: usize = 4;
+const MIN_INTERNAL_ENTRY_BYTES: usize = 3;
+
+/// Refuse an index entry count the rest of its block cannot hold.
+///
+/// The count is read from a CRC-verified block, which proves the bytes are
+/// the ones written and nothing about what they say. It sizes the index
+/// vector, so it is checked against the bytes that follow before it does: a
+/// count of `2^62` was a "capacity overflow" panic, and a smaller lie a
+/// request for gigabytes, where both are `Corruption`.
+fn check_index_count(count: u64, remaining: usize, min_entry_bytes: usize) -> Result<()> {
+    if count > (remaining / min_entry_bytes) as u64 {
+        return Err(OndaError::Corruption(format!(
+            "sst: index block promises {count} entries in {remaining} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Make room in `out` for a separated value of `len` bytes, or say why not.
+///
+/// `len` is the logical length a table entry claims for a value stored
+/// elsewhere, so nothing bounds it but the entry itself. `Vec::reserve` on a
+/// length no buffer can have panics; here that is `Corruption` (no value is
+/// longer than `isize::MAX`), and an allocator that refuses a possible length
+/// is `Memory` — an error either way, never a panic or an abort.
+pub(crate) fn reserve_value(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if out.try_reserve(len).is_ok() {
+        return Ok(());
+    }
+    if out.len().checked_add(len).is_none_or(|total| total > isize::MAX as usize) {
+        return Err(OndaError::Corruption(format!(
+            "sst: an entry claims a separated value of {len} bytes"
+        )));
+    }
+    Err(OndaError::Memory(format!(
+        "sst: cannot allocate {len} bytes for a separated value"
+    )))
+}
+
 fn append_vlog_payload(
     compression: Compression,
     payload: &[u8],
@@ -190,6 +245,9 @@ fn append_vlog_payload(
         out.extend_from_slice(payload);
         return Ok(());
     }
+    // The codecs size their output from `expected_len`, the entry's own
+    // claim; ask for that room here first, where a refusal is an error.
+    reserve_value(out, expected_len)?;
     let raw = crate::compress::decompress(compression, payload, expected_len)?;
     if raw.len() != expected_len {
         return Err(corrupt());
@@ -309,6 +367,7 @@ impl Reader {
         let mut r = Reader {
             klog_path: klog_path.to_string(),
             vlog_path: vlog_path_for(klog_path),
+            klog_len: 0,
             storage,
             bc,
             file_id,
@@ -347,6 +406,7 @@ impl Reader {
         r.bytewise = r.cmp.is_bytewise();
         let f = r.storage.open_read(klog_path)?;
         let size = f.size()?;
+        r.klog_len = size;
         // The last FOOTER_SIZE bytes hold either family's footer: epoch 1's is
         // 96 bytes, 0.9's is 64 plus a 16-byte aux handle ahead of it.
         let tail_len = size.min(FOOTER_SIZE as u64) as usize;
@@ -490,6 +550,21 @@ impl Reader {
         Ok(Arc::new(r))
     }
 
+    /// A block handle named by the index, refused unless it lies inside the
+    /// klog. The footer's own handles are checked when the footer is decoded;
+    /// these come from index blocks, and `read_block_at` sizes its buffer
+    /// from the length, so a handle is bounded here, once, at open — not on
+    /// every block read.
+    fn index_handle(&self, offset: u64, length: u64) -> Result<BlockHandle> {
+        if offset > self.klog_len || length > self.klog_len - offset {
+            return Err(OndaError::Corruption(format!(
+                "sst: index names a block at {offset}+{length}, past the end of a {}-byte klog",
+                self.klog_len
+            )));
+        }
+        Ok(BlockHandle { offset, length })
+    }
+
     fn decode_index(&mut self, mut p: &[u8]) -> Result<()> {
         let (mk_len, n) = uvarint(p).ok_or_else(corrupt)?;
         p = &p[n..];
@@ -501,6 +576,7 @@ impl Reader {
         p = &p[mk_len..];
         let (count, n) = uvarint(p).ok_or_else(corrupt)?;
         p = &p[n..];
+        check_index_count(count, p.len(), MIN_LEAF_ENTRY_BYTES)?;
         self.index = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let (klen, n) = uvarint(p).ok_or_else(corrupt)?;
@@ -517,13 +593,11 @@ impl Reader {
             p = &p[n..];
             let (length, n) = uvarint(p).ok_or_else(corrupt)?;
             p = &p[n..];
+            let handle = self.index_handle(off, length)?;
             self.index.push(IndexEntry {
                 user_key: key,
                 seq,
-                handle: BlockHandle {
-                    offset: off,
-                    length,
-                },
+                handle,
             });
         }
         self.max_key = self
@@ -536,8 +610,23 @@ impl Reader {
 
     /// Reconstruct the flat index from a B+tree (hybrid klog) by walking from the
     /// root down to the leaves in key order.
+    ///
+    /// The one structure in a table that is read by following stored offsets
+    /// from block to block, so the walk is bounded by what a tree is rather
+    /// than by what the bytes say (each node is CRC-valid on its own, which
+    /// says nothing about how they link):
+    ///
+    /// - **a child lies wholly before its parent.** The index is written
+    ///   bottom-up, every node after the nodes it names, so offsets strictly
+    ///   fall along any path — which no cycle can satisfy;
+    /// - **at most [`MAX_BTREE_DEPTH`] levels**, the recursion's own bound;
+    /// - **the nodes together are no longer than the klog.** A tree's nodes
+    ///   are disjoint blocks of one file. A node reached by two paths is
+    ///   walked, and charged, twice, so a lattice of shared children — few
+    ///   nodes, exponentially many paths — runs out of file instead of time.
     fn load_btree(&mut self, f: &dyn ReadHandle, root: BlockHandle) -> Result<()> {
-        self.walk_btree_node(f, root, true)?;
+        let mut unclaimed = self.klog_len;
+        self.walk_btree_node(f, root, 0, &mut unclaimed)?;
         self.max_key = self
             .index
             .last()
@@ -546,7 +635,27 @@ impl Reader {
         Ok(())
     }
 
-    fn walk_btree_node(&mut self, f: &dyn ReadHandle, h: BlockHandle, is_root: bool) -> Result<()> {
+    /// One node of [`load_btree`](Self::load_btree)'s walk: `depth` levels
+    /// below the root, with `unclaimed` bytes of the klog not yet taken by a
+    /// node walked before it.
+    fn walk_btree_node(
+        &mut self,
+        f: &dyn ReadHandle,
+        h: BlockHandle,
+        depth: usize,
+        unclaimed: &mut u64,
+    ) -> Result<()> {
+        let bad = |why: String| OndaError::Corruption(format!("sst: B+tree index {why}"));
+        if depth >= MAX_BTREE_DEPTH {
+            return Err(bad(format!("is deeper than {MAX_BTREE_DEPTH} levels")));
+        }
+        *unclaimed = unclaimed.checked_sub(h.length).ok_or_else(|| {
+            bad(format!(
+                "nodes are longer together than the {}-byte klog: a node is shared between parents",
+                self.klog_len
+            ))
+        })?;
+        let is_root = depth == 0;
         let (block, _) = read_block_at(f, h.offset, h.length, self.profile)?;
         let mut p = &block[..];
         if p.is_empty() {
@@ -568,6 +677,7 @@ impl Reader {
         p = &p[n..];
         if node_type == 1 {
             // Leaf: (sep, seq, data_off, data_len) per entry.
+            check_index_count(count, p.len(), MIN_LEAF_ENTRY_BYTES)?;
             for _ in 0..count {
                 let (klen, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
@@ -583,17 +693,16 @@ impl Reader {
                 p = &p[n..];
                 let (length, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
+                let handle = self.index_handle(off, length)?;
                 self.index.push(IndexEntry {
                     user_key: key,
                     seq,
-                    handle: BlockHandle {
-                        offset: off,
-                        length,
-                    },
+                    handle,
                 });
             }
         } else {
             // Internal: (sep, child_off, child_len) per entry; descend in order.
+            check_index_count(count, p.len(), MIN_INTERNAL_ENTRY_BYTES)?;
             let mut children = Vec::with_capacity(count as usize);
             for _ in 0..count {
                 let (klen, n) = uvarint(p).ok_or_else(corrupt)?;
@@ -607,13 +716,19 @@ impl Reader {
                 p = &p[n..];
                 let (length, n) = uvarint(p).ok_or_else(corrupt)?;
                 p = &p[n..];
-                children.push(BlockHandle {
-                    offset: off,
-                    length,
-                });
+                let child = self.index_handle(off, length)?;
+                // `index_handle` bounded the sum by the klog, so it cannot
+                // overflow.
+                if child.offset + child.length > h.offset {
+                    return Err(bad(format!(
+                        "node at {} names a child at {}+{}, which does not lie before it",
+                        h.offset, child.offset, child.length
+                    )));
+                }
+                children.push(child);
             }
             for child in children {
-                self.walk_btree_node(f, child, false)?;
+                self.walk_btree_node(f, child, depth + 1, unclaimed)?;
             }
         }
         Ok(())
@@ -1038,8 +1153,9 @@ impl Reader {
             }
             if entry.has_vlog() {
                 // Exact reservation: the value's length is known, so the one
-                // growth (if any) is to precisely what it needs.
-                out.reserve(entry.val_len);
+                // growth (if any) is to precisely what it needs. Fallible,
+                // because the length is the entry's own claim.
+                reserve_value(out, entry.val_len)?;
                 self.read_separated_into(raw, &entry, out)?;
             } else {
                 out.extend_from_slice(entry.inline_value(raw));
@@ -1526,6 +1642,139 @@ mod tests {
         .unwrap()
     }
 
+    /// A B+tree node of `children`, framed and appended to `klog`: an
+    /// internal node of `(offset, length)` child handles, or — `leaf` — a
+    /// leaf whose entries name data blocks. The root carries an empty min key.
+    fn push_btree_node(klog: &mut Vec<u8>, leaf: bool, root: bool, children: &[(u64, u64)]) -> BlockHandle {
+        use crate::encoding::append_uvarint;
+        let mut p = vec![u8::from(leaf)];
+        if root {
+            append_uvarint(&mut p, 0);
+        }
+        append_uvarint(&mut p, children.len() as u64);
+        for &(offset, length) in children {
+            append_uvarint(&mut p, 1);
+            p.push(b'k');
+            if leaf {
+                append_uvarint(&mut p, 1); // seq
+            }
+            append_uvarint(&mut p, offset);
+            append_uvarint(&mut p, length);
+        }
+        let offset = klog.len() as u64;
+        let length = crate::block::write_block(klog, Compression::None, &p).unwrap() as u64;
+        BlockHandle { offset, length }
+    }
+
+    /// Open a klog that is nothing but the B+tree nodes `build` appends and a
+    /// footer naming the root it returns: every byte CRC-valid.
+    fn open_btree_of(build: impl FnOnce(&mut Vec<u8>) -> BlockHandle) -> Result<Arc<Reader>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.klog");
+        let mut klog = Vec::new();
+        let index = build(&mut klog);
+        klog.extend_from_slice(&crate::sst::encode_footer(&crate::sst::FooterFields {
+            index,
+            bloom: None,
+            num_entries: 0,
+            max_seq: 0,
+            btree: true,
+            caps: 0,
+            aux: None,
+        }));
+        std::fs::write(&path, klog).unwrap();
+        Reader::open(
+            path.to_str().unwrap(),
+            local(),
+            Arc::new(BlockCache::new(1 << 20)),
+            1,
+            default_comparator(),
+            0,
+        )
+    }
+
+    /// The B+tree index is the one on-disk structure read by following stored
+    /// offsets from node to node, and the walk recursed as the bytes told it
+    /// to: a node naming itself or an ancestor never returned, a chain of
+    /// single-child nodes ran the stack out, and a lattice of shared children
+    /// was walked once per path. Every node here is CRC-valid. A tree is
+    /// written bottom-up, so a child lies wholly before its parent; no writer
+    /// nests deeper than `MAX_BTREE_DEPTH`; and a tree's nodes are disjoint
+    /// blocks, so together they are no longer than the file.
+    #[test]
+    fn a_btree_index_is_walked_within_structural_bounds() {
+        let corrupt = |r: Result<Arc<Reader>>, what: &str| {
+            let err = r.err().unwrap_or_else(|| panic!("{what}: the table opened"));
+            assert_eq!(err.kind(), "corruption", "{what}: {err}");
+        };
+        // What a writer produces, in miniature: leaves, then their parent.
+        let r = open_btree_of(|k| {
+            let a = push_btree_node(k, true, false, &[]);
+            let b = push_btree_node(k, true, false, &[]);
+            push_btree_node(k, false, true, &[(a.offset, a.length), (b.offset, b.length)])
+        })
+        .expect("a bottom-up tree");
+        assert!(r.index.is_empty());
+        // Deep, and still a tree: single-child nodes up to the limit.
+        let chain = |levels: usize| {
+            move |k: &mut Vec<u8>| {
+                let mut h = push_btree_node(k, true, false, &[]);
+                for level in 1..levels {
+                    h = push_btree_node(k, false, level + 1 == levels, &[(h.offset, h.length)]);
+                }
+                h
+            }
+        };
+        open_btree_of(chain(MAX_BTREE_DEPTH)).expect("as deep as the limit");
+        corrupt(open_btree_of(chain(MAX_BTREE_DEPTH + 1)), "one level past the limit");
+        corrupt(open_btree_of(chain(200_000)), "a chain as deep as the file is long");
+
+        // A node naming itself. Its handle is known before it is written:
+        // a 13-byte frame header over a 7-byte payload, at offset 0.
+        corrupt(
+            open_btree_of(|k| {
+                let h = push_btree_node(k, false, true, &[(0, 20)]);
+                assert_eq!((h.offset, h.length), (0, 20), "the node names itself");
+                h
+            }),
+            "a node that is its own child",
+        );
+        // Two nodes naming each other: the root at 0 (20 bytes), its child
+        // after it at 20 (19 bytes: no min key).
+        corrupt(
+            open_btree_of(|k| {
+                let root = push_btree_node(k, false, true, &[(20, 19)]);
+                let child = push_btree_node(k, false, false, &[(0, 20)]);
+                assert_eq!((root.offset, root.length, child.offset, child.length), (0, 20, 20, 19));
+                root
+            }),
+            "a child naming its parent",
+        );
+        // No cycle, but the child lies after its parent: not written bottom-up.
+        corrupt(
+            open_btree_of(|k| {
+                let root = push_btree_node(k, false, true, &[(20, 15)]);
+                let leaf = push_btree_node(k, true, false, &[]);
+                assert_eq!((leaf.offset, leaf.length), (20, 15));
+                root
+            }),
+            "a child written after its parent",
+        );
+        // A lattice: forty levels of two nodes, each naming both nodes of the
+        // level below. Bottom-up and shallow, and 2^41 paths from the root.
+        corrupt(
+            open_btree_of(|k| {
+                let mut level = [push_btree_node(k, true, false, &[]), push_btree_node(k, true, false, &[])];
+                for _ in 0..40 {
+                    let both = [(level[0].offset, level[0].length), (level[1].offset, level[1].length)];
+                    level = [push_btree_node(k, false, false, &both), push_btree_node(k, false, false, &both)];
+                }
+                let both = [(level[0].offset, level[0].length), (level[1].offset, level[1].length)];
+                push_btree_node(k, false, true, &both)
+            }),
+            "children shared between parents",
+        );
+    }
     #[test]
     fn restart_trailer_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
@@ -1554,6 +1803,69 @@ mod tests {
         }
     }
 
+    /// The index's entry count, each entry's block handle and a separated
+    /// value's logical length all sit inside CRC-verified blocks — which
+    /// proves the bytes are the ones written, not that they are sane. Each
+    /// used to size an allocation as it stood: a count or a length of `2^62`
+    /// panicked with "capacity overflow" instead of failing the read.
+    #[test]
+    fn index_and_value_lengths_never_size_an_allocation_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = small_reader(dir.path(), 50);
+        let klog_len = std::fs::metadata(dir.path().join("t.klog")).unwrap().len();
+        let reader = Arc::get_mut(&mut r).expect("the only handle");
+
+        // An index of `count` entries, the first one's handle as given.
+        let index = |count: u64, off: u64, length: u64| {
+            let mut p = Vec::new();
+            crate::encoding::append_uvarint(&mut p, 1);
+            p.push(b'a'); // min key
+            crate::encoding::append_uvarint(&mut p, count);
+            crate::encoding::append_uvarint(&mut p, 1);
+            p.push(b'k');
+            crate::encoding::append_uvarint(&mut p, 9); // seq
+            crate::encoding::append_uvarint(&mut p, off);
+            crate::encoding::append_uvarint(&mut p, length);
+            p
+        };
+        reader.decode_index(&index(1, 0, 16)).expect("one entry inside the file");
+        for count in [2, 1 << 32, 1 << 62, u64::MAX] {
+            let err = reader.decode_index(&index(count, 0, 16)).expect_err("a count the block cannot hold");
+            assert_eq!(err.kind(), "corruption", "count {count}: {err}");
+        }
+        for (off, length) in [(0, klog_len + 1), (klog_len, 1), (1, 1 << 62), (u64::MAX, 1), (1 << 62, 1 << 62)] {
+            let err = reader
+                .decode_index(&index(1, off, length))
+                .expect_err("a handle past the end of the file");
+            assert_eq!(err.kind(), "corruption", "handle ({off}, {length}): {err}");
+        }
+        assert!(check_index_count(3, 9, 3).is_ok());
+        assert_eq!(check_index_count(4, 9, 3).unwrap_err().kind(), "corruption");
+
+        // A separated value: the claimed length reserves fallibly, and a
+        // compressed frame is never asked to inflate to a length no buffer
+        // can have.
+        let mut out = b"prefix".to_vec();
+        // Longer than any buffer can be: corruption. Possible in principle
+        // and beyond every address space: the allocator's refusal, reported.
+        for (len, class) in [
+            (usize::MAX, "corruption"),
+            (usize::MAX / 2 + 1, "corruption"),
+            (1 << 62, "memory"),
+        ] {
+            let err = reserve_value(&mut out, len).expect_err("no value is this long");
+            assert_eq!(err.kind(), class, "{len}: {err}");
+            for codec in [Compression::Lz4, Compression::Zstd, Compression::Flate] {
+                let payload = crate::compress::compress(codec, &b"abcdefgh".repeat(64)).unwrap();
+                let err = append_vlog_payload(codec, &payload, len, &mut out)
+                    .expect_err("a frame cannot inflate to this");
+                assert_eq!(err.kind(), class, "{codec:?}, {len}: {err}");
+            }
+        }
+        assert_eq!(out, b"prefix");
+        reserve_value(&mut out, 4096).unwrap();
+        assert!(out.capacity() >= 6 + 4096);
+    }
     #[test]
     fn vlog_payload_append_is_atomic_on_a_length_mismatch() {
         let mut out = b"prefix".to_vec();

@@ -126,6 +126,7 @@ wavesdb table of base entries can still point into shared blob files.
 | 9 | values in shared blob files | read-only (step 2c) | `CapValuesSharedBlobs` (step 2b) |
 | 10 | wavesdb native bodies | read-only (step 2c) | `CapWaves08Bodies` (step 2b; native profile since 2d) |
 | 11 | unified WAL replay floor | `CAP_WAL_FLOOR` | `CapWALFloor` |
+| 12 | range deletes in a prepare frame | `CAP_PREPARED_RANGE_DELETES` | `CapPreparedRangeDeletes` |
 
 Bits 0–6 were assigned identically by both engines independently. 7 was
 wavesdb's alone until ondaDB implemented managed sequence mode in the common
@@ -187,6 +188,18 @@ control records only, so a generation a prepare keeps on disk past its flush
 cannot bring back versions compaction has since changed. `CAP_TXN_DECISIONS`
 implies it. Database-level only: never in a table's footer word. The rules
 are `epoch1.md` § Replay floor.
+
+**Bit 12, `CAP_PREPARED_RANGE_DELETES`** (common profile, the 0.23 minor;
+divergence row L). A prepare frame (kind 16) may hold kind-5 records, the
+range deletes of the transaction it prepares. It implies `CAP_TXN_DECISIONS`
+(and so bits 0 and 11) and `CAP_RANGE_DELETES`, and is taken before the first
+such frame is written. Database-level only: never in a table's footer word.
+wavesdb's native profile needs no bit for this, since its own prepare body
+always could hold a range delete; the bit is for ondaDB's frames, which both
+engines write in the common profile — so ondaDB's read-only open of a native
+catalog (`waves08::KNOWN_CAPS`, still `0xFFF`) refuses the bit beside
+`CAP_WAVES08_BODIES` as `UnsupportedFormat`. The bytes are `epoch1.md`
+§ Kinds 16–18, the reservation rule `semantics.md` § Range deletes.
 
 ## Manifest sections
 

@@ -52,10 +52,17 @@ use crate::format::{
 };
 use crate::manifest::{CfManifest, Manifest, SstMeta, WalLayout};
 
-/// Every capability bit a wavesdb epoch-1 catalog may carry (wavesdb
-/// `format.Epoch1KnownCaps`): ondaDB's (managed mode among them), wavesdb's value
-/// grouping, and the two container bits.
-pub const KNOWN_CAPS: u64 = crate::format::KNOWN_CAPS
+/// Every capability bit a wavesdb catalog may carry (wavesdb
+/// `format.NativeKnownCaps`): ondaDB's (managed mode among them), wavesdb's
+/// value grouping, and the two container bits.
+///
+/// Not `CAP_PREPARED_RANGE_DELETES`: that bit belongs to the common profile.
+/// wavesdb's own prepare body always could hold a range delete, so its native
+/// profile gives the bit no meaning and no writer of either engine sets it
+/// beside `CAP_WAVES08_BODIES`. A catalog that does is refused like any bit
+/// this reader does not know (`UnsupportedFormat`), never guessed at.
+pub const KNOWN_CAPS: u64 = (crate::format::KNOWN_CAPS
+    & !crate::format::CAP_PREPARED_RANGE_DELETES)
     | CAP_MANAGED_MODE
     | CAP_VLOG_GROUPING
     | CAP_VALUES_SHARED_BLOBS

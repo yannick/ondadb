@@ -12,7 +12,11 @@
 //!   with prefixed range bounds, and the 3.2 control frames — prepares
 //!   committed, aborted and undecided, a decision whose prepare is gone, a
 //!   prepare and its decision in different stripes, and a decision retried
-//!   in a later generation.
+//!   in a later generation;
+//! - layout 2 under `CAP_PREPARED_RANGE_DELETES` (generation 9, the only
+//!   segment replayed with a capability word): prepare frames holding range
+//!   deletes (kind 5, both bounds behind one family prefix) between point
+//!   records — committed, aborted and undecided.
 //!
 //! Regenerate with `cargo test --test epoch1_wal_corpus -- --ignored` for a
 //! reviewed format change only.
@@ -23,7 +27,8 @@ use std::time::Duration;
 
 use ondadb::config::SyncMode;
 use ondadb::format::{
-    KIND_DELETE, KIND_MERGE, KIND_PUT, KIND_SINGLE_DELETE,
+    CAP_PREPARED_RANGE_DELETES, KIND_DELETE, KIND_MERGE, KIND_PUT, KIND_RANGE_DELETE,
+    KIND_SINGLE_DELETE,
 };
 use ondadb::wal::{
     EnvelopeRecord, RangeRef, RecordRef, ReplayRecord, SegmentId, Wal, ENVELOPE_SCHEMA_PER_CF,
@@ -34,13 +39,16 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/epoch1-wal")
 }
 
-/// Every segment file, in replay order: generation, then stripe.
-const SEGMENTS: &[(&str, Layout, u64)] = &[
-    ("cf-x/wal-3.log", Layout::PerCf, 3),
-    ("cf-x/wal-3.log.s2", Layout::PerCf, 3),
-    ("unified-wal-7.log", Layout::Unified, 7),
-    ("unified-wal-7.log.s1", Layout::Unified, 7),
-    ("unified-wal-8.log", Layout::Unified, 8),
+/// Every segment file, in replay order: generation, then stripe; and the
+/// catalog capability word it is replayed under. Only a prepared range delete
+/// asks the word anything, so every other segment decodes under an empty one.
+const SEGMENTS: &[(&str, Layout, u64, u64)] = &[
+    ("cf-x/wal-3.log", Layout::PerCf, 3, 0),
+    ("cf-x/wal-3.log.s2", Layout::PerCf, 3, 0),
+    ("unified-wal-7.log", Layout::Unified, 7, 0),
+    ("unified-wal-7.log.s1", Layout::Unified, 7, 0),
+    ("unified-wal-8.log", Layout::Unified, 8, 0),
+    ("unified-wal-9.log", Layout::Unified, 9, CAP_PREPARED_RANGE_DELETES),
 ];
 
 #[derive(Clone, Copy)]
@@ -70,6 +78,18 @@ fn kind(key: &[u8], seq: u64, kind: u64) -> RecordRef<'static> {
     RecordRef {
         kind,
         ..put(key, b"", seq)
+    }
+}
+
+/// A range delete as one record of a prepare frame: `[start, end)` of family
+/// `id`, both bounds behind its prefix, the end in the value slot.
+fn prepared_range(id: u64, start: &[u8], end: &[u8]) -> RecordRef<'static> {
+    RecordRef {
+        key: Box::leak(pk(id, start).into_boxed_slice()),
+        value: Box::leak(pk(id, end).into_boxed_slice()),
+        seq: 0,
+        ttl: 0,
+        kind: KIND_RANGE_DELETE,
     }
 }
 
@@ -225,6 +245,52 @@ fn generate(dir: &Path) {
             .unwrap();
         w.append_batch(&[put(&pk(CF_B, b"y"), b"uy", 25)]).unwrap();
     });
+    // `CAP_PREPARED_RANGE_DELETES`: a prepare frame may hold a range delete.
+    // Record i installs at the decision's first sequence + i, so 0x1a's put of
+    // `d` (400) is under its range delete (401) and its put of `e` (402) is not.
+    write_stripe(dir, "unified-wal-9.log", Layout::Unified, 9, |w| {
+        // Committed: two families, a range delete in each.
+        w.append_prepare(
+            ENVELOPE_SCHEMA_UNIFIED,
+            &id(0x1a),
+            &[CF_A, CF_B],
+            &[
+                put(&pk(CF_A, b"d"), b"D1", 0),
+                prepared_range(CF_A, b"c", b"f"),
+                put(&pk(CF_A, b"e"), b"E1", 0),
+                kind(&pk(CF_B, b"pb"), 0, KIND_DELETE),
+                prepared_range(CF_B, b"m", b"n"),
+            ],
+        )
+        .unwrap();
+        w.append_decision(ENVELOPE_SCHEMA_UNIFIED, &id(0x1a), Some((400, 5)))
+            .unwrap();
+        // Aborted: a range delete alone.
+        w.append_prepare(
+            ENVELOPE_SCHEMA_UNIFIED,
+            &id(0x1b),
+            &[CF_A],
+            &[prepared_range(CF_A, b"a", b"zz")],
+        )
+        .unwrap();
+        w.append_decision(ENVELOPE_SCHEMA_UNIFIED, &id(0x1b), None)
+            .unwrap();
+        // Undecided: its span stays reserved, and nothing of it is visible.
+        w.append_prepare(
+            ENVELOPE_SCHEMA_UNIFIED,
+            &id(0x1c),
+            &[CF_B],
+            &[
+                prepared_range(CF_B, b"q", b"s"),
+                RecordRef {
+                    kind: KIND_MERGE,
+                    ..put(&pk(CF_B, b"t"), b"+4", 0)
+                },
+            ],
+        )
+        .unwrap();
+        w.append_batch(&[put(&pk(CF_A, b"x"), b"ux", 405)]).unwrap();
+    });
     std::fs::write(dir.join("EXPECTED"), dump(dir)).unwrap();
 }
 
@@ -241,11 +307,11 @@ fn hex(b: &[u8]) -> String {
 fn dump(dir: &Path) -> String {
     let mut s = String::new();
     let tmp = tempfile::tempdir().unwrap();
-    for (name, layout, generation) in SEGMENTS {
+    for (name, layout, generation, caps) in SEGMENTS {
         let alone = tmp.path().join("alone.log");
         std::fs::copy(dir.join(name), &alone).unwrap();
         let _ = writeln!(s, "segment {name}");
-        let last = Wal::replay(&alone, seg(*layout, *generation), |rec| {
+        let last = Wal::replay_with_caps(&alone, seg(*layout, *generation), *caps, |rec| {
             let _ = match rec {
                 ReplayRecord::Point(r) => writeln!(
                     s,
@@ -295,7 +361,7 @@ fn dump(dir: &Path) -> String {
 }
 
 fn files() -> Vec<String> {
-    let mut v: Vec<String> = SEGMENTS.iter().map(|(n, _, _)| n.to_string()).collect();
+    let mut v: Vec<String> = SEGMENTS.iter().map(|(n, _, _, _)| n.to_string()).collect();
     v.push("EXPECTED".into());
     v
 }
@@ -353,4 +419,32 @@ fn the_committed_segments_replay_as_documented() {
     .unwrap();
     // Control frames raise nothing: the newest data record is seq 24.
     assert_eq!((decisions, last), (4, 24));
+}
+
+/// Generation 9 is readable only under `CAP_PREPARED_RANGE_DELETES`: the same
+/// bytes replayed under a word without the bit are `Corruption`, not a clean
+/// end of the log and not `UnsupportedFormat` — no writer produces a range
+/// delete in a prepare frame without first taking the bit.
+#[test]
+fn the_prepared_range_delete_segment_needs_its_capability() {
+    let path = fixture_dir().join("unified-wal-9.log");
+    let (mut prepares, mut ranges) = (0, 0);
+    let last = Wal::replay_with_caps(&path, SegmentId::unified(9), CAP_PREPARED_RANGE_DELETES, |r| {
+        if let ReplayRecord::Prepare { records, .. } = r {
+            prepares += 1;
+            ranges += records.iter().filter(|r| r.kind == KIND_RANGE_DELETE).count();
+        }
+        Ok(())
+    })
+    .unwrap();
+    // A prepare raises nothing: the only data record is seq 405.
+    assert_eq!((prepares, ranges, last), (3, 4, 405));
+
+    for caps in [0, ondadb::format::KNOWN_CAPS & !CAP_PREPARED_RANGE_DELETES] {
+        let err = Wal::replay_with_caps(&path, SegmentId::unified(9), caps, |_| Ok(()))
+            .expect_err("a prepared range delete without bit 12");
+        assert_eq!(err.kind(), "corruption", "caps {caps:#x}: {err}");
+    }
+    let err = Wal::replay(&path, SegmentId::unified(9), |_| Ok(())).expect_err("the empty word");
+    assert_eq!(err.kind(), "corruption", "{err}");
 }

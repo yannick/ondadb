@@ -7,8 +7,9 @@
 //! prepare on its own — not on a timeout, not at close, not at open.
 //!
 //! Two structures do the work. The [`PreparedRegistry`] holds every unresolved
-//! prepare, keyed both by id (for resolve) and by `(cf_id, user key)` (for the
-//! reservation check every commit performs under `commit_mu`). [`WalGenState`]
+//! prepare, keyed both by id (for resolve) and by what it reserves (for the
+//! reservation check every commit performs under `commit_mu`): a point write
+//! reserves `(cf_id, user key)`, a range delete the half-open span it deletes. [`WalGenState`]
 //! holds the WAL generation pins: a generation may not be unlinked while a
 //! prepare or a not-yet-durable decision still lives in it.
 //!
@@ -20,6 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use crate::comparator::ComparatorRef;
 use crate::error::{OndaError, Result};
 
 /// One buffered write of a prepared transaction, as `(offset, len)` ranges into
@@ -32,11 +34,21 @@ use crate::error::{OndaError, Result};
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedWrite {
     pub cf_id: u64,
+    /// The user key; a range delete's start bound.
     pub key: (usize, usize),
+    /// The value; a range delete's exclusive end bound, as a user key.
     pub value: (usize, usize),
     pub ttl: i64,
     /// Record kind; see [`crate::wal::Record::kind`].
     pub kind: u64,
+}
+
+impl PreparedWrite {
+    /// Whether this write is a range delete (kind 5): `key` and `value` are
+    /// then the span's bounds, and it reserves the span rather than a key.
+    pub fn is_range(&self) -> bool {
+        self.kind == crate::format::KIND_RANGE_DELETE
+    }
 }
 
 /// One unresolved prepared transaction.
@@ -94,12 +106,143 @@ pub struct PreparedInfo {
     pub cf_ids: Vec<u64>,
 }
 
-/// Reservation registry: every unresolved prepare, by id and by reserved key.
+/// What a reservation probe ran into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// A key a prepared point write (or merge operand) reserves.
+    Key(Vec<u8>),
+    /// The half-open span `[start, end)` a prepared range delete reserves.
+    Span { start: Vec<u8>, end: Vec<u8> },
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Held::Key(key) => write!(f, "key {key:?}"),
+            Held::Span { start, end } => write!(f, "key range [{start:?}, {end:?})"),
+        }
+    }
+}
+
+/// A reservation another writer collided with: who holds it, and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReservationHit {
+    pub owner: [u8; 16],
+    pub held: Held,
+}
+
+/// One span a prepared range delete holds: `[start, end)` of one family.
+#[derive(Debug)]
+struct ReservedSpan {
+    start: Vec<u8>,
+    end: Vec<u8>,
+    owner: [u8; 16],
+}
+
+impl ReservedSpan {
+    fn hit(&self) -> ReservationHit {
+        ReservationHit {
+            owner: self.owner,
+            held: Held::Span {
+                start: self.start.clone(),
+                end: self.end.clone(),
+            },
+        }
+    }
+}
+
+/// The spans reserved in one column family, ordered for a logarithmic probe.
+///
+/// A point write probes this on **every commit** made while a prepared range
+/// delete is undecided, so the probe is a binary search rather than a walk:
+/// `spans` is sorted by start bound, and `reach[i]` names the span among
+/// `spans[..=i]` whose end is greatest. A key is covered exactly when the
+/// widest-reaching span that starts at or before it ends after it, and that
+/// span is then the witness — it starts at or before the key and ends past it.
+/// The same argument answers "does anything overlap `[start, end)`" from the
+/// spans starting before `end`. Nothing here assumes the spans are disjoint:
+/// one transaction may hold overlapping spans, and recovery registers whatever
+/// the log holds.
+///
+/// The order is the family's own comparator, held here because a registry
+/// keyed by durable id has no handle to ask. It cannot go stale: a family's
+/// comparator is fixed for its life (invariant 7), and a family an unresolved
+/// prepare touches can be neither dropped nor cleared.
+#[derive(Debug)]
+struct CfSpans {
+    cmp: ComparatorRef,
+    spans: Vec<ReservedSpan>,
+    reach: Vec<usize>,
+}
+
+impl CfSpans {
+    fn new(cmp: ComparatorRef) -> CfSpans {
+        CfSpans {
+            cmp,
+            spans: Vec::new(),
+            reach: Vec::new(),
+        }
+    }
+
+    /// Restore the order and the reach index after `spans` changed.
+    ///
+    /// A full rebuild rather than an incremental insert: it runs once per
+    /// prepare, resolve or abort, never on the commit path, and a prefix
+    /// maximum has to be recomputed from the change onward in any case.
+    fn rebuild(&mut self) {
+        let cmp = self.cmp.clone();
+        self.spans.sort_by(|a, b| cmp.compare(&a.start, &b.start));
+        self.reach.clear();
+        let mut widest = 0usize;
+        for (i, span) in self.spans.iter().enumerate() {
+            if cmp.compare(&span.end, &self.spans[widest].end).is_gt() {
+                widest = i;
+            }
+            self.reach.push(widest);
+        }
+    }
+
+    /// The widest-reaching span among the first `n`, if `n > 0`.
+    fn widest_of_first(&self, n: usize) -> Option<&ReservedSpan> {
+        Some(&self.spans[self.reach[n.checked_sub(1)?]])
+    }
+
+    /// A reserved span covering `key`, if any.
+    fn covering(&self, key: &[u8]) -> Option<&ReservedSpan> {
+        let n = self
+            .spans
+            .partition_point(|s| self.cmp.compare(&s.start, key).is_le());
+        self.widest_of_first(n)
+            .filter(|s| self.cmp.compare(&s.end, key).is_gt())
+    }
+
+    /// A reserved span overlapping `[start, end)`, if any.
+    fn overlapping(&self, start: &[u8], end: &[u8]) -> Option<&ReservedSpan> {
+        let n = self
+            .spans
+            .partition_point(|s| self.cmp.compare(&s.start, end).is_lt());
+        self.widest_of_first(n)
+            .filter(|s| self.cmp.compare(&s.end, start).is_gt())
+    }
+}
+
+/// Reservation registry: every unresolved prepare, by id and by what it holds.
+///
+/// Every field is guarded by the one mutex that wraps the registry
+/// (`DbInner::prepared`). A reservation is *decided* under `commit_mu` as
+/// well: a commit probes and applies, and a prepare validates and registers,
+/// inside one `commit_mu` acquisition each, which is what makes
+/// first-preparer-wins hold for a span exactly as it does for a key.
 #[derive(Debug, Default)]
 pub(crate) struct PreparedRegistry {
     by_id: HashMap<[u8; 16], PreparedEntry>,
     /// `(cf.id(), user key) -> owning transaction id`. First preparer wins.
     by_key: HashMap<(u64, Vec<u8>), [u8; 16]>,
+    /// `cf.id() -> the spans prepared range deletes hold in that family`.
+    /// Empty — not merely holding empty sets — whenever no prepared range
+    /// delete is undecided, so the point path's extra probe is one
+    /// `is_empty` in every database that never prepares one.
+    spans: HashMap<u64, CfSpans>,
     /// Ids that are resolved but whose WAL generations are not both unlinked.
     ///
     /// An id may only be reused once its prepare *and* its decision are off
@@ -123,40 +266,77 @@ impl PreparedRegistry {
         self.by_id.len()
     }
 
-    /// Whether any key is reserved. The ordinary commit path's fast exit.
+    /// Whether nothing is reserved. The ordinary commit path's fast exit.
     pub fn is_empty(&self) -> bool {
-        self.by_key.is_empty()
+        self.by_key.is_empty() && self.spans.is_empty()
     }
 
-    /// The transaction reserving `(cf_id, key)`, if any.
-    pub fn owner_of(&self, cf_id: u64, key: &[u8]) -> Option<[u8; 16]> {
-        // The probe allocates only when the registry is non-empty, and the
-        // ordinary commit path checks `is_empty` before ever calling this.
-        self.by_key.get(&(cf_id, key.to_vec())).copied()
-    }
-
-    /// The transaction reserving any key inside `[start, end)` of `cf_id`,
-    /// under `cmp`, with the reserved key that matched.
+    /// The reservation a **point write** to `(cf_id, key)` collides with, if
+    /// any: the key itself, reserved by a prepared point write, or a span a
+    /// prepared range delete holds over it.
     ///
-    /// A **range delete** covering a reserved key is another writer changing
-    /// it, so it has to be refused like a point write to that key — and a hash
-    /// probe cannot answer a span. This is a linear scan of the registry, which
-    /// is what the shape allows: the registry holds one entry per unresolved
-    /// prepare (normally none), and range deletes are documented as rare and
-    /// bulk. The ordinary point path never reaches here.
-    pub fn owner_in_range(
+    /// The span has to refuse the write for the same reason the key does. The
+    /// prepared delete takes its sequence at the decision, so a write let in
+    /// under it now would be erased by a delete that was, to every caller,
+    /// already in place when the write was acknowledged.
+    pub fn conflict_for_key(&self, cf_id: u64, key: &[u8]) -> Option<ReservationHit> {
+        // The probe allocates only when a key is reserved, and the ordinary
+        // commit path checks `is_empty` before ever calling this.
+        if !self.by_key.is_empty() {
+            if let Some(owner) = self.by_key.get(&(cf_id, key.to_vec())) {
+                return Some(ReservationHit {
+                    owner: *owner,
+                    held: Held::Key(key.to_vec()),
+                });
+            }
+        }
+        if self.spans.is_empty() {
+            return None;
+        }
+        self.spans.get(&cf_id)?.covering(key).map(ReservedSpan::hit)
+    }
+
+    /// The transaction reserving `(cf_id, key)`, by key or by span.
+    #[cfg(test)]
+    pub fn owner_of(&self, cf_id: u64, key: &[u8]) -> Option<[u8; 16]> {
+        self.conflict_for_key(cf_id, key).map(|hit| hit.owner)
+    }
+
+    /// The reservation a **range delete** of `[start, end)` in `cf_id`
+    /// collides with, if any: a reserved span it overlaps, or a reserved key
+    /// it covers, wherever in the interval that is.
+    ///
+    /// A range delete covering a reserved key is another writer changing it,
+    /// so it has to be refused like a point write to that key — and a hash
+    /// probe cannot answer a span. The reserved *keys* are therefore walked,
+    /// which is what a hash map allows: the registry holds the writesets of
+    /// the unresolved prepares (normally none), and range deletes are
+    /// documented as rare and bulk. The reserved *spans* are probed in
+    /// logarithmic time, as for a point. The ordinary point path never
+    /// reaches here.
+    pub fn conflict_for_span(
         &self,
         cf_id: u64,
-        cmp: &crate::comparator::ComparatorRef,
+        cmp: &ComparatorRef,
         start: &[u8],
         end: &[u8],
-    ) -> Option<([u8; 16], Vec<u8>)> {
+    ) -> Option<ReservationHit> {
+        if let Some(span) = self
+            .spans
+            .get(&cf_id)
+            .and_then(|spans| spans.overlapping(start, end))
+        {
+            return Some(span.hit());
+        }
         self.by_key
             .iter()
             .find(|((cf, key), _)| {
                 *cf == cf_id && cmp.compare(start, key).is_le() && cmp.compare(end, key).is_gt()
             })
-            .map(|((_, key), id)| (*id, key.clone()))
+            .map(|((_, key), id)| ReservationHit {
+                owner: *id,
+                held: Held::Key(key.clone()),
+            })
     }
 
     /// Whether `id` names a live prepare, or one whose generations are still
@@ -201,16 +381,50 @@ impl PreparedRegistry {
         Ok(())
     }
 
-    /// Register a prepare, reserving every key it writes.
+    /// Register a prepare, reserving every key it writes and every span it
+    /// deletes.
     ///
-    /// The caller has already checked for key overlap and for a duplicate id
-    /// under `commit_mu`; this is the state change alone, so the check and the
+    /// The caller has already checked for overlap and for a duplicate id under
+    /// `commit_mu`; this is the state change alone, so the check and the
     /// registration cannot be split by another writer.
-    pub fn register(&mut self, entry: PreparedEntry) {
+    ///
+    /// `cmp_of` gives the comparator of a family by its durable id. It is
+    /// asked only for a family this prepare holds a range delete in and that
+    /// holds no span yet.
+    pub fn register(&mut self, entry: PreparedEntry, cmp_of: impl Fn(u64) -> ComparatorRef) {
         debug_assert!(!self.knows(&entry.id));
-        for (cf_id, key, _, _) in entry.records() {
-            self.by_key.insert((cf_id, key.to_vec()), entry.id);
+        let mut spanned: Vec<u64> = Vec::new();
+        for (cf_id, key, value, write) in entry.records() {
+            if !write.is_range() {
+                self.by_key.insert((cf_id, key.to_vec()), entry.id);
+                continue;
+            }
+            let spans = self
+                .spans
+                .entry(cf_id)
+                .or_insert_with(|| CfSpans::new(cmp_of(cf_id)));
+            // `[start, end)` with `end` at or before `start` holds no key, so
+            // it reserves nothing. `delete_range` refuses it; only a frame no
+            // writer produced can carry it here, and admitting it would let
+            // the reach index name a span that covers nothing as a witness.
+            if spans.cmp.compare(key, value).is_lt() {
+                spans.spans.push(ReservedSpan {
+                    start: key.to_vec(),
+                    end: value.to_vec(),
+                    owner: entry.id,
+                });
+            }
+            if !spanned.contains(&cf_id) {
+                spanned.push(cf_id);
+            }
         }
+        for cf_id in spanned {
+            if let Some(spans) = self.spans.get_mut(&cf_id) {
+                spans.rebuild();
+            }
+        }
+        // No family may be left holding an empty set (see `spans`).
+        self.spans.retain(|_, spans| !spans.spans.is_empty());
         self.bytes = self.bytes.saturating_add(entry.bytes);
         self.by_id.insert(entry.id, entry);
     }
@@ -220,8 +434,15 @@ impl PreparedRegistry {
     /// The cap governs *new* prepares. Refusing to open a database because of
     /// durable state already on disk is the wrong failure mode: the operator
     /// would have no way to see, let alone abort, what is blocking them.
-    pub fn register_recovered(&mut self, entry: PreparedEntry) {
-        self.register(entry);
+    ///
+    /// The spans of its range deletes are reserved here like its keys, so they
+    /// are held again before the open returns and the first write can arrive.
+    pub fn register_recovered(
+        &mut self,
+        entry: PreparedEntry,
+        cmp_of: impl Fn(u64) -> ComparatorRef,
+    ) {
+        self.register(entry, cmp_of);
     }
 
     /// Whether the recovered set alone is over the cap (open still succeeds;
@@ -230,21 +451,34 @@ impl PreparedRegistry {
         self.bytes > self.max_bytes
     }
 
-    /// Drop a prepare's registration and every key it reserved, returning the
-    /// entry so the caller can apply or discard its records.
+    /// Drop a prepare's registration and everything it reserved — keys and
+    /// spans — returning the entry so the caller can apply or discard its
+    /// records.
     ///
     /// The id stays *retiring* until both its WAL generations are unlinked, so
     /// a coordinator cannot reuse it while two prepare frames could coexist on
     /// disk.
     pub fn resolve(&mut self, id: &[u8; 16]) -> Option<PreparedEntry> {
         let entry = self.by_id.remove(id)?;
-        for (cf_id, key, _, _) in entry.records() {
+        let mut ranged = false;
+        for (cf_id, key, _, write) in entry.records() {
+            if write.is_range() {
+                ranged = true;
+                continue;
+            }
             // Only if this transaction still owns it: a key is never handed
             // over, but being explicit keeps the map consistent under any
             // future overlap rule.
             if self.by_key.get(&(cf_id, key.to_vec())) == Some(id) {
                 self.by_key.remove(&(cf_id, key.to_vec()));
             }
+        }
+        if ranged {
+            self.spans.retain(|_, spans| {
+                spans.spans.retain(|span| &span.owner != id);
+                spans.rebuild();
+                !spans.spans.is_empty()
+            });
         }
         self.bytes = self.bytes.saturating_sub(entry.bytes);
         self.retiring.insert(*id);
@@ -274,9 +508,16 @@ impl PreparedRegistry {
         out
     }
 
-    /// Whether any unresolved prepare names `cf_id`.
+    /// Whether any unresolved prepare writes to `cf_id` — a key or a span.
+    ///
+    /// Asked of the writes, not of [`PreparedEntry::cf_ids`]: for a recovered
+    /// prepare that list came from the frame, where nothing ties it to the
+    /// records' prefixes (neither engine's decoder checks one against the
+    /// other), and this answer is what lets a family be dropped.
     pub fn touches_cf(&self, cf_id: u64) -> bool {
-        self.by_id.values().any(|e| e.cf_ids.contains(&cf_id))
+        self.by_id
+            .values()
+            .any(|e| e.writes.iter().any(|w| w.cf_id == cf_id))
     }
 }
 
@@ -458,7 +699,8 @@ impl WalGenState {
 #[derive(Debug)]
 pub(crate) struct RecoveredPrepare {
     pub id: [u8; 16],
-    pub cf_ids: Vec<u64>,
+    // The frame's family-id list is not kept: the records' prefixes say which
+    // families a prepare writes, and they are what recovery routes by.
     /// Records exactly as the frame carried them: keys still cf-id prefixed,
     /// every `seq` the `0` sentinel.
     pub records: Vec<crate::wal::Record>,
@@ -554,6 +796,208 @@ mod tests {
         }
     }
 
+    fn bytewise(_cf_id: u64) -> ComparatorRef {
+        crate::comparator::default_comparator()
+    }
+
+    /// A prepare of `id` holding one range delete per `(cf_id, start, end)`.
+    fn ranged(id: u8, spans: &[(u64, &[u8], &[u8])]) -> PreparedEntry {
+        let mut buf = Vec::new();
+        let mut writes = Vec::new();
+        for (cf_id, start, end) in spans {
+            let key = (buf.len(), start.len());
+            buf.extend_from_slice(start);
+            let value = (buf.len(), end.len());
+            buf.extend_from_slice(end);
+            writes.push(PreparedWrite {
+                cf_id: *cf_id,
+                key,
+                value,
+                ttl: 0,
+                kind: crate::format::KIND_RANGE_DELETE,
+            });
+        }
+        let mut cf_ids: Vec<u64> = spans.iter().map(|s| s.0).collect();
+        cf_ids.sort_unstable();
+        cf_ids.dedup();
+        PreparedEntry {
+            id: [id; 16],
+            cf_ids,
+            buf,
+            writes,
+            prepared_at: 0,
+            bytes: 1,
+            prepare_gen: 0,
+        }
+    }
+
+    /// A prepared range delete holds its whole half-open span, in its own
+    /// family only: a point write anywhere inside it is refused, one at the
+    /// exclusive end or before the start is not.
+    #[test]
+    fn a_span_reserves_every_key_it_covers() {
+        let mut reg = PreparedRegistry::new(1 << 20);
+        assert!(reg.is_empty());
+        reg.register(ranged(1, &[(7, b"d", b"m")]), bytewise);
+        assert!(!reg.is_empty(), "a span alone is a reservation");
+        for inside in [&b"d"[..], b"da", b"k", b"lzzz"] {
+            let hit = reg.conflict_for_key(7, inside).expect("inside the span");
+            assert_eq!(hit.owner, [1u8; 16]);
+            assert_eq!(
+                hit.held,
+                Held::Span {
+                    start: b"d".to_vec(),
+                    end: b"m".to_vec()
+                }
+            );
+        }
+        for outside in [&b"c"[..], b"czzz", b"m", b"ma", b"z"] {
+            assert_eq!(reg.conflict_for_key(7, outside), None, "{outside:?}");
+        }
+        assert_eq!(reg.conflict_for_key(8, b"k"), None, "another family");
+        // The start bound is covered by the span, not reserved as a key of
+        // its own: nothing was put in the point map.
+        assert!(reg.by_key.is_empty());
+    }
+
+    /// A range delete conflicts with a reserved span it overlaps anywhere, and
+    /// with a reserved key it covers anywhere — not only at its start bound.
+    #[test]
+    fn a_range_writer_conflicts_with_spans_and_keys_it_touches() {
+        let cmp = crate::comparator::default_comparator();
+        let mut reg = PreparedRegistry::new(1 << 20);
+        reg.register(ranged(1, &[(7, b"d", b"m")]), bytewise);
+        reg.register(entry(2, 7, b"t", 1), bytewise);
+        let owner = |start: &[u8], end: &[u8]| {
+            reg.conflict_for_span(7, &cmp, start, end).map(|hit| hit.owner)
+        };
+        // Overlaps of every shape: left edge, right edge, inside, around.
+        for (start, end) in [(&b"a"[..], &b"e"[..]), (b"l", b"p"), (b"f", b"g"), (b"a", b"p")] {
+            assert_eq!(owner(start, end), Some([1u8; 16]), "[{start:?}, {end:?})");
+        }
+        // Half-open on both sides: touching is not overlapping.
+        assert_eq!(owner(b"a", b"d"), None);
+        assert_eq!(owner(b"m", b"p"), None);
+        // The reserved key, covered in the middle of the interval.
+        assert_eq!(owner(b"p", b"z"), Some([2u8; 16]));
+        assert_eq!(owner(b"t", b"u"), Some([2u8; 16]));
+        assert_eq!(owner(b"p", b"t"), None, "the end is exclusive");
+        assert_eq!(reg.conflict_for_span(8, &cmp, b"a", b"z"), None, "another family");
+    }
+
+    /// The probe is a binary search over spans sorted by start, answered by
+    /// the widest-reaching span to the left. That must stay exact when spans
+    /// overlap and nest (one transaction may hold such), and after a resolve
+    /// takes one owner's spans out from among the others.
+    #[test]
+    fn span_probes_stay_exact_across_overlap_and_release() {
+        let cmp = crate::comparator::default_comparator();
+        let mut reg = PreparedRegistry::new(1 << 20);
+        // Owner 1: a wide span with a narrow one nested in it, and a far one.
+        reg.register(ranged(1, &[(7, b"b", b"p"), (7, b"e", b"f"), (7, b"x", b"y")]), bytewise);
+        // Owner 2: between them, in the same family; and another family.
+        reg.register(ranged(2, &[(7, b"r", b"t"), (9, b"a", b"c")]), bytewise);
+        let key_owner = |reg: &PreparedRegistry, cf, key: &[u8]| reg.owner_of(cf, key);
+        // `g` lies past the nested span's end and is still covered by the wide
+        // one that started earlier — the case a "last span starting at or
+        // before the key" probe gets wrong.
+        assert_eq!(key_owner(&reg, 7, b"g"), Some([1u8; 16]));
+        assert_eq!(key_owner(&reg, 7, b"o"), Some([1u8; 16]));
+        assert_eq!(key_owner(&reg, 7, b"q"), None);
+        assert_eq!(key_owner(&reg, 7, b"s"), Some([2u8; 16]));
+        assert_eq!(key_owner(&reg, 7, b"u"), None);
+        assert_eq!(key_owner(&reg, 7, b"x"), Some([1u8; 16]));
+        assert_eq!(key_owner(&reg, 9, b"b"), Some([2u8; 16]));
+        assert_eq!(
+            reg.conflict_for_span(7, &cmp, b"p", b"r").map(|h| h.owner),
+            None,
+            "the gap between the two owners"
+        );
+
+        // Compare every probe against a plain walk over the same spans.
+        let all: [(u8, &[u8], &[u8]); 4] =
+            [(1, b"b", b"p"), (1, b"e", b"f"), (1, b"x", b"y"), (2, b"r", b"t")];
+        for k in b'a'..=b'z' {
+            let want = all.iter().any(|(_, s, e)| *s <= &[k][..] && &[k][..] < *e);
+            assert_eq!(reg.owner_of(7, &[k]).is_some(), want, "key {:?}", k as char);
+            for end in k + 1..=b'z' {
+                let want = all.iter().any(|(_, s, e)| *s < &[end][..] && &[k][..] < *e);
+                let got = reg.conflict_for_span(7, &cmp, &[k], &[end]).is_some();
+                assert_eq!(got, want, "[{:?}, {:?})", k as char, end as char);
+            }
+        }
+
+        // Owner 1 resolves: its three spans go, owner 2's stay.
+        reg.resolve(&[1u8; 16]).expect("registered");
+        for gone in [&b"g"[..], b"o", b"e", b"x"] {
+            assert_eq!(reg.owner_of(7, gone), None, "{gone:?} was released");
+        }
+        assert_eq!(reg.owner_of(7, b"s"), Some([2u8; 16]));
+        assert_eq!(reg.owner_of(9, b"b"), Some([2u8; 16]));
+        reg.resolve(&[2u8; 16]).expect("registered");
+        assert!(reg.is_empty(), "no family is left holding an empty span set");
+        assert!(reg.spans.is_empty());
+    }
+
+    /// The registry orders a family's spans by whatever comparator it is
+    /// handed for that family, not by bytes. **The registry alone**: nothing
+    /// here shows that the engine hands it the right comparator or that a
+    /// range delete in such a family then deletes what the span reserved.
+    /// The engine side is `tests/composition.rs`
+    /// (`a_recovered_span_is_ordered_by_a_registered_comparator`).
+    #[test]
+    fn the_registry_orders_spans_by_the_comparator_it_is_given() {
+        let reverse: ComparatorRef = std::sync::Arc::new(crate::comparator::ReverseBytewise);
+        let mut reg = PreparedRegistry::new(1 << 20);
+        // Under the reversed order `[m, d)` runs from m down to d, exclusive.
+        let r = reverse.clone();
+        reg.register(ranged(1, &[(7, b"m", b"d")]), move |_| r.clone());
+        for inside in [&b"m"[..], b"k", b"e"] {
+            assert_eq!(reg.owner_of(7, inside), Some([1u8; 16]), "{inside:?}");
+        }
+        for outside in [&b"n"[..], b"d", b"a"] {
+            assert_eq!(reg.owner_of(7, outside), None, "{outside:?}");
+        }
+        assert!(reg.conflict_for_span(7, &reverse, b"p", b"l").is_some());
+        assert!(reg.conflict_for_span(7, &reverse, b"d", b"a").is_none());
+    }
+
+    /// `touches_cf` answers from the writes. A recovered prepare's family
+    /// list is whatever its frame said, and nothing ties that to the record
+    /// prefixes — a family the list omits must still refuse its drop, and one
+    /// it merely mentions must not.
+    #[test]
+    fn touches_cf_is_asked_of_the_writes_not_of_the_list() {
+        let mut reg = PreparedRegistry::new(1 << 20);
+        let mut point = entry(1, 7, b"k", 8);
+        point.cf_ids = vec![99];
+        reg.register(point, bytewise);
+        let mut span = ranged(2, &[(8, b"a", b"c")]);
+        span.cf_ids = Vec::new();
+        reg.register(span, bytewise);
+        assert!(reg.touches_cf(7), "a key in family 7");
+        assert!(reg.touches_cf(8), "a span in family 8");
+        assert!(!reg.touches_cf(99), "listed, never written");
+        reg.resolve(&[1u8; 16]).expect("registered");
+        reg.resolve(&[2u8; 16]).expect("registered");
+        assert!(!reg.touches_cf(7) && !reg.touches_cf(8));
+    }
+
+    /// A span whose end does not sort after its start holds no key. No writer
+    /// produces one; a log that carries it reserves nothing rather than
+    /// poisoning the probe with a witness that covers nothing.
+    #[test]
+    fn an_empty_span_reserves_nothing() {
+        let cmp = crate::comparator::default_comparator();
+        let mut reg = PreparedRegistry::new(1 << 20);
+        reg.register(ranged(1, &[(7, b"m", b"c"), (7, b"k", b"k")]), bytewise);
+        assert!(reg.is_empty());
+        assert_eq!(reg.len(), 1, "the prepare itself is still registered");
+        assert_eq!(reg.conflict_for_span(7, &cmp, b"a", b"z"), None);
+        assert_eq!(reg.owner_of(7, b"k"), None);
+        reg.resolve(&[1u8; 16]).expect("registered");
+    }
+
     /// The reservation key is the CF's **durable** id, not its handle address.
     /// A dropped-and-recreated family reuses the `Arc` address (review finding
     /// L2's lesson) but keeps the FNV id, so a reservation must follow the id.
@@ -562,7 +1006,7 @@ mod tests {
         let (a, b) = (crate::unified::cf_id("alpha"), crate::unified::cf_id("beta"));
         assert_ne!(a, b);
         let mut reg = PreparedRegistry::new(1 << 20);
-        reg.register(entry(1, a, b"shared-key", 10));
+        reg.register(entry(1, a, b"shared-key", 10), bytewise);
 
         assert_eq!(reg.owner_of(a, b"shared-key"), Some([1u8; 16]));
         assert_eq!(
@@ -581,7 +1025,7 @@ mod tests {
     #[test]
     fn registry_byte_cap_rejects_with_too_large() {
         let mut reg = PreparedRegistry::new(100);
-        reg.register(entry(1, 7, b"k1", 80));
+        reg.register(entry(1, 7, b"k1", 80), bytewise);
         assert!(reg.check_capacity(20).is_ok(), "exactly at the cap fits");
         let err = reg
             .check_capacity(21)
@@ -593,7 +1037,7 @@ mod tests {
     #[test]
     fn registry_resolve_frees_bytes() {
         let mut reg = PreparedRegistry::new(100);
-        reg.register(entry(1, 7, b"k1", 80));
+        reg.register(entry(1, 7, b"k1", 80), bytewise);
         assert_eq!(reg.bytes(), 80);
         assert!(reg.check_capacity(80).is_err());
 
@@ -712,7 +1156,6 @@ mod tests {
         let mut r = RecoveredPrepares::default();
         let mk = |gen| RecoveredPrepare {
             id: [7u8; 16],
-            cf_ids: vec![1],
             records: Vec::new(),
             gen,
         };

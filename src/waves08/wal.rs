@@ -574,8 +574,13 @@ impl Prepares {
                     )))
                 }
             };
-            let first = (commit_seq + 1)
-                .checked_sub(b.span)
+            // `commit_seq - (span - 1)`, not `commit_seq + 1 - span`: the
+            // decision's sequence is whatever the frame holds, and the last
+            // one there is has no successor to form.
+            let first = b
+                .span
+                .checked_sub(1)
+                .and_then(|rest| commit_seq.checked_sub(rest))
                 .filter(|&s| s > 0)
                 .ok_or_else(|| {
                     corrupt(format!(
@@ -1214,6 +1219,39 @@ mod tests {
         }
     }
 
+    /// A commit at the last sequence there is installs like any other: the
+    /// first sequence of its block is `commit_seq - (span - 1)`, formed
+    /// without the `commit_seq + 1` that cannot be formed here.
+    #[test]
+    fn a_commit_at_the_last_sequence_installs_without_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = 11u64;
+        let ids = |name: &str| (name == "x").then_some(x);
+        let body = batch(
+            2,
+            &["x"],
+            &[(0, KIND_PUT, 0, b"a", b"1"), (0, KIND_PUT, 1, b"b", b"2")],
+        );
+        let seg = [
+            header(LAYOUT_WAVES08_UNIFIED, 3),
+            control(KIND_PREPARE, b"t1", &body, 0),
+            control(KIND_COMMIT_DECISION, b"t1", b"", u64::MAX),
+        ]
+        .concat();
+        let p = write(dir.path(), "unified-wal-3.log", &seg);
+        let mut txns = Prepares::default();
+        collect(&p, Layout::Unified, 3, ALL, Some(&mut txns)).unwrap();
+        let (recs, max) = txns.finish(ids, 0).unwrap();
+        assert_eq!(max, u64::MAX);
+        let seqs: Vec<u64> = recs
+            .iter()
+            .map(|r| match r {
+                ReplayRecord::Point(r) => r.seq,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
+    }
     #[test]
     fn prepares_resolve_by_their_decisions() {
         let dir = tempfile::tempdir().unwrap();

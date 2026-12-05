@@ -625,3 +625,65 @@ fn id_is_not_reusable_until_its_generations_retire() {
     db.abort_prepared(&id(1)).unwrap();
     db.close().unwrap();
 }
+
+/// A prepare's frame and its pin are one step as far as a flush can tell.
+/// `Txn::prepare` used to take the WAL handle, append and fsync its frame, and
+/// only then register and pin the generation — holding no writer slot, so a
+/// rotation was free to seal that generation and its flush to finish and
+/// unlink it in between: a prepare that returned `Ok` whose only durable copy
+/// was gone. The hook parks the prepare in exactly that window while another
+/// thread rotates and flushes.
+#[test]
+fn a_flush_racing_a_prepare_cannot_unlink_its_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let db = open_unified(&path);
+        let a = cf(&db, "a");
+        // Something to flush: an empty memtable does not rotate.
+        db.put(&a, b"seed", b"v", Duration::ZERO).unwrap();
+        let prepare_gen = *unified_wal_generations(&path).last().unwrap();
+
+        let (in_window, window) = std::sync::mpsc::channel::<()>();
+        let in_window = std::sync::Mutex::new(in_window);
+        db.set_prepare_durable_hook_for_tests(Some(Arc::new(move || {
+            in_window.lock().unwrap().send(()).unwrap();
+            // Longer than a rotation and the flush of one key take (some
+            // hundreds of milliseconds on a loaded machine). With the fix the
+            // rotation waits for the prepare however long this is.
+            std::thread::sleep(Duration::from_millis(1000));
+        })));
+        std::thread::scope(|s| {
+            let db = &db;
+            let flusher = s.spawn(move || {
+                window.recv().unwrap();
+                db.rotate_unified_for_tests();
+                wait_for_flush(db);
+            });
+            let mut t = db.begin();
+            t.put(&a, b"held", b"prepared", Duration::ZERO).unwrap();
+            t.prepare(&id(1)).expect("the prepare itself must not fail under a rotation");
+            flusher.join().unwrap();
+        });
+        db.set_prepare_durable_hook_for_tests(None);
+        assert_eq!(db.list_prepared().len(), 1);
+        assert!(
+            unified_wal_generations(&path).contains(&prepare_gen),
+            "generation {prepare_gen} holds the prepare frame and was unlinked: {:?}",
+            unified_wal_generations(&path)
+        );
+        assert!(db.wal_generation_is_withheld(prepare_gen));
+        drop(db); // crash
+    }
+    let db = open_unified(&path);
+    let a = get_cf(&db, "a");
+    assert_eq!(
+        db.list_prepared().iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![id(1)],
+        "a prepare that returned Ok was lost with its generation"
+    );
+    assert_eq!(db.get(&a, b"seed").unwrap(), b"v");
+    db.commit_prepared(&id(1)).unwrap();
+    assert_eq!(db.get(&a, b"held").unwrap(), b"prepared");
+    db.close().unwrap();
+}

@@ -173,7 +173,7 @@ if it recovers a prepare from an older generation. After that, 0.10.x
 binaries refuse the database. A database that never used prepared
 transactions is not affected.
 
-**`CAP_MANAGED_MODE` (bit 7, unreleased).** Managed sequence mode: the caller
+**`CAP_MANAGED_MODE` (bit 7, 0.23).** Managed sequence mode: the caller
 assigns every commit sequence. Nothing takes this bit for you — only
 `Options::managed_mode` on the open that **creates** a database does, and an
 existing database with data can never become managed (nor a managed one
@@ -186,6 +186,23 @@ layout a recovered history that is a prefix across families needs
 `SyncMode::Full` or the unified layout. See
 `docs/concurrency-and-safety.md` § Managed sequence mode.
 
+**`CAP_PREPARED_RANGE_DELETES` (bit 12, 0.23).** A second one-way door, and
+this one opens **only if you walk through it**: the first `Txn::prepare` of a
+transaction that holds a range delete takes the bit, durably, before it writes
+the prepare frame. Opening a database with 0.23 does not take it, nor does
+preparing point writes, nor a range delete committed without a prepare. Once
+it is set, 0.20–0.22 binaries (and wavesdb before its matching release)
+refuse the database as `UnsupportedFormat`, for good — the bit stays after
+every such prepare is decided. It is taken ahead of the prepare's validation,
+so a prepare that then fails with `Conflict` has still set it. Before 0.23
+such a prepare was refused with `InvalidArgs`; code that relied on that
+refusal to keep range deletes out of prepared transactions must now check for
+itself. `DB::enable_format_capabilities(CAP_PREPARED_RANGE_DELETES)` takes the
+bit ahead of time (it implies `CAP_TXN_DECISIONS`, `CAP_RANGE_DELETES`,
+`CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR`); the automatic path still needs
+`CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES` enabled by hand first, as a
+prepare and a range delete each always did.
+
 ## Rollback and mixed versions
 
 - **Back to 0.9.x after an upgrade.** Stop the application, move the upgraded
@@ -195,6 +212,10 @@ layout a recovered history that is a prefix across families needs
   `--no-backup`), there is no way back: 0.9 cannot read epoch 1.
 - **Back to 0.10.x from 0.20.** Possible only for a database that has not
   taken `CAP_WAL_FLOOR`, i.e. one that never used prepared transactions.
+- **Back to 0.20–0.22 from 0.23.** Possible only for a database that has not
+  taken `CAP_PREPARED_RANGE_DELETES`, i.e. one that never prepared a
+  transaction holding a range delete. `DB::format_capabilities() & (1 << 12)`
+  answers it.
 - **Never run two versions against one directory at once.** The `LOCK` file
   prevents it within one host; do not share a directory across hosts.
 - **Rolling deploys.** Upgrade the binary everywhere before you rely on a
@@ -218,7 +239,9 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
 - a wavesdb directory still in the legacy 0.8 containers does not open in
   ondaDB at all. Let wavesdb 0.20 convert it first;
 - prepared transactions resolve across engines: either can commit or abort a
-  prepare the other wrote.
+  prepare the other wrote — from 0.23, with wavesdb's matching release, a
+  prepare holding range deletes too (`CAP_PREPARED_RANGE_DELETES`; both
+  engines must implement the bit before either writes one).
 
 ## Range deletes in the unified layout (after 0.20.1)
 

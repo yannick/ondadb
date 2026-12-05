@@ -36,3 +36,19 @@ segment unified-wal-8.log
   commit id 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a seq 300 count 2
   point kind 1 seq 25 ttl 0 key 555566667777888879 value 7579
   last_seq 25
+segment unified-wal-9.log
+  prepare id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a cfs 1111222233334444,5555666677778888
+    record kind 1 ttl 0 key 111122223333444464 value 4431
+    record kind 5 ttl 0 key 111122223333444463 value 111122223333444466
+    record kind 1 ttl 0 key 111122223333444465 value 4531
+    record kind 2 ttl 0 key 55556666777788887062 value 
+    record kind 5 ttl 0 key 55556666777788886d value 55556666777788886e
+  commit id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a seq 400 count 5
+  prepare id 1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b cfs 1111222233334444
+    record kind 5 ttl 0 key 111122223333444461 value 11112222333344447a7a
+  abort id 1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b
+  prepare id 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c cfs 5555666677778888
+    record kind 5 ttl 0 key 555566667777888871 value 555566667777888873
+    record kind 4 ttl 0 key 555566667777888874 value 2b34
+  point kind 1 seq 405 ttl 0 key 111122223333444478 value 7578
+  last_seq 405

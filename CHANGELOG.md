@@ -97,6 +97,58 @@
 
 ### Added
 
+- **A prepared transaction may hold a range delete**
+  (`CAP_PREPARED_RANGE_DELETES`, capability bit 12; `yolodb-format` divergence
+  row L, byte-compatible with wavesdb). `Txn::prepare` used to refuse a
+  transaction holding `delete_range` with `InvalidArgs`; it now writes the
+  range delete into the prepare frame as a kind-5 record — both bounds behind
+  the family's 8-byte prefix, sequence 0 — between the point records, in the
+  order the transaction wrote them.
+  - **The span is reserved** from the prepare to its decision, as a prepared
+    key is: a put, delete, single delete or merge inside it, a range delete
+    overlapping it, and a later prepare of either are refused with `Conflict`
+    at every isolation level, including the single-operation `DB::put` /
+    `delete` / `merge` / `delete_range`; a prepared range delete over another
+    prepare's key or span is refused the same way. A read-write open that
+    recovers an undecided prepare holds its spans again before the first write.
+  - **`commit_prepared`** installs record `i` at the decision's first sequence
+    `+ i`, the range delete as a range tombstone at its own sequence;
+    **`abort_prepared`** installs nothing and releases the span. Replay does
+    the same from the decision, and below the replay floor installs neither
+    the points nor the range delete. `list_prepared` is unchanged.
+  - **A one-way door, opened only by use.** The first prepare holding a range
+    delete takes bit 12 durably before its frame is written (ahead of
+    validation: a prepare that then loses a conflict has still taken it), and
+    from then on a 0.20–0.22 binary refuses the database as
+    `UnsupportedFormat`. A database that prepares only point writes never
+    carries the bit. It implies `CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES`
+    (and through them `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR`), is
+    database-level only, and can be taken by hand with
+    `DB::enable_format_capabilities`. `KNOWN_CAPS` is `0x187F`.
+  - **Fail closed.** A prepare frame holding a kind-5 record in a database
+    without the bit is `Corruption`, as is one with a modifier, an empty bound,
+    or bounds behind different family prefixes. A wavesdb-native catalog
+    (`CAP_WAVES08_BODIES`) carrying bit 12 is `UnsupportedFormat`.
+    A prepare frame holding a *point* record whose key is shorter than the
+    family prefix is `Corruption` as well, where recovery used to skip the
+    record: the decision counts its block over every record of the frame, so
+    a skipped one shifted the sequence of each record after it — in the live
+    `commit_prepared` and not in replay. No writer produces such a frame
+    (`Wal::append_prepare` now refuses it with `InvalidArgs`), and wavesdb
+    reads it the same way.
+  - Unchanged: a range delete and a point write it covers in one transaction
+    are still refused together (`InvalidArgs`), at `prepare` as at `commit`.
+    The frame itself may order them — the other engine may write that — and
+    both installers honour the order.
+  - API: `Wal::replay_with_caps` (replay under a catalog capability word;
+    `Wal::replay` is the empty word), `format::implied_caps`,
+    `format::check_caps_within`.
+  - Fixtures, additive (existing files byte-identical): the WAL corpus gains
+    `unified-wal-9.log`, the directory corpus `unified-prepared-ranges/`;
+    wavesdb's vendored copies need re-vendoring to pick them up. See
+    `UPGRADE.md` § 4, `docs/formats.md` § Kinds 16–18 and
+    `docs/concurrency-and-safety.md` § Prepared transactions.
+
 - **`Options::sst_sync_follows_wal`: unsynced tables for an unsynced WAL.**
   Off by default. When it is set, a memtable flush or a compaction of a family
   whose WAL runs `SyncMode::None` writes its tables without the `fsync` of the
@@ -349,6 +401,108 @@
   files into `detached/<partition>` and unlinks the old names instead of
   renaming them (a copy where a hard link cannot be made). A family dropped
   while a copy runs leaves its empty directory behind.
+- **A transaction holding a merge operand could drop a range delete.** A
+  transaction that buffers a merge operand orders its writes by per-key runs,
+  and that ordering keyed a range delete by its start bound as if it were a
+  point write to that key. Two range deletes with the same start in one
+  transaction therefore collapsed into the later one:
+  `delete_range(a, z); delete_range(a, c); merge(zz, op)` committed only
+  `[a, c)`, and the keys of `[c, z)` stayed, in both WAL layouts. A
+  transaction without a merge operand was never affected — its ordering had
+  the exemption this one lacked. A range delete is now a record of its own in
+  both (`Txn::merge_aware_write_order`). Nothing on disk changes. Found by the
+  review of prepared range deletes, where the same order feeds the prepare
+  frame and the span reservations.
+
+- **A count or a length inside a verified frame could panic the reader.** A
+  CRC proves that bytes are the ones written, not that they are sane, and
+  four decoders sized an allocation from a field as it stood:
+  - a WAL **control frame**'s record count (prepare, commit and abort frames):
+    a count of `2^62` panicked with "capacity overflow" at open, and a smaller
+    lie asked for gigabytes. A count the payload cannot hold is now
+    `Corruption` (every record takes at least five bytes);
+  - a WAL **frame length**, which is read ahead of the CRC: a torn tail
+    claiming 4 GiB sized a 4 GiB buffer before the read came back short. The
+    buffer now grows with the bytes that arrive;
+  - an SSTable **index**'s entry count and the **block handles** its entries
+    name (flat and B+tree): both are now checked against the block and the
+    file they sit in when the table is opened, so a block read never sizes its
+    buffer from an unchecked handle;
+  - a **separated value**'s logical length: reserving it is now fallible
+    (`Corruption` for a length no buffer can have, `Memory` when the allocator
+    refuses), ahead of the reservation and of the decompressor that sizes its
+    output from it.
+
+  None of these is reachable from bytes ondaDB or wavesdb write; each needs a
+  damaged or foreign file whose checksum still holds. The manifest, the edit
+  log, the range fragment section and the wavesdb decoders already capped
+  their counts. Nothing on disk changes. Found by the review of prepared
+  range deletes.
+
+- **A flush racing a prepare could unlink the generation holding it.**
+  `Txn::prepare` appended and fsynced its frame, and only afterwards
+  registered the prepare and pinned its WAL generation, holding no writer
+  slot in between. A rotation that takes no commit lock (`DB::flush_memtable`
+  does not) could seal that generation right after the fsync, and its flush
+  could finish and unlink the files before the pin existed: the prepare
+  returned `Ok`, held its reservation until the process ended, and was gone
+  after a restart. A rotation that won the other way closed the handle first
+  and the prepare failed with "wal closed". The window is a few instructions
+  wide and needs a concurrent explicit flush. A prepare now holds a writer
+  slot from before its append until its generation is pinned
+  (`UnifiedStore::writer_slot`), as a commit decision already did for its
+  frame and its records, so rotation waits for it. Nothing on disk changes.
+  Found by the review of prepared range deletes.
+
+- **A drop or clear could pass a prepare in flight.** `drop_column_family`
+  and `clear_column_family` refuse a family an unresolved prepared
+  transaction names, but looked under the registry mutex alone, while a
+  prepare registers under the commit lock: a prepare registering just after
+  the look left its reservation, and its commit still to come, for a family
+  that was gone. A family then re-created under the same name takes the same
+  derived id and would have received that commit. The same end state was
+  reachable without a race, by preparing through a handle obtained before
+  the drop. Now the drop or clear decides and marks the family retiring in
+  one commit-lock critical section, and `Txn::prepare` refuses a writeset
+  naming a dropped or cleared family with `NotFound`, under the same lock
+  (lock order `cf_lifecycle_mu` → `commit_mu` → `manifest_mu`). The decision
+  is also taken from the prepare's records rather than from the family-id
+  list its frame carries, which no decoder checks against them; for a
+  recovered prepare `list_prepared` reports the families its records name.
+  Nothing on disk changes. Found by the review of prepared range deletes.
+
+- **A hostile B+tree index could run the stack out at open.** The B+tree
+  index (`use_btree`) is read by following stored offsets from node to node,
+  and the walk recursed exactly as the bytes directed: a node naming itself
+  or an ancestor never returned, a long chain of single-child nodes overflowed
+  the stack, and a lattice of shared children was walked once per path. Each
+  node of such a table is CRC-valid. The walk now holds the index to what a
+  bottom-up tree is — a child lies wholly before its parent, at most 64
+  levels, and the nodes walked are together no longer than the file — and
+  refuses anything else as `Corruption`. No table ondaDB or wavesdb writes is
+  affected. Nothing on disk changes. Found by the review of prepared range
+  deletes.
+
+- **A malformed commit decision reached arithmetic, or installed a
+  transaction beside its own block.** Two things recovery took on trust from
+  a prepared transaction's commit decision, a frame whose CRC says only that
+  its bytes are the ones written:
+  - its block, `commit_seq + count - 1`: one that overflows a `u64` panicked a
+    debug build and wrapped in a release build, moving the watermark to a
+    small number. It is now `Corruption` at decode, the writer refuses to
+    produce it, and every later use forms the sum through one checked
+    function (`wal::decision_block_end`);
+  - its count against the prepare it resolves: the count moved the watermark
+    while the prepare's record count decided how many sequences the install
+    took, and nothing compared them. A count of zero over a prepare of two
+    records installed both and reserved neither, so the next two commits were
+    handed sequences already in the memtable. A commit decision whose count
+    is not its prepare's record count is now `Corruption` at the open, as
+    wavesdb has it, and nothing is installed.
+
+  The read-only wavesdb decoder formed `commit_seq + 1` for a commit at the
+  last sequence; it no longer does. Neither engine writes any of these.
+  Nothing on disk changes. Found by the review of prepared range deletes.
 
 ## 0.20.1 — 2026-12-04
 

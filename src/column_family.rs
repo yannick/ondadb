@@ -3519,6 +3519,19 @@ impl ColumnFamily {
         }
     }
 
+    /// The mark of [`begin_retire`](Self::begin_retire) without its wait.
+    ///
+    /// A drop or clear sets it under `commit_mu`, in the same critical section
+    /// that found no prepared transaction naming the family, so a prepare —
+    /// which checks [`is_dropped`](Self::is_dropped) under the same lock —
+    /// either registered first and refuses the drop, or comes second and is
+    /// refused. The wait is left to `begin_retire`, outside that lock: it can
+    /// last a flush, and every commit in the database takes `commit_mu`.
+    pub(crate) fn mark_retiring(&self) {
+        self.rot.lock().retiring = true;
+        self.cond.notify_all();
+    }
+
     /// Undo [`begin_retire`](Self::begin_retire) after the drop's catalog edit
     /// failed, so the family — still registered — rotates and flushes again.
     pub(crate) fn abort_retire(&self) {

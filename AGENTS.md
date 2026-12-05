@@ -195,7 +195,8 @@ all 13 schema-1 ops and the catalog recovery makes of it, and
 yields; wavesdb vendors both). `tests/epoch1_managed_corpus.rs` pins a
 managed catalog (`tests/fixtures/epoch1-managed/`). `tests/ondadb_dir_fixtures.rs` freezes whole
 directories (`tests/fixtures/ondadb-dirs/`: both layouts, closed and crashed
-with striped WAL tails, prepares committed, aborted and undecided) with each
+with striped WAL tails, prepares committed, aborted and undecided — with and
+without range deletes in them) with each
 family's scan, for wavesdb's read-only open of an ondaDB directory;
 `docs/format-registry.md` mirrors the registry, whose canonical copy is
 `spec/registry.md` in `yolodb-format`. Fail closed: malformed bytes are
@@ -256,6 +257,7 @@ declares the subset its bytes use in its footer's capability word.
 | `1<<6` | `CAP_TXN_DECISIONS` | Kinds 16-18, prepared transactions (3.2); implies `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR` |
 | `1<<7` | `CAP_MANAGED_MODE` | Managed sequence mode: the manifest's managed-state section (db `0x8`) and edit op 15. Taken by `Options::managed_mode` when the database is created empty, never later; every later open must set the option again |
 | `1<<11` | `CAP_WAL_FLOOR` | The unified WAL's replay floor (manifest db section `0x10`, edit op 14); taken by an older `CAP_TXN_DECISIONS` database at its next read-write open |
+| `1<<12` | `CAP_PREPARED_RANGE_DELETES` | Kind 5 inside a prepare frame (0.23); implies `CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES`; database-level only (never in a table footer); taken automatically, ahead of validation, by the first `Txn::prepare` holding a range delete — a database that prepares only point writes never carries it |
 
 The values are **pinned for wavesdb compatibility** and never reused, as are
 the record kinds (1 put, 2 delete, 3 single-delete, 4 merge, 5 range delete,
@@ -272,7 +274,7 @@ vintage produces it; an assigned kind this binary does not implement is
 | Merge operators (1.1) | `column_family.rs` (`fold_point_chain`), `iterator.rs` (`resolve_merging_group`), `compaction.rs` (`PendingFold`) | Folding is a space/read optimization, never a correctness requirement; `Options::enable_merge_folding` is its rollout switch |
 | Range tombstones (1.2) | `range_tombstone.rs`, `span_index.rs` | A commit holding a span takes `commit_mu` at every isolation level. A span is an interval of its family's comparator everywhere, the unified memtable included: its points are ordered by bytes, its range set by family id and then by that family's comparator (`Memtable::unified`, `RangeTombstoneSet::prefixed`; `docs/concurrency-and-safety.md` § Range fragments). Never compare a prefixed bound, or place a scan bound, in byte order. Tests: `tests/range_delete.rs` (`*_follow*_the_family_comparator`). Tables the unified flush of 0.9.0-0.20.x wrote with fragments cut in byte order are rebuilt at open (`salvage_byte_order_fragments`, `Reader::range_fragments_salvaged`) and loaded with a corrected range summary (`ColumnFamily::load`); 0.9 tables qualify like epoch-1 ones (the upgrade transcodes the rebuilt list), wavesdb tables never. The frozen directories in `tests/fixtures/unified-byte-order-fragments/` were written by commit 7a4f6c5 and by v0.9.1 and cannot be regenerated (`tests/unified_fragment_salvage.rs`) |
 | Delete-only excise (1.2) | `excise.rs` | Retires a whole table by catalog edit without reading it |
-| Prepared transactions (3.2) | `prepared.rs`, `txn.rs`, `db.rs` | Unified layout only |
+| Prepared transactions (3.2) | `prepared.rs`, `txn.rs`, `db.rs` | Unified layout only. A prepare may hold range deletes (`CAP_PREPARED_RANGE_DELETES`): spans are reserved in `prepared.rs` (`CfSpans`), probed through `Txn::reservation_hit`, installed by `unified.rs` (`insert_at`) at first sequence + ordinal |
 | Pessimistic locking (3.3) | `txn_lock.rs`, `txn.rs`, `db.rs` | Opt-in per transaction (`DB::begin_pessimistic`); point locks only, wait-die, and a snapshot refresh on grant that costs `Snapshot` its read-skew guarantee |
 | Managed sequence mode | `managed.rs`, `txn.rs` (`commit_at`, `commit_assigned`), `snapshot.rs` (`snapshot_at`), `manifest_edit.rs` (`SetManagedState`) | The caller assigns every commit sequence; see the section below. Tests: `tests/managed_mode.rs`, `tests/epoch1_managed_corpus.rs` |
 | Prefix-delta blocks (2.1) | `sst/mod.rs` (`encode_entry_delta`) | |
@@ -291,9 +293,15 @@ vintage produces it; an assigned kind this binary does not implement is
 
 **Cross-feature rules live in `tests/composition.rs`**, not in either feature's
 own file: a range delete is, for one key, a *deleted base at its sequence* (so a
-merge chain's operands above the span survive and fold onto nothing), and a
-prepare frame carries a merge operand but never a range delete. Adding a
-feature that interacts with an existing one belongs there.
+merge chain's operands above the span survive and fold onto nothing), a
+prepare frame carries a merge operand exactly as it carries a put, and a
+prepare frame carries a range delete too (`CAP_PREPARED_RANGE_DELETES`):
+record `i` installs at the decision's first sequence `+ i`, so the range delete
+masks the frame's earlier records and not its later ones, and its span is
+reserved against every other writer from the prepare to its decision, across
+a crash (`Txn::prepare` itself refuses a range delete covering a point write
+of its own transaction, as `commit` does — only a foreign frame holds that
+pair). Adding a feature that interacts with an existing one belongs there.
 
 ## Known non-goals / out of scope (documented, not missing by accident)
 
@@ -304,10 +312,11 @@ rename/hot-reconfig of column families, write-amp statistics. Also: coordinator
 election, consensus and automatic abort for prepared transactions (3.2 is a
 *participant* only), **span locks** and phantom protection for pessimistic
 transactions (3.3 is point locks only — a range delete in a pessimistic
-transaction takes no lock at all), large-transaction private spill, and
-tiered/lazy-leveling compaction. In **managed sequence mode**: prepared and
-pessimistic transactions (both refused there), and more than one record per
-key in one commit.
+transaction takes no lock at all; the span a *prepared* range delete reserves
+is a registry entry probed at commit, not a lock anyone waits on),
+large-transaction private spill, and tiered/lazy-leveling compaction. In
+**managed sequence mode**: prepared and pessimistic transactions (both refused
+there), and more than one record per key in one commit.
 
 **Two-phase commit (3.2) is implemented** and is no longer a non-goal:
 `Txn::prepare` / `DB::commit_prepared` / `abort_prepared` / `list_prepared`,
@@ -319,7 +328,21 @@ and **nothing is ever aborted automatically**. Two consequences bind every
 change to the write path: every commit now takes `commit_mu` and probes the
 reservation registry (phase rule 5 — including the single-op `put`/`delete`
 path, which took no lock before), and a unified WAL generation may not be
-unlinked while a prepare or a not-yet-durable decision lives in it. See
+unlinked while a prepare or a not-yet-durable decision lives in it. A prepared
+transaction may hold **range deletes** (`CAP_PREPARED_RANGE_DELETES`): the
+registry (`prepared.rs`) keeps each family's reserved spans sorted by start
+under that family's comparator, beside the point map, under the same mutex and
+decided under the same `commit_mu`, so the rule-5 probe answers "is this key
+inside a reserved span" and "does this span touch a reservation" for every
+commit path. Three rules bind a change here: a prepare holds a **writer slot**
+from its append to the pin of its generation (`UnifiedStore::writer_slot` —
+rotation takes no `commit_mu`); a drop or clear decides "no prepare names this
+family" and marks it retiring under `commit_mu`
+(`DbInner::retire_unless_prepared`), where `Txn::prepare` refuses a retiring
+family, in the lock order `cf_lifecycle_mu` → `commit_mu` → `manifest_mu`;
+and no path may skip a record of a prepare frame, because record `i` installs
+at the decision's first sequence `+ i` in both installers. Not covered:
+ingestion and `attach_part` do not probe the registry. See
 `docs/concurrency-and-safety.md` § Prepared transactions.
 
 **The replay floor** (`CAP_WAL_FLOOR`, `docs/formats.md` § Replay floor)

@@ -93,8 +93,9 @@ own bytes use in its footer's capability word (§ Footer).
 | `1 << 6` | `CAP_TXN_DECISIONS` | 3.2 — prepare/decision records; implies `CAP_EXTENDED_RECORDS` and `CAP_WAL_FLOOR` |
 | `1 << 7` | `CAP_MANAGED_MODE` | managed sequence mode (§ Managed-sequence state); taken only by the open that creates the database |
 | `1 << 11` | `CAP_WAL_FLOOR` | the unified WAL's replay floor (§ Replay floor) |
+| `1 << 12` | `CAP_PREPARED_RANGE_DELETES` | 3.2 with 1.2 — a prepare frame may hold range deletes (§ Kinds 16–18); implies `CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES`; taken by the first such `Txn::prepare` |
 
-`KNOWN_CAPS = 0x8FF` (bits 8–10 are wavesdb's native profile, in the
+`KNOWN_CAPS = 0x18FF` (bits 8–10 are wavesdb's native profile, in the
 registry). The values are an interoperability contract with wavesdb:
 a bit is never renumbered, only retired. Enabling is **one-way and idempotent**.
 A bit outside `KNOWN_CAPS` in a manifest or a footer is `UnsupportedFormat`.
@@ -329,13 +330,31 @@ recovery pass 2, via an explicit `observe_seq(commit_seq + count - 1)`.
 | # | kind | modifiers | alen | blen | seq | a | b |
 |---|---|---|---|---|---|---|---|
 | 0 | 16 | 0 | 16 | `8*C` | 0 | the 16-byte transaction id | `C` CF ids, `u64` **LE** each |
-| 1..N | 1 / 2 / 3 | `HAS_TTL`? | `8+len(uk)` | value len | 0 | `cf_id` **BE** ‖ user key | value |
+| 1..N | 1 / 2 / 3 / 4 | `HAS_TTL`? | `8+len(uk)` | value len | 0 | `cf_id` **BE** ‖ user key | value (kind 4: the operand) |
+| 1..N | 5 | 0 | `8+len(start)` | `8+len(end)` | 0 | `cf_id` **BE** ‖ start | the same `cf_id` **BE** ‖ exclusive end |
 
 One frame for the id and the whole writeset, because a prepare is atomic exactly
 as a commit is: a torn tail must drop both together, never leave a registered
 reservation with half a writeset behind it. The cf-id list is little-endian
 because it is a *payload* integer list; the prefix inside each key stays
 big-endian because that is what orders the unified memtable.
+
+A **kind-5 record** in a prepare frame is a range delete the transaction
+holds, in the bytes § Kind 5 gives it under schema 2 — no modifiers, both
+bounds non-empty and behind the same cf-id prefix — with `seq = 0`. It needs
+`CAP_PREPARED_RANGE_DELETES` (bit 12), which `Txn::prepare` takes durably
+before it writes the first such frame: a binary of 0.20–0.22 reads a prepare
+frame holding anything but a point write or a merge operand as `Corruption`,
+and the bit makes it refuse the database as `UnsupportedFormat` before it
+reads a WAL at all. The bit is database-level, never in a table footer: once
+the prepare commits, the tombstone reaches tables under `CAP_RANGE_DELETES`
+like any other. The records keep the order the transaction wrote them in,
+points and ranges interleaved, because record `i` installs at
+`commit_seq + i` (kind 17) — a range delete masks the frame's earlier records
+it covers and not its later ones. `Txn::prepare` never writes a frame where
+that matters (a range delete covering a point write of its own transaction is
+`InvalidArgs`, as at `commit`), but the other engine's frame may, and both
+installers honour the order.
 
 **Kind 17 — commit decision.** One frame, `count = 1`:
 
@@ -351,6 +370,13 @@ would leave no record carrying those sequences, `next_seq` would restart below
 `commit_seq`, and the next ordinary commit would **reuse** them — a direct
 violation of invariant 5.
 
+`count` **is** the prepare's record count, and recovery holds the pair to it:
+a commit decision whose count differs from the number of records in the
+prepare it resolves is `Corruption` at the open, on either side of the replay
+floor, as in wavesdb. The count moves the watermark and the record count is
+how many sequences the install takes; fewer counted than installed would hand
+the next commits sequences already in the memtable.
+
 **Kind 18 — abort decision.** One frame, `count = 1`: kind 18, `alen = 16`
 (the id), `blen = 0`.
 
@@ -358,14 +384,33 @@ violation of invariant 5.
 *unit*, so recovery never infers grouping from callback adjacency:
 
 - a frame whose first record is kind 16 holds exactly one kind-16 record
-  followed by records of kinds 1/2/3 only, every record with `seq == 0` — any
-  other kind, or any non-zero sequence, is `Corruption`;
+  followed by records of kinds 1/2/3/4 and, in a database with
+  `CAP_PREPARED_RANGE_DELETES`, kind 5, every record with `seq == 0` — any
+  other kind, a kind 5 without the bit, or any non-zero sequence, is
+  `Corruption`;
+- a kind-5 record in a prepare frame has no modifier, and each bound is the
+  8-byte cf-id prefix followed by at least one byte, the same prefix on both —
+  anything else is `Corruption`, as is one under schema 1;
+- every other record of a schema-2 prepare frame has a key of at least the
+  8-byte cf-id prefix (exactly the prefix is a family's empty key) — a shorter
+  one is `Corruption`, never skipped: the decision counts its block over every
+  record of the frame, so a dropped record would shift each one after it;
 - a frame whose first record is kind 17 or 18 has `count == 1` and `seq == 0`,
   and its `b` slot is exactly 16 bytes (17) or empty (18);
+- a commit decision's block fits the sequence space: `commit_seq + count - 1`
+  does not overflow a `u64` (an empty block, `count = 0`, is any
+  `commit_seq`) — otherwise `Corruption`, and the writer refuses to produce
+  it;
 - a control kind appearing anywhere but as a frame's **first** record is
   `Corruption` — it names a placement no writer produces;
 - an id that is not 16 bytes, or a cf-id list whose length is not a multiple of
   8, is `Corruption`.
+
+The cf-id list is **not** checked against the records' prefixes, by ondaDB or
+by wavesdb: it is a summary the writer derives from them. Recovery therefore
+takes nothing from it — a prepare's families are the ones its records'
+prefixes name (`list_prepared`, and the check that refuses a drop or clear of
+a family a prepare writes to).
 
 The dispatch costs one uvarint peek per frame on the data path: the decoder
 reads the first record's kind and only then chooses the control path, rather
@@ -626,6 +671,15 @@ fanout 256 (`BTREE_FANOUT`). Node: `node_type u8 (1=leaf, 0=internal)` |
 (leaf: separator+seq+data-block handle; internal: separator+child handle).
 The reader walks the tree at open and rebuilds the flat in-memory index —
 `use_btree` changes the on-disk index layout only, not the engine.
+
+The tree is the one structure in a table that is read by following stored
+offsets from block to block, so the walk holds it to what a bottom-up tree
+is, and anything else is `Corruption`: a child handle lies wholly before its
+parent (`child.offset + child.length <= parent.offset` — which no cycle can
+satisfy), the tree is at most 64 levels deep (`MAX_BTREE_DEPTH`), and the
+nodes walked are together no longer than the klog (a node reached by two
+paths is counted twice). Every handle an index names, flat or tree, lies
+inside the klog, and an entry count fits the block that states it.
 
 ### Footer (fixed 96 bytes at EOF)
 
