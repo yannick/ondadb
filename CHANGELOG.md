@@ -69,7 +69,8 @@
   decision installs its records over a block of sequences the engine
   allocates) and pessimistic transactions (a lock grant moves the read
   sequence). A managed commit holds one record per key: two merge operands for
-  one key in one transaction are `SequenceRejected`.
+  one key in one transaction are `SequenceRejected`. Range deletes of one
+  commit may overlap; their union is deleted at the commit's sequence.
   `docs/concurrency-and-safety.md` § Managed sequence mode has the full table.
 - New error variants `OndaError::ManagedMode` (`-19`), `SequenceRejected`
   (`-20`) and `HistoryDiscarded` (`-21`); new `DbStats` counters

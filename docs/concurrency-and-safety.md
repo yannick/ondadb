@@ -627,7 +627,15 @@ than one merge operand for a key, or an operand after a write to it
 (`Txn::check_single_sequence`, `SequenceRejected`) — and relies on the existing
 refusal of a point write under the transaction's own span
 (`check_own_range_overlap`), which a managed commit now needs for a second
-reason. `commit_at` accepts `Snapshot` and `Serializable` only: the levels
+reason. Two **range deletes** of one commit are not such a pair, even when
+they overlap, repeat or nest: two tombstones at one sequence over the same
+keys say the same thing, so there is no order to miss, and the union is
+deleted at the commit's sequence. Nothing special-cases it — the memtable
+set holds both spans, and the fragmenter (`fragment_spans`) deduplicates a
+fragment's sequence stack, which keeps it strictly descending as the table
+reader requires
+(`overlapping_range_deletes_in_one_commit_delete_their_union`).
+`commit_at` accepts `Snapshot` and `Serializable` only: the levels
 below do not validate their writes against the sequence they read at.
 
 An **empty** transaction consumes its sequence and is a commit like any other

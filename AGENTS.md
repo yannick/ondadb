@@ -361,7 +361,10 @@ every later change:
 2. **One sequence per commit, one record per key.** Every record of a managed
    commit carries the admitted sequence, so anything that would put two
    versions of one key in one commit must be refused before the WAL
-   (`check_single_sequence`, `check_own_range_overlap`).
+   (`check_single_sequence`, `check_own_range_overlap`). Overlapping range
+   deletes in one commit are allowed: they delete their union at the one
+   sequence, which holds only while `fragment_spans` deduplicates a
+   fragment's sequences.
 3. **What history is dead is `DbInner::retention_floor()`**, never
    `oldest_snapshot()` read directly: compaction's collapse, tombstone and TTL
    drops, folding, the density pickers and excise all go through it, and it

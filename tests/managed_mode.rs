@@ -12,6 +12,8 @@
 //!   * the discard floor — durable, monotonic, enforced on reads, and the
 //!     floor compaction collapses versions at;
 //!   * crash and reopen — replay re-admits at the recorded sequences;
+//!   * overlapping range deletes in one commit (here, not in
+//!     `tests/composition.rs`, because it needs the real crash below);
 //!   * the open-mode table.
 //!
 //! The byte layouts are pinned in `tests/epoch1_managed_corpus.rs`, the rules
@@ -266,6 +268,12 @@ fn managed_crash_helper() {
             put_at(&db, &cf, b"k6", b"6", 6);
             db.create_column_family("other", buffered_cf_config())
                 .unwrap();
+            die(db)
+        }
+        // Overlapping range deletes in one commit, in the log only.
+        "overlap" => {
+            let (db, cf) = create_logged();
+            write_overlap(&db, &cf, unified);
             die(db)
         }
         other => panic!("unknown crash scenario {other}"),
@@ -1326,6 +1334,181 @@ fn a_failed_commit_is_never_recorded_as_admitted() {
             // Nothing was applied at 7, so the sequencer may use it.
             put_at(&db, &cf, b"k", b"v7", 7);
         }
+        db.close().unwrap();
+    }
+}
+
+// ----- overlapping range deletes in one commit -------------------------------
+
+/// One point write of the overlap history: `(key, sequence)`; the value is
+/// `v<sequence>`.
+const OVERLAP_PUTS: &[(&[u8], u64)] = &[
+    (b"0", 10), (b"a", 10), (b"c", 10), (b"g", 10), (b"j", 10),
+    (b"m", 10), (b"q", 10), (b"y", 10), (b"z", 10),
+    (b"c", 20), (b"j", 20), (b"q", 20),
+    (b"h", 40), (b"j", 40),
+    (b"A", 45), (b"C", 45), (b"D", 45), (b"F", 45), (b"L", 45), (b"M", 45),
+    (b"D", 55),
+];
+
+/// The range deletes, `(start, end, sequence)`: two that overlap at 30, and
+/// at 50 one span twice with a third nested in it.
+const OVERLAP_SPANS: &[(&[u8], &[u8], u64)] = &[
+    (b"a", b"m", 30), (b"g", b"z", 30),
+    (b"A", b"M", 50), (b"A", b"M", 50), (b"C", b"F", 50),
+];
+
+/// Write the overlap history, every commit at its own sequence and each
+/// group of range deletes in **one** commit. The data below the first spans
+/// is flushed first, so they start out in a memtable over a table.
+fn write_overlap(db: &DB, cf: &Arc<ColumnFamily>, unified: bool) {
+    db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+    let mut seqs: Vec<u64> = OVERLAP_PUTS.iter().map(|p| p.1).collect();
+    seqs.extend(OVERLAP_SPANS.iter().map(|s| s.2));
+    seqs.sort_unstable();
+    seqs.dedup();
+    for seq in seqs {
+        let mut t = db.begin();
+        for (key, _) in OVERLAP_PUTS.iter().filter(|p| p.1 == seq) {
+            t.put(cf, key, format!("v{seq}").as_bytes(), Duration::ZERO).unwrap();
+        }
+        for (start, end, _) in OVERLAP_SPANS.iter().filter(|s| s.2 == seq) {
+            t.delete_range(cf, start, end).unwrap();
+        }
+        t.commit_at(seq).unwrap();
+        if seq == 20 {
+            flush(db, cf, unified);
+        }
+    }
+}
+
+/// What a reader at `seq` sees of `key`: its newest put at or below `seq`,
+/// unless a span at or below `seq` and above that put covers it.
+fn overlap_model(key: &[u8], seq: u64) -> Option<Vec<u8>> {
+    let put = OVERLAP_PUTS
+        .iter()
+        .filter(|p| p.0 == key && p.1 <= seq)
+        .map(|p| p.1)
+        .max()?;
+    let covered = OVERLAP_SPANS
+        .iter()
+        .any(|&(start, end, at)| at <= seq && at > put && start <= key && key < end);
+    (!covered).then(|| format!("v{put}").into_bytes())
+}
+
+/// Every read path at every sequence from `from` up, against the model:
+/// point reads, one batch, and a scan in each direction.
+fn check_overlap(db: &DB, cf: &Arc<ColumnFamily>, from: u64, when: &str) {
+    let mut keys: Vec<&[u8]> = OVERLAP_PUTS.iter().map(|p| p.0).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for seq in [9, 10, 29, 30, 39, 40, 49, 50, 54, 55] {
+        if seq < from {
+            continue;
+        }
+        let want: Vec<(Vec<u8>, Vec<u8>)> = keys
+            .iter()
+            .filter_map(|k| overlap_model(k, seq).map(|v| (k.to_vec(), v)))
+            .collect();
+        for key in &keys {
+            assert_eq!(at(db, cf, key, seq), overlap_model(key, seq), "{when}: point {key:?} at {seq}");
+        }
+        let snap = db.snapshot_at(seq).unwrap();
+        let batch: Vec<Option<Vec<u8>>> = snap
+            .multi_get(cf, &keys)
+            .into_iter()
+            .map(|r| match r {
+                Ok(v) => Some(v),
+                Err(e) if e.kind() == "not_found" => None,
+                Err(e) => panic!("{when}: batch at {seq}: {e}"),
+            })
+            .collect();
+        let model: Vec<Option<Vec<u8>>> = keys.iter().map(|k| overlap_model(k, seq)).collect();
+        assert_eq!(batch, model, "{when}: batch at {seq}");
+
+        let mut forward = Vec::new();
+        let mut it = snap.new_iterator(cf);
+        it.seek_to_first();
+        while it.valid() {
+            forward.push((it.key().to_vec(), it.value().to_vec()));
+            it.next();
+        }
+        assert!(it.err().is_none(), "{when}: scan at {seq}: {:?}", it.err());
+        assert_eq!(forward, want, "{when}: forward scan at {seq}");
+
+        let mut backward = Vec::new();
+        let mut it = snap.new_iterator(cf);
+        it.seek_to_last();
+        while it.valid() {
+            backward.push((it.key().to_vec(), it.value().to_vec()));
+            it.prev();
+        }
+        assert!(it.err().is_none(), "{when}: reverse scan at {seq}: {:?}", it.err());
+        backward.reverse();
+        assert_eq!(backward, want, "{when}: reverse scan at {seq}");
+    }
+}
+
+/// Two range deletes of one managed commit may overlap. Both carry the
+/// commit's one sequence, which is no conflict — unlike two point records for
+/// one key, two tombstones at one sequence over the same keys say the same
+/// thing — and the union is deleted at that sequence: in the memtable, in a
+/// flushed table, after compaction with the history kept and with it
+/// discarded, after a clean reopen, and after a crash that leaves only the
+/// WAL frame. The same span twice, and one nested in another, are no
+/// different. (Outside managed mode the case cannot arise: every record of
+/// a commit has a sequence of its own.)
+#[test]
+fn overlapping_range_deletes_in_one_commit_delete_their_union() {
+    for unified in [false, true] {
+        let label = |when: &str| format!("unified={unified} {when}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        let (db, cf) = create(&path, unified);
+        write_overlap(&db, &cf, unified);
+        // The model itself: the union is gone at 30, its edges are not.
+        assert_eq!(overlap_model(b"j", 29).as_deref(), Some(&b"v20"[..]));
+        for key in [&b"a"[..], b"c", b"g", b"j", b"m", b"q", b"y"] {
+            assert_eq!(overlap_model(key, 30), None, "{key:?}");
+        }
+        assert_eq!(overlap_model(b"0", 30).as_deref(), Some(&b"v10"[..]));
+        assert_eq!(overlap_model(b"z", 30).as_deref(), Some(&b"v10"[..]));
+        assert_eq!(overlap_model(b"M", 50).as_deref(), Some(&b"v45"[..]));
+
+        check_overlap(&db, &cf, 0, &label("memtable"));
+        flush(&db, &cf, unified);
+        check_overlap(&db, &cf, 0, &label("flushed"));
+        db.compact(&cf).unwrap();
+        check_overlap(&db, &cf, 0, &label("compacted, history kept"));
+        db.close().unwrap();
+
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        check_overlap(&db, &cf, 0, &label("reopened"));
+        // With the history below the spans given up, compaction may drop
+        // what they cover and then the spans themselves.
+        db.set_discard_seq(50).unwrap();
+        db.compact(&cf).unwrap();
+        check_overlap(&db, &cf, 50, &label("compacted, history discarded"));
+        db.close().unwrap();
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        check_overlap(&db, &cf, 50, &label("reopened after the discard"));
+        db.close().unwrap();
+
+        // A crash with the spans in the log only: replay re-admits both at
+        // their one sequence.
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_of(&dir);
+        run_crash(&path, "overlap", unified, false);
+        let db = open(&path, unified);
+        let cf = db.get_column_family("c").unwrap();
+        assert_eq!(db.visible_seq(), 55, "{}", label("crashed"));
+        check_overlap(&db, &cf, 0, &label("crashed"));
+        flush(&db, &cf, unified);
+        check_overlap(&db, &cf, 0, &label("crashed, flushed"));
+        db.compact(&cf).unwrap();
+        check_overlap(&db, &cf, 0, &label("crashed, compacted"));
         db.close().unwrap();
     }
 }
