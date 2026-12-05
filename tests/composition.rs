@@ -2315,3 +2315,280 @@ fn a_prepare_record_without_a_family_prefix_is_corruption() {
         }
     }
 }
+
+/// The six keys the next tests seed and scan.
+const SPAN_KEYS: [&str; 6] = ["a", "b", "c", "d", "e", "x"];
+
+/// Family `d` with `a`..`d` at `old`.
+fn seed_span_family(db: &DB) -> Arc<ColumnFamily> {
+    let cf = db.create_column_family("d", ColumnFamilyConfig::default()).unwrap();
+    for k in ["a", "b", "c", "d"] {
+        db.put(&cf, k.as_bytes(), b"old", Duration::ZERO).unwrap();
+    }
+    cf
+}
+
+/// Prepare `delete_range(b, d); put(x)` under `id`.
+fn prepare_span(db: &DB, cf: &Arc<ColumnFamily>, id: u8) {
+    let mut t = db.begin();
+    t.delete_range(cf, b"b", b"d").unwrap();
+    t.put(cf, b"x", b"px", Duration::ZERO).unwrap();
+    t.prepare(&[id; 16]).unwrap();
+}
+
+/// A prepared commit inserts no span-index markers; it tells the index that
+/// everything below its block is stale (`note_overflow`). That has to be
+/// enough for the transactions that began before it: a Snapshot writer under
+/// the span and a Serializable reader of a covered key both lose, as they
+/// would to the same range delete committed directly.
+#[test]
+fn older_snapshots_conflict_with_a_prepared_range_delete_once_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_ranged_2pc(dir.path().to_str().unwrap());
+    let cf = seed_span_family(&db);
+
+    let mut snapshot_writer = db.begin_with_isolation(IsolationLevel::Snapshot);
+    assert_eq!(snapshot_writer.get(&cf, b"a").unwrap(), b"old");
+    let mut serializable_reader = db.begin_with_isolation(IsolationLevel::Serializable);
+    assert_eq!(serializable_reader.get(&cf, b"c").unwrap(), b"old");
+
+    prepare_span(&db, &cf, 1);
+    db.commit_prepared(&[1; 16]).unwrap();
+
+    snapshot_writer.put(&cf, b"c", b"late", Duration::ZERO).unwrap();
+    let err = snapshot_writer.commit().expect_err("a write under a span committed after the snapshot");
+    assert_eq!(err.kind(), "conflict", "{err}");
+
+    serializable_reader.put(&cf, b"e", b"v", Duration::ZERO).unwrap();
+    let err = serializable_reader.commit().expect_err("a read of a key the span has since deleted");
+    assert_eq!(err.kind(), "conflict", "{err}");
+
+    assert_eq!(family(&db, &cf, &SPAN_KEYS), rows(&[("a", "old"), ("d", "old"), ("x", "px")]));
+    db.close().unwrap();
+}
+
+/// The decision is durable and the process dies before a record reaches the
+/// memtable: replay installs the whole frame from the decision, the range
+/// delete as a tombstone at its sequence — here from a prepare whose own
+/// generation was already flushed.
+#[test]
+fn a_crash_between_the_decision_and_the_insert_replays_the_range_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let first = {
+        let db = open_ranged_2pc(&path);
+        let cf = seed_span_family(&db);
+        prepare_span(&db, &cf, 1);
+        flush_unified(&db);
+        let first = db.visible_seq_for_tests() + 1;
+        db.commit_prepared_stop_after_decision_for_tests(&[1; 16]).unwrap();
+        drop(db);
+        first
+    };
+    for round in 0..2 {
+        let db = open_ranged_2pc(&path);
+        let cf = db.get_column_family("d").unwrap();
+        assert!(db.list_prepared().is_empty(), "open {round}");
+        assert!(
+            db.visible_seq_for_tests() > first,
+            "open {round}: the decision's block of two is reserved"
+        );
+        assert_eq!(
+            family(&db, &cf, &SPAN_KEYS),
+            rows(&[("a", "old"), ("d", "old"), ("x", "px")]),
+            "open {round}"
+        );
+        if round == 0 {
+            // Above the tombstone, and the span is free.
+            db.put(&cf, b"c", b"new", Duration::ZERO).unwrap();
+            db.delete(&cf, b"c").unwrap();
+            db.sync_wal().unwrap();
+            crash(db);
+        } else {
+            flush_unified(&db);
+            db.compact(&cf).unwrap();
+            assert_eq!(family(&db, &cf, &SPAN_KEYS), rows(&[("a", "old"), ("d", "old"), ("x", "px")]));
+            db.close().unwrap();
+        }
+    }
+}
+
+/// The prepare in one generation, two flushes, the decision in a later one,
+/// then a crash before the decision's generation is flushed — and a second
+/// crash after the first recovery. Both generations are still on disk (the
+/// pair retires together), both opens install the frame exactly once, and a
+/// write made after the commit stays above the tombstone.
+#[test]
+fn a_range_delete_decided_generations_after_its_prepare_survives_two_crashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let want = rows(&[("a", "old"), ("c", "new"), ("d", "old"), ("e", "v"), ("x", "px")]);
+    {
+        let db = open_ranged_2pc(&path);
+        let cf = seed_span_family(&db);
+        prepare_span(&db, &cf, 1);
+        flush_unified(&db);
+        db.put(&cf, b"e", b"v", Duration::ZERO).unwrap();
+        flush_unified(&db);
+        db.commit_prepared(&[1; 16]).unwrap();
+        db.put(&cf, b"c", b"new", Duration::ZERO).unwrap();
+        db.sync_wal().unwrap();
+        assert_eq!(family(&db, &cf, &SPAN_KEYS), want);
+        crash(db);
+    }
+    for round in 0..2 {
+        let db = open_ranged_2pc(&path);
+        let cf = db.get_column_family("d").unwrap();
+        assert_eq!(family(&db, &cf, &SPAN_KEYS), want, "open {round}");
+        assert!(db.list_prepared().is_empty(), "open {round}");
+        if round == 0 {
+            crash(db);
+        } else {
+            flush_unified(&db);
+            db.compact(&cf).unwrap();
+            assert_eq!(family(&db, &cf, &SPAN_KEYS), want, "compacted");
+            db.close().unwrap();
+        }
+    }
+    let db = open_ranged_2pc(&path);
+    assert_eq!(family(&db, &db.get_column_family("d").unwrap(), &SPAN_KEYS), want, "reopened");
+    db.close().unwrap();
+}
+
+/// A reserved span is ordered by its family's comparator, and after a crash
+/// the registry has to find that comparator before the families are loaded —
+/// by name, in the catalog's config blob, through `Options::comparators`.
+/// Read in byte order `[m, d)` is empty and reserves nothing, so the keys
+/// between them are the witness.
+///
+/// The reservation only: the prepare is aborted, not committed. What a
+/// committed range delete does in a non-bytewise family under the unified
+/// layout is the memtable's business and is pinned where that lives.
+#[test]
+fn a_recovered_span_is_ordered_by_a_registered_comparator() {
+    fn descending() -> ondadb::ComparatorRef {
+        Arc::new(ondadb::comparator::FnComparator::new("test.descending", |a: &[u8], b: &[u8]| {
+            b.cmp(a)
+        }))
+    }
+    let open = |path: &str| {
+        let mut opts = Options::new(path);
+        opts.unified_memtable = true;
+        opts.comparators = vec![descending()];
+        let db = DB::open(opts).unwrap();
+        db.enable_format_capabilities(CAP_TXN_DECISIONS | CAP_RANGE_DELETES).unwrap();
+        db
+    };
+    let check = |db: &DB, cf: &Arc<ColumnFamily>, stage: &str| {
+        // Descending: [m, d) runs from m down to, not including, d.
+        for inside in ["m", "k", "e"] {
+            let err = db
+                .put(cf, inside.as_bytes(), b"v", Duration::ZERO)
+                .expect_err("inside the span under the family's order");
+            assert_eq!(err.kind(), "conflict", "{stage}, {inside}: {err}");
+        }
+        for outside in ["n", "d", "a"] {
+            db.put(cf, outside.as_bytes(), b"v", Duration::ZERO)
+                .unwrap_or_else(|e| panic!("{stage}: {outside} is outside the span: {e}"));
+        }
+        // p > m > l: overlaps the span's start. d > a: starts at its end.
+        assert_eq!(db.delete_range(cf, b"p", b"l").unwrap_err().kind(), "conflict", "{stage}");
+        db.delete_range(cf, b"d", b"a").unwrap_or_else(|e| panic!("{stage}: [d, a) is beside the span: {e}"));
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let db = open(&path);
+        let cf = db
+            .create_column_family(
+                "r",
+                ColumnFamilyConfig {
+                    comparator_name: "test.descending".into(),
+                    ..ColumnFamilyConfig::default()
+                },
+            )
+            .unwrap();
+        let mut t = db.begin();
+        t.delete_range(&cf, b"m", b"d").unwrap();
+        t.prepare(&[1; 16]).unwrap();
+        check(&db, &cf, "live");
+        db.sync_wal().unwrap();
+        crash(db);
+    }
+    let db = open(&path);
+    let cf = db.get_column_family("r").unwrap();
+    assert_eq!(db.list_prepared().len(), 1);
+    check(&db, &cf, "recovered");
+    db.abort_prepared(&[1; 16]).unwrap();
+    db.put(&cf, b"k", b"v", Duration::ZERO).expect("the abort released the span");
+    db.close().unwrap();
+}
+
+/// A family in which a prepared transaction holds a span can be neither
+/// dropped nor cleared — live, and again after a crash brought the
+/// reservation back — whatever the frame's own family list says: recovery
+/// answers from the records' prefixes, and the second frame here lists a
+/// family it never writes while leaving out the one it does.
+#[test]
+fn drop_and_clear_are_refused_under_a_reserved_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let (d_id, other_id) = {
+        let db = open_ranged_2pc(&path);
+        let cf = seed_span_family(&db);
+        let other = db.create_column_family("other", ColumnFamilyConfig::default()).unwrap();
+        let listed = db.create_column_family("listed", ColumnFamilyConfig::default()).unwrap();
+        let mut t = db.begin();
+        t.delete_range(&cf, b"b", b"d").unwrap();
+        t.prepare(&[1; 16]).unwrap();
+        for (what, r) in [
+            ("drop", db.drop_column_family("d")),
+            ("clear", db.clear_column_family("d").map(|_| ())),
+        ] {
+            let err = r.expect_err(what);
+            assert_eq!(err.kind(), "busy", "live {what}: {err}");
+        }
+        let ids = (other.id(), listed.id());
+        db.sync_wal().unwrap();
+        crash(db);
+        (cf.id(), ids)
+    };
+    let (other_id, listed_id) = other_id;
+    assert_ne!(d_id, other_id);
+    // A second, hand-built prepare: a span in `other`, a list naming `listed`.
+    let segment = append_unified_generation(&path, |_| {});
+    append_raw_unified_frame(
+        &segment,
+        &[
+            raw_record(16, &[2; 16], &listed_id.to_le_bytes()),
+            raw_record(KIND_RANGE_DELETE, &prefixed(other_id, b"a"), &prefixed(other_id, b"z")),
+        ],
+    );
+
+    let db = open_ranged_2pc(&path);
+    assert_eq!(db.list_prepared().len(), 2);
+    let by_id = |id: u8| db.list_prepared().into_iter().find(|p| p.id == [id; 16]).unwrap();
+    assert_eq!(by_id(1).cf_ids, vec![d_id]);
+    assert_eq!(by_id(2).cf_ids, vec![other_id], "the families the records name, not the list");
+    for name in ["d", "other"] {
+        for (what, r) in [
+            ("drop", db.drop_column_family(name)),
+            ("clear", db.clear_column_family(name).map(|_| ())),
+        ] {
+            let err = r.expect_err(what);
+            assert_eq!(err.kind(), "busy", "recovered, {what} of {name}: {err}");
+        }
+    }
+    // Listed and never written: nothing holds it.
+    db.drop_column_family("listed").expect("no record of any prepare names it");
+
+    let cf = db.get_column_family("d").unwrap();
+    assert_eq!(db.put(&cf, b"c", b"v", Duration::ZERO).unwrap_err().kind(), "conflict");
+    db.abort_prepared(&[1; 16]).unwrap();
+    db.abort_prepared(&[2; 16]).unwrap();
+    db.put(&cf, b"c", b"v", Duration::ZERO).unwrap();
+    db.clear_column_family("d").expect("resolved: the clear is free");
+    db.drop_column_family("other").expect("resolved: the drop is free");
+    db.close().unwrap();
+}
