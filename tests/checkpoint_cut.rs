@@ -428,3 +428,108 @@ fn a_table_published_after_the_cut_is_not_in_the_copy() {
     );
     db.close().unwrap();
 }
+
+/// The capability word a copy declares covers every table in it.
+///
+/// A capability is durable before the first byte that uses it exists. The
+/// cut takes the catalog with the word as it stands, and its memtables are
+/// flushed afterwards by writers that read the live word: enabled in between,
+/// a capability was used by a table of the copy whose `MANIFEST` did not
+/// declare it. Enabling one now waits for the cut's flushes.
+#[cfg(debug_assertions)]
+#[test]
+fn a_capability_is_not_enabled_between_the_cut_and_its_flushes() {
+    use ondadb::db::cf_park::{self, Point};
+    use ondadb::format::{CAP_PREFIX_DELTA, CAPS_PREFIX_DELTA_WRITE};
+
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    /// The capability word of each table file under `dir`, from its footer:
+    /// the last 96 bytes of the klog, the word at offset 56.
+    fn footer_words(dir: &Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                footer_words(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "klog") {
+                let bytes = std::fs::read(&path).unwrap();
+                let footer = &bytes[bytes.len() - 96..];
+                assert_eq!(&footer[88..96], b"YOLOST01");
+                let word = u64::from_le_bytes(footer[56..64].try_into().unwrap());
+                out.push((path, word));
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    let db = Arc::new(DB::open(opts(dir.path(), false)).unwrap());
+    // Delta blocks are the family's option AND the database's capability:
+    // with the option set, the capability alone decides what a flush writes.
+    let cf = db
+        .create_column_family(
+            "delta",
+            ColumnFamilyConfig {
+                enable_prefix_delta_keys: true,
+                ..ColumnFamilyConfig::default()
+            },
+        )
+        .unwrap();
+    for i in 0..64 {
+        db.put(&cf, &key(i), b"value", ZERO).unwrap();
+    }
+    assert_eq!(db.format_capabilities() & CAP_PREFIX_DELTA, 0);
+
+    // The cut is taken, and its one flush is held before it writes its table.
+    let (entered, release) = cf_park::arm(&cf, Point::FlushBeforeWrite);
+    let checkpointer = {
+        let (db, path) = (db.clone(), copy.path().to_path_buf());
+        std::thread::spawn(move || db.checkpoint(path))
+    };
+    entered
+        .recv_timeout(DEADLINE)
+        .expect("the cut's flush never reached its park point");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let enabler = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.enable_format_capabilities(CAPS_PREFIX_DELTA_WRITE).unwrap();
+            let _ = done_tx.send(());
+        })
+    };
+    // Either it finishes at once (nothing holds it back) or it is waiting
+    // for the checkpoint, and this wait runs out.
+    let enabled_inside = done_rx.recv_timeout(Duration::from_millis(300)).is_ok();
+    release.send(()).unwrap();
+    checkpointer.join().unwrap().unwrap();
+    enabler.join().unwrap();
+    cf_park::disarm(&cf);
+    // The source has it, after the checkpoint.
+    assert_eq!(
+        db.format_capabilities() & CAPS_PREFIX_DELTA_WRITE,
+        CAPS_PREFIX_DELTA_WRITE
+    );
+    db.close().unwrap();
+
+    let opened = DB::open(opts(copy.path(), false)).unwrap();
+    let declared = opened.format_capabilities();
+    let delta = opened.get_column_family("delta").unwrap();
+    assert_eq!(run_length(&opened, &delta, 64), 64);
+    opened.close().unwrap();
+    let mut tables = Vec::new();
+    footer_words(copy.path(), &mut tables);
+    assert!(!tables.is_empty(), "the copy holds no table");
+    for (path, word) in &tables {
+        assert_eq!(
+            word & !declared,
+            0,
+            "{path:?} uses capabilities {word:#x}, the copy's MANIFEST declares {declared:#x}"
+        );
+    }
+    assert!(
+        !enabled_inside,
+        "a capability was enabled between the cut and its flushes"
+    );
+    assert_eq!(declared & CAP_PREFIX_DELTA, 0, "the copy is the source at the cut");
+}

@@ -440,8 +440,10 @@ pub struct DbInner {
     pub(crate) caps_durable: AtomicU64,
     /// Serializes `enable_capability`, so N concurrent first-enables persist
     /// once and all observe the bit. Never held across `manifest_mu`'s
-    /// acquisition order in the other direction: this lock is only ever taken
-    /// first.
+    /// acquisition order in the other direction: this lock is taken before
+    /// `manifest_mu` and before `commit_mu`, and after `cf_lifecycle_mu` by
+    /// the one path that holds both, a checkpoint's cut
+    /// ([`hold_capabilities`](DbInner::hold_capabilities)).
     enable_mu: Mutex<()>,
 
     /// Count of successful manifest persists over this DB's lifetime. Cheap
@@ -1370,8 +1372,10 @@ impl DbInner {
     /// the copy. It must hold `cf_lifecycle_mu` from before this call until
     /// that wait is over: a family dropped or cleared in between takes its
     /// sealed memtables with it, and one created in between is not in `cfs`.
+    /// And [`hold_capabilities`](Self::hold_capabilities) for as long: those
+    /// flushes must write under the capability word this catalog declares.
     ///
-    /// Lock order: `cf_lifecycle_mu` (the caller's) → `commit_mu` →
+    /// Lock order: `cf_lifecycle_mu` → `enable_mu` (the caller's) → `commit_mu` →
     /// `manifest_mu` → `ColumnFamily::rot` → `state` (the rotations, in the
     /// order `publish_flush` takes them under `manifest_mu`), all in the
     /// documented direction. Nothing waited for in the critical section needs
@@ -1451,6 +1455,27 @@ impl DbInner {
             pending,
             seq,
         })
+    }
+
+    /// Keep the capability word as it is until the guard drops: an
+    /// `enable_capability` that would change it waits.
+    ///
+    /// For a checkpoint's cut, held from before the cut until the memtables it
+    /// sealed are flushed. Those flushes read the **live** word when they
+    /// choose what to write (`ColumnFamily::writer_opts`), while the copy's
+    /// catalog carries the word of the cut: a capability enabled in between
+    /// would be used by a table of the copy whose `MANIFEST` does not declare
+    /// it — the one thing a capability exists to rule out — and an enable
+    /// that carries a catalog change (`prepare_capability`) would be in the
+    /// copy by halves. With the word held, the copy is the database at the
+    /// cut, capabilities included.
+    ///
+    /// Taken after `cf_lifecycle_mu` and before `commit_mu` and `manifest_mu`.
+    /// `enable_capability` takes it holding nothing and takes `manifest_mu`
+    /// under it, and no flush, compaction or commit path enables a
+    /// capability, so nothing the cut waits for can be waiting for this.
+    pub(crate) fn hold_capabilities(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.enable_mu.lock()
     }
 
     /// Whether the workers have been told to stop (`DB::close` is past its

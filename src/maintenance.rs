@@ -366,7 +366,9 @@ impl DB {
     /// a compaction's output — is not in the copy; with deletions paused every
     /// file the cut names is still on disk whatever compaction retired since.
     /// `cf_lifecycle_mu` is held throughout, so no family is created, dropped
-    /// or cleared between the cut and the last of its flushes.
+    /// or cleared between the cut and the last of its flushes, and so is the
+    /// capability word (`DbInner::hold_capabilities`): a flush of the cut
+    /// never writes a table using a capability the copy does not declare.
     ///
     /// A read-only source has no writer to cut against: its replayed memtables
     /// are only sealed here, and the caller writes them with
@@ -400,6 +402,9 @@ impl DB {
             )
         } else {
             let _lifecycle = self.inner.cf_lifecycle_mu.lock();
+            // The cut's flushes write under the capability word its catalog
+            // declares, so the word may not move until they are in.
+            let _capabilities = self.inner.hold_capabilities();
             let cut = self.inner.cut_for_snapshot()?;
             let manifest = self.add_cut_flushes(cut.manifest, &cut.pending, cut.seq)?;
             (manifest, cut.cfs)
