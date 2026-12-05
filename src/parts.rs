@@ -415,7 +415,7 @@ impl DB {
         std::fs::create_dir_all(&dest_dir)?;
         let mut files = Vec::new();
         for h in &handles {
-            h.close(); // drop cached fds for the old paths
+            h.retire(); // a reader holding the handle keeps pinned fds; drop the cache entry
             let src_klog = cf.klog_path_for(&h.meta);
             let src_vlog = vlog_path_for(&src_klog);
             let dst_klog = format!("{dest_dir}/{}.klog", h.meta.id);
@@ -1244,7 +1244,7 @@ impl crate::db::DbInner {
         // that tier's backend — both through the pausable deletion path.
         let mut deferred_remote = 0usize;
         for h in &handles {
-            h.close();
+            h.retire();
             let src_klog = cf.klog_path_for(&h.meta);
             let src_vlog = vlog_path_for(&src_klog);
             let has_vlog = self.source_has_vlog(cf, &h.meta);

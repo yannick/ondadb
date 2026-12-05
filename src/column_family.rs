@@ -147,6 +147,9 @@ pub struct SstHandle {
     /// whether it holds an older version of a key it is about to drop
     /// (`compaction::OutsideAbove`); `None` only means it has to ask.
     pub(crate) seq_floor: Option<u64>,
+    /// A reader with pinned descriptors, set by [`retire`](Self::retire) just
+    /// before the table's files are unlinked if someone still holds this handle.
+    retired: std::sync::OnceLock<Arc<Reader>>,
 }
 
 impl SstHandle {
@@ -157,7 +160,36 @@ impl SstHandle {
     /// propagate — which is correct, because the alternative is panicking on a
     /// disk error deep inside a read path.
     pub fn reader(&self) -> Result<Arc<Reader>> {
-        self.cache.get(&self.tref)
+        if let Some(r) = self.retired.get() {
+            return Ok(Arc::clone(r));
+        }
+        let opened = self.cache.get(&self.tref);
+        // The table may have been retired while we were opening it: the open
+        // then failed on the unlinked path, or produced a reader that `retire`
+        // could not see to pin. `retired` is set before the unlink, so checking
+        // again covers both.
+        match self.retired.get() {
+            Some(r) => Ok(Arc::clone(r)),
+            None => opened,
+        }
+    }
+
+    /// [`close`](Self::close) for a table whose files are about to be unlinked.
+    ///
+    /// A point read clones its candidate handles under the state lock and opens
+    /// their readers after releasing it, so it can hold a handle to a table
+    /// that has no open reader yet. Leave such a holder a reader that no longer
+    /// depends on the path. Must run after the table has left the level set (no
+    /// new holder can appear) and before the unlink.
+    pub(crate) fn retire(self: &Arc<Self>) {
+        // One reference is the caller's own.
+        if Arc::strong_count(self) > 1 {
+            if let Ok(r) = self.reader() {
+                r.pin_files();
+                let _ = self.retired.set(r);
+            }
+        }
+        self.close();
     }
 
     /// Release this table's file handles and drop it from the reader cache.
@@ -1143,6 +1175,7 @@ impl ColumnFamily {
             catalog_caps: meta.table_caps,
         };
         Arc::new(SstHandle {
+            retired: std::sync::OnceLock::new(),
             meta,
             tref,
             cache: Arc::clone(&self.ctx.tables),
@@ -1308,6 +1341,7 @@ impl ColumnFamily {
                 catalog_caps: s.table_caps,
             };
             let mut handle = SstHandle {
+                retired: std::sync::OnceLock::new(),
                 meta: s.clone(),
                 tref,
                 cache: Arc::clone(&ctx.tables),
