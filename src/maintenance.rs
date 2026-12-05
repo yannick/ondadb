@@ -507,10 +507,11 @@ impl DB {
         let mut replayer = crate::manifest_edit::CatalogReplayer::new(manifest);
         replayer.apply(&edit)?;
         let mut manifest = replayer.finish();
-        // As recovery reconciles them: both dominate everything the catalog
-        // names. A flush takes its file id when it runs, which is after the cut.
+        // As recovery reconciles them (rule r7): both dominate everything the
+        // catalog names, a table's range tombstones included (`top_seq`). A
+        // flush takes its file id when it runs, which is after the cut.
         for sst in manifest.cfs.iter().flat_map(|cfm| &cfm.sstables) {
-            global_seq = global_seq.max(sst.max_seq);
+            global_seq = global_seq.max(sst.top_seq());
             next_file_id = next_file_id.max(sst.id + 1);
         }
         manifest.global_seq = global_seq;
