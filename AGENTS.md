@@ -145,6 +145,18 @@ ratios between engines, not absolute numbers across sessions. See
    back — none deletes the source or the backup (only `format_upgrade_keep_backup
    = false` does, after the upgraded database opened). A read-only open writes
    neither a journal nor a 0.9 directory.
+11. **A checkpoint or backup is one cut across every family**
+   (`DbInner::cut_for_snapshot`, `DB::plan_snapshot`): the commits in the copy
+   are a prefix of commit order. Every memtable is sealed inside **one**
+   `commit_mu` critical section and the catalog is taken there, under
+   `manifest_mu`; the copy is that catalog plus the tables the sealed
+   memtables flush to, which each flush reports in its memtable's `FlushSlot`
+   from inside its catalog transaction. Never seal or flush the families one
+   by one with commits running (a later commit to one family lands in the copy
+   without an earlier one to another), never read the copy's tables back out
+   of the live catalog after the flushes (a later memtable, an ingestion or a
+   compaction is in it by then), and never wait for a flush while holding
+   `commit_mu`. See `docs/concurrency-and-safety.md` § Checkpoint cut.
 
 ## Conventions
 

@@ -155,13 +155,13 @@ the two unexamined candidates.
 
 | Lock | Guards | Held across |
 |---|---|---|
-| `DbInner::commit_mu` | **every** commit, at every isolation level (3.2 phase rule 5); before that, only Snapshot/Serializable validation + apply and any commit containing a range delete (1.2) | reservation check → conflict check → apply → publish → span-marker insert. In `commit_prepared` it additionally spans the **decision fsync** |
+| `DbInner::commit_mu` | **every** commit, at every isolation level (3.2 phase rule 5); before that, only Snapshot/Serializable validation + apply and any commit containing a range delete (1.2) | reservation check → conflict check → apply → publish → span-marker insert. In `commit_prepared` it additionally spans the **decision fsync**. A checkpoint's cut (`DbInner::cut_for_snapshot`) holds it across the seal of every memtable — one WAL segment close per memtable that holds writes, never the flushes — see § Checkpoint cut |
 | `DbInner::prepared` (Mutex) | the prepared-transaction reservation registry (3.2) | one hash probe on the commit path; the whole of `Txn::prepare`'s validate-and-register; the whole of `commit_prepared`/`abort_prepared` including their decision fsync. Taken **inside** `commit_mu`, never outside it on a write path, and never while `wal_gens` is held |
 | `DbInner::txn_locks` (Mutex + per-entry Condvars) | point locks held by pessimistic transactions (3.3) | one acquire, one release, or one mass wake. A **leaf** on the acquisition path: `acquire` parks holding nothing else, and a parked waiter holds the table mutex only between wake-ups. The one nesting is `commit_mu` → `txn_locks` (`Txn::prepare`'s lock-to-reservation conversion, and `commit`'s early returns, which call `release` under the guard); **never** the reverse |
 | `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: flush workers take it holding nothing, and the unlinking itself happens after it is dropped |
 | `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for the capacity reservation |
-| `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after |
-| `DbInner::manifest_mu` | manifest rebuild + save; under `CAP_MANIFEST_EDITS` also the edit append, the publish step and the snapshot-compaction trigger | whole `persist_manifest`, a whole `catalog_txn`, or a whole capability enable (`enable_capability`: staging, snapshot write and the switch of the capability word, so no transaction lands between them) |
+| `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after. Also held by a checkpoint or backup from before its cut until the memtables it sealed are flushed (`DB::plan_snapshot`), so no family is created, dropped or cleared in between; it is then taken **before** `commit_mu`, and no commit path takes it |
+| `DbInner::manifest_mu` | manifest rebuild + save; under `CAP_MANIFEST_EDITS` also the edit append, the publish step and the snapshot-compaction trigger | whole `persist_manifest`, a whole `catalog_txn`, or a whole capability enable (`enable_capability`: staging, snapshot write and the switch of the capability word, so no transaction lands between them); a checkpoint's cut holds it across its seals, the snapshot write and the catalog load |
 | `DbInner::publish` (Mutex) | publish cursor | short |
 | `DbInner::file_deletion.paused` | pause counter + deferred-delete list | short; `pause_deletions` returns an RAII guard. Never held across the unlink or the channel send |
 | `DbInner::file_deletion.worker.{tx,handle}` | deletion-queue sender / join handle | one unbounded `send` (never blocks) or one `take`; the join in `drain_deletions` happens with neither held |
@@ -186,6 +186,10 @@ Order among the four that meet: `cf_lifecycle_mu` → `manifest_mu` → `cfs` �
 **no caller may hold `cfs.write()` across a catalog transaction** — that is why
 `create_column_family` and friends serialize on `cf_lifecycle_mu` instead of on
 the registry lock they used before 2.2.
+
+A checkpoint's cut takes the longest chain in the engine, all of it in that
+direction: `cf_lifecycle_mu` → `commit_mu` → `manifest_mu` →
+`ColumnFamily::rot` → `state` (§ Checkpoint cut).
 
 Other safe patterns used: rotation drops `rot` while opening the next WAL file;
 commit runs hooks after dropping `commit_mu`, and so does `commit_prepared`.
@@ -724,10 +728,17 @@ then `active_writers += 1`; clone `(wal, mem)` under `state.read()`; do WAL +
 memtable work with **no CF locks held**; then `active_writers -= 1` + notify.
 
 Rotator: if a rotation is already in flight, size-triggered callers return
-(only `force` callers wait). The winner sets `rotating`, **opens the next WAL
-generation with `rot` released** (the syscall overlaps the writer drain), then
-waits `active_writers == 0`, swaps memtable+WAL under `state.write()`, closes
-the old WAL, clears `rotating`, notifies, and enqueues the flush job.
+(only `force` callers wait) — in the unified store as well, where a
+size-triggered caller is a committer holding `commit_mu` and must not wait for
+a claim a checkpoint's cut holds while it waits for that lock. A rotation has
+two halves. `prepare_rotation` claims it (`preparing`) and **opens the next WAL
+generation with `rot` released**; commits keep landing in the current memtable
+meanwhile. `complete_rotation` sets `rotating`, waits `active_writers == 0`,
+swaps memtable+WAL under `state.write()`, closes the old WAL, clears
+`rotating`, notifies, and enqueues the flush job. `rotate_memtable` (unified:
+`rotate`) runs one after the other; only the cut runs every family's first
+half before any second half. A prepared rotation that is dropped instead of
+completed gives its claim back and removes the segment it opened.
 
 Consequences agents rely on:
 - An imm memtable has no writers, ever. `FlushMerge`/`ShardCursor` and
@@ -785,6 +796,95 @@ waiter holds a flush claim `begin_retire` is waiting for) and a fail-stop
 (an older flush failed). Either way the waiter publishes nothing and keeps its
 WAL; its written table is an orphan the open sweeps. The fail-stop is not
 signalled on the condvar, so the wait polls it every 10 ms.
+
+### Checkpoint cut (`DbInner::cut_for_snapshot`)
+
+A checkpoint, a backup and an object-store checkpoint copy tables and no WAL,
+so what the copy holds is what reached tables. The contract: **the commits in a
+copy are a prefix of the source's commit order**, across every column family —
+the source as it was at one instant, the cut. Through 0.20.1 the families were
+flushed one after another with commits running, so the copy held each family
+at a different moment: a commit to the family flushed first could be missing
+while a later commit to a family flushed afterwards was present (an index entry
+without its row). The unified layout was not affected, since one rotation seals
+every family and one catalog edit publishes the split.
+
+The protocol, in `DB::plan_snapshot`:
+
+1. `cf_lifecycle_mu`, held to the end of step 5.
+2. No commit excluded yet: `prepare_rotation` on every memtable that holds
+   writes (each family's own, and the unified store's). This is the half of a
+   rotation that creates a WAL segment and fsyncs it.
+3. `commit_mu`, then `manifest_mu`. `complete_rotation` on each: the memtable
+   swap and the old segment's close. Every commit applies under `commit_mu`
+   (3.2 phase rule 5), so each is wholly in a sealed memtable or wholly after
+   the cut. A memtable that was empty in step 2 and has taken a commit since is
+   rotated here in full.
+4. Still in that critical section, the **flush slots** of the sealed memtables
+   whose flush has not published are collected. `commit_mu` is released; under
+   the same `manifest_mu` acquisition the snapshot is persisted and loaded back
+   with `recover_catalog` — the catalog at the cut.
+5. With no lock but `cf_lifecycle_mu`, wait for exactly those slots and add the
+   tables they name to the loaded catalog, as the `AddTable` ops their own
+   catalog transactions appended, oldest memtable first.
+6. Copy the files that catalog names (the caller's `pause_deletions` keeps them
+   on disk whatever compaction retires meanwhile).
+
+**Why the catalog is taken at the cut and not after the flushes.** Between the
+cut and its last flush the source moves on: a later memtable is sealed, flushed
+and published; a bulk ingestion lands; a compaction merges tables from both
+sides of the cut. None of that can be told apart, or taken back out, in the
+live catalog afterwards. So each sealed memtable carries a `FlushSlot`
+(`ImmMemtable::flushed`, `UnifiedImm::flushed`) that its flush fills **inside
+the catalog transaction's publish step**, under `manifest_mu`, with the tables
+it added. The cut reads the catalog and the slots under that same lock, so a
+sealed memtable is in the catalog or in the pending list, never both and never
+neither — a unified memtable stays in its queue for a moment after its tables
+are published, which is why the slot and not the queue decides. A flush that
+ends without publishing (a failed write, a fail-stop, workers gone) marks its
+slot abandoned, and the checkpoint fails rather than copy a catalog without it.
+
+**Why it cannot deadlock.** The chain is `cf_lifecycle_mu` → `commit_mu` →
+`manifest_mu` → `rot` → `state`: the documented direction throughout
+(`publish_flush` takes `rot` then `state` under `manifest_mu`), and no commit
+path takes `cf_lifecycle_mu`. What the critical section waits for needs none
+of its locks: `active_writers` to drain (writers hold a slot only inside their
+commit, so none is active), or another thread's rotation in flight (`rot` and
+`state` only). What the cut holds while it *waits for* `commit_mu` is its
+prepared rotations, and nothing holding `commit_mu` waits for those: a
+commit's size-triggered rotation returns when one is in flight, and a writer
+stalled on a long flush queue or on compaction debt waits for flushes and
+compactions, which take neither. The flushes of step 5 need no lock the waiter
+holds — `cf_lifecycle_mu` is not taken by any worker — and with it held no
+family can start retiring, which is the one thing that makes
+`await_flush_turn` give up.
+
+**What writers pay.** Commits wait for step 3 and for nothing else: one WAL
+segment close per memtable that holds writes (per-family layout: one per
+family written since its last flush; unified: one), plus whatever catalog
+transaction `manifest_mu` is waited for behind. That is what an ordinary
+size-triggered rotation already costs minus the segment creation, which the
+cut does ahead of the lock. No flush is waited for under `commit_mu`, which is
+also what the background-wait rule requires: flush IO can be parked on the
+limiter, WAL IO never is. Measured on the development machine (macOS, where
+every fsync is `F_FULLFSYNC`; a `--release` build, one writer, a
+checkpoint every 100 ms): 55–150 ms for 2 families and 180–370 ms for 8 in the
+per-family layout, 27–54 ms for 8 families in the unified layout. Sealing with
+the segment created under the lock measured 290–460 ms and 730–1500 ms.
+Creating, dropping and clearing a family wait for the whole of steps 1–5.
+
+Two things changed with it. A **fail-stopped** database refuses a checkpoint
+(`Poisoned`): its memtables will never be flushed, and the old code copied the
+catalog without them. And `recover_catalog` runs under `manifest_mu`; read
+outside it, a snapshot compaction between its two file reads left a snapshot
+older than the log's base, which it reports as `Corruption`.
+
+Not covered: a family dropped or cleared while the files are being **copied**
+(step 6, after `cf_lifecycle_mu` is released) removes its directory, and the
+copy then fails on a missing file. It fails before its `MANIFEST` is written,
+so no copy is left that claims to be whole.
+
+Tests: `tests/checkpoint_cut.rs`.
 
 Unified rotation uses the same `rot → state` lock order. Writers additionally
 wait while the sealed unified queue is at

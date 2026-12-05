@@ -520,6 +520,20 @@ impl Drop for PartsOpGuard<'_> {
     }
 }
 
+/// One instant of the database, for a checkpoint or a backup to copy
+/// ([`DbInner::cut_for_snapshot`]).
+pub(crate) struct SnapshotCut {
+    /// The catalog at the cut.
+    pub(crate) manifest: Manifest,
+    /// Every family at the cut, the ones `manifest` names.
+    pub(crate) cfs: Vec<Arc<ColumnFamily>>,
+    /// The memtables sealed at or before the cut whose flush was not yet in
+    /// `manifest`, oldest first within each family.
+    pub(crate) pending: Vec<Arc<crate::column_family::FlushSlot>>,
+    /// The visible sequence at the cut.
+    pub(crate) seq: u64,
+}
+
 /// Test-only rendezvous **inside** the `commit_mu` critical section (1.2).
 ///
 /// The commit guard is a claim about a lock, and a lock is not directly
@@ -608,6 +622,10 @@ pub mod cf_park {
         FlushBeforeWrite,
         /// A compaction job whose outputs are written, before its catalog edit.
         CompactionBeforeInstall,
+        /// A checkpoint's cut that has just sealed this family and still holds
+        /// `commit_mu`, before it seals the next one
+        /// (`DbInner::cut_for_snapshot`).
+        CutAfterSeal,
     }
 
     type Armed = (usize, Point, SyncSender<()>, Receiver<()>);
@@ -1313,6 +1331,126 @@ impl DbInner {
         let _mu = self.manifest_mu.lock();
         let mut edits = self.edit_log.lock();
         self.write_snapshot(&mut edits)
+    }
+
+    /// Cut the database at one instant for a checkpoint or a backup: seal
+    /// every memtable, and return the catalog as it stands with all of them
+    /// sealed and none of their successors published.
+    ///
+    /// A snapshot copies no WAL, so what it holds is what reached tables. The
+    /// cut makes that a **prefix of commit order** across every family:
+    ///
+    /// 0. Before any lock, every non-empty memtable's rotation is *prepared*:
+    ///    its next WAL segment is opened, the half of a rotation that fsyncs
+    ///    and the one writers must not wait for. Commits go on meanwhile.
+    /// 1. Under `commit_mu` **and** `manifest_mu`, every memtable is sealed —
+    ///    each family's own and the unified store's — by completing those
+    ///    rotations, which is a memtable swap and the old segment's close.
+    ///    Every commit, at every isolation level, applies under `commit_mu`
+    ///    (3.2 phase rule 5), so each one is wholly in a sealed memtable or
+    ///    wholly after the cut; sealed one family at a time with commits
+    ///    running, a later commit to the second family was in the copy and an
+    ///    earlier one to the first was not. A memtable that was empty in
+    ///    step 0 and has taken a commit since is rotated here in full.
+    /// 2. In the same critical section the slots of the sealed memtables not
+    ///    yet published are collected. Every catalog publication runs under
+    ///    `manifest_mu` and a flush fills its slot there, so the catalog is
+    ///    exactly the cut's: each sealed memtable is either already in it or
+    ///    in `pending`, never both, and nothing committed, ingested or
+    ///    compacted afterwards can enter.
+    /// 3. `commit_mu` is released — the flushes are not waited for under it,
+    ///    writers pay for the seals and nothing else — and under the same
+    ///    `manifest_mu` acquisition the snapshot is persisted and loaded back,
+    ///    as a checkpoint always did, now with no transaction able to slip
+    ///    between the two (a snapshot compaction between `recover_catalog`'s
+    ///    two reads used to be answerable as `Corruption`).
+    ///
+    /// The caller then waits for `pending` and adds the tables those flushes
+    /// published; whatever else the live catalog has gained by then is not in
+    /// the copy. It must hold `cf_lifecycle_mu` from before this call until
+    /// that wait is over: a family dropped or cleared in between takes its
+    /// sealed memtables with it, and one created in between is not in `cfs`.
+    ///
+    /// Lock order: `cf_lifecycle_mu` (the caller's) → `commit_mu` →
+    /// `manifest_mu` → `ColumnFamily::rot` → `state` (the rotations, in the
+    /// order `publish_flush` takes them under `manifest_mu`), all in the
+    /// documented direction. Nothing waited for in the critical section needs
+    /// a lock it holds: a rotation waits for `active_writers` to drain, and
+    /// writers hold a slot only inside their commit, so none is active, or
+    /// for another thread's rotation in flight, which takes `rot` and `state`
+    /// alone; WAL IO is foreground IO the limiter never charges (the
+    /// background-wait rule); `manifest_mu`'s holders (catalog transactions)
+    /// take neither `commit_mu` nor `cf_lifecycle_mu`. And nothing holding
+    /// `commit_mu` waits for what this holds while it waits for the lock, the
+    /// prepared rotations: a commit's own size-triggered rotation returns when
+    /// one is in flight, and a writer stalled on a long flush queue or on
+    /// compaction debt waits for flushes and compactions, which need neither.
+    pub(crate) fn cut_for_snapshot(&self) -> Result<SnapshotCut> {
+        // A fail-stopped database has memtables no flush will ever write.
+        self.poison.check()?;
+        // The caller's `cf_lifecycle_mu` keeps this the set of families until
+        // the snapshot is planned.
+        let cfs: Vec<Arc<ColumnFamily>> = self.cfs.read().values().cloned().collect();
+        // Step 0. The family's own memtable is all of its writes in the
+        // per-family layout, and whatever it took before a switch to the
+        // unified one.
+        let prepared: Vec<_> = cfs.iter().map(|cf| cf.prepare_rotation(true)).collect();
+        let prepared_unified = self
+            .unified
+            .as_ref()
+            .and_then(|unified| unified.prepare_rotation(true));
+        let commit = self.commit_mu.lock();
+        // Before the seals, not after them: taken afterwards it is waited for
+        // behind the catalog edits of the very memtables just sealed, whose
+        // flushes start at once, and every commit waits with it.
+        let _mu = self.manifest_mu.lock();
+        let mut edits = self.edit_log.lock();
+        for (cf, next) in cfs.iter().zip(prepared) {
+            match next {
+                Some(next) => cf.complete_rotation(next),
+                None => cf.rotate_memtable(true),
+            }
+            // Test-only rendezvous between two families' seals, inside the
+            // critical section (debug builds only).
+            #[cfg(debug_assertions)]
+            cf_park::park_if_armed(cf, cf_park::Point::CutAfterSeal);
+        }
+        if let Some(unified) = &self.unified {
+            match prepared_unified {
+                Some(next) => unified.complete_rotation(next),
+                None => unified.rotate(true),
+            }
+        }
+        // Per-family memtables first: where a family has both, its own hold
+        // the older data (`DB::write_sealed_memtables` orders them the same).
+        let mut pending: Vec<Arc<crate::column_family::FlushSlot>> = Vec::new();
+        for cf in &cfs {
+            pending.extend(cf.sealed_slots());
+        }
+        if let Some(unified) = &self.unified {
+            pending.extend(unified.sealed_slots());
+        }
+        // A flush fills its slot as it publishes, under `manifest_mu`, so a
+        // published one is in the catalog loaded below (a unified memtable
+        // stays queued a moment longer). An abandoned one is kept: the caller
+        // must fail on it, its data is in no table.
+        pending.retain(|slot| !matches!(slot.outcome(), Some(Some(_))));
+        let seq = self.visible_seq();
+        drop(commit);
+        self.write_snapshot(&mut edits)?;
+        let manifest = crate::manifest_edit::recover_catalog(&self.dir)?;
+        Ok(SnapshotCut {
+            manifest,
+            cfs,
+            pending,
+            seq,
+        })
+    }
+
+    /// Whether the workers have been told to stop (`DB::close` is past its
+    /// final flushes): nothing still queued will be flushed.
+    pub(crate) fn workers_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
     }
 
     /// One catalog transaction: make the edit durable, then publish it.
@@ -4491,7 +4629,21 @@ fn flush_per_cf_claimed(db: &Arc<DbInner>, cf: &Arc<ColumnFamily>, imm: Arc<ImmM
                         }
                         edit
                     },
-                    |p| cf.publish_flush(&imm, table.borrow_mut().take(), p),
+                    |p| {
+                        // The slot is filled where the table enters the
+                        // catalog, under `manifest_mu`: a checkpoint's cut,
+                        // which reads both under that lock, never finds one
+                        // without the other. It carries the meta the edit
+                        // recorded, periodic stamp included.
+                        let table = table.borrow_mut().take();
+                        imm.flushed.published(
+                            table
+                                .iter()
+                                .map(|handle| (cf.name().to_string(), handle.meta.clone()))
+                                .collect(),
+                        );
+                        cf.publish_flush(&imm, table, p)
+                    },
                     |_| {},
                 )
                 .is_ok()
@@ -4602,7 +4754,20 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
                     Ok(edit)
                 },
                 |p| {
-                    for (cf, handle) in install.take() {
+                    // With the tables, under `manifest_mu`, as the per-CF
+                    // flush does: this memtable stays queued until
+                    // `remove_imm` below, and a cut taken in between must see
+                    // it as published, not wait for tables it already holds.
+                    // The metas are the ones the edit recorded, periodic
+                    // stamp included.
+                    let install = install.take();
+                    imm.flushed.published(
+                        install
+                            .iter()
+                            .map(|(cf, handle)| (cf.name().to_string(), handle.meta.clone()))
+                            .collect(),
+                    );
+                    for (cf, handle) in install {
                         cf.install_handles_l0(vec![handle], p);
                     }
                     if let Some(floor) = raised.get() {
@@ -4634,11 +4799,20 @@ fn flush_unified(db: &Arc<DbInner>, imm: Arc<crate::unified::UnifiedImm>) {
 
 fn process_flush_job(db: &Arc<DbInner>, job: FlushJob) {
     match job {
+        // A flush that returns without having published says so in the
+        // memtable's slot (a no-op after `published`): a checkpoint waiting
+        // for this memtable fails instead of copying a catalog without it.
         FlushJob::PerCf { cf, imm } => {
+            let flushed = imm.flushed.clone();
             flush_per_cf(db, cf.clone(), imm);
+            flushed.abandoned();
             cf.pending_flushes.fetch_sub(1, Ordering::SeqCst);
         }
-        FlushJob::Unified { imm } => flush_unified(db, imm),
+        FlushJob::Unified { imm } => {
+            let flushed = imm.flushed.clone();
+            flush_unified(db, imm);
+            flushed.abandoned();
+        }
     }
     db.pending_flush.fetch_sub(1, Ordering::SeqCst);
 }

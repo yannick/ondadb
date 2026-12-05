@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crossbeam_channel::Sender;
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use crate::column_family::FlushJob;
+use crate::column_family::{FlushJob, FlushSlot};
 use crate::comparator::ComparatorRef;
 use crate::config::Options;
 use crate::error::Result;
@@ -156,6 +156,37 @@ fn prefixed_key(prefix: [u8; 8], user_key: &[u8]) -> Vec<u8> {
 pub(crate) struct UnifiedImm {
     pub mem: Arc<Memtable>,
     pub wal_paths: Vec<String>,
+    /// What its split flush published, across every family it held; see
+    /// [`FlushSlot`].
+    pub(crate) flushed: Arc<FlushSlot>,
+}
+
+/// A unified rotation between its two halves
+/// ([`UnifiedStore::prepare_rotation`] → [`UnifiedStore::complete_rotation`]).
+/// Dropped instead of completed, it gives the claim back and removes the
+/// unused segment — see `column_family::PreparedRotation`.
+#[must_use = "complete the rotation; dropping it abandons the segment it opened"]
+pub(crate) struct PreparedUnifiedRotation {
+    store: Arc<UnifiedStore>,
+    /// `(generation, path, segment)`; taken by `complete_rotation`.
+    next: Option<(u64, String, Option<Arc<Wal>>)>,
+}
+
+impl Drop for PreparedUnifiedRotation {
+    fn drop(&mut self) {
+        let Some((_, new_path, new_wal)) = self.next.take() else {
+            return;
+        };
+        {
+            let mut g = self.store.rot.lock();
+            g.preparing = false;
+            self.store.cond.notify_all();
+        }
+        if let Some(w) = new_wal {
+            let _ = w.close();
+            wal::remove_wal_files(&new_path);
+        }
+    }
 }
 
 struct UState {
@@ -888,48 +919,86 @@ impl UnifiedStore {
 
     /// Seal the active memtable and enqueue a split flush.
     pub(crate) fn rotate(self: &Arc<Self>, force: bool) {
-        let imm = {
-            let mut g = self.rot.lock();
+        if let Some(next) = self.prepare_rotation(force) {
+            self.complete_rotation(next);
+        }
+    }
+
+    /// The first half of a rotation: claim it (`preparing`) and open the next
+    /// WAL segment, without gating commits. `None` when there is nothing to
+    /// rotate. The caller owes [`complete_rotation`](Self::complete_rotation).
+    /// Split from the swap for a checkpoint's cut, as
+    /// `ColumnFamily::prepare_rotation` is.
+    pub(crate) fn prepare_rotation(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Option<PreparedUnifiedRotation> {
+        let mut g = self.rot.lock();
+        if g.rotating || g.preparing {
+            // A rotation is already in flight, and a size-triggered caller
+            // returns rather than wait for it, as in the per-CF rotation: the
+            // next commit past the threshold asks again. It must not wait: it
+            // is a committer holding `commit_mu`, and a checkpoint's cut keeps
+            // its prepared rotation while it waits for that very lock.
+            if !force {
+                return None;
+            }
             while g.rotating || g.preparing {
                 self.cond.wait(&mut g);
             }
-            {
-                let s = self.state.read();
-                // Range tombstones alone are enough to rotate: they are not
-                // point entries, so `is_empty` would drop them on the floor.
-                if s.mem.is_empty_including_ranges() {
-                    return;
-                }
-                if !force && s.mem.approx_size() < self.write_buffer_size as i64 {
-                    return;
-                }
+        }
+        {
+            let s = self.state.read();
+            // Range tombstones alone are enough to rotate: they are not
+            // point entries, so `is_empty` would drop them on the floor.
+            if s.mem.is_empty_including_ranges() {
+                return None;
             }
-            g.preparing = true;
-            // Open the next WAL before gating commits, as the per-CF rotation
-            // does: creating a segment fsyncs a header per stripe and the
-            // directory, and that must not extend the window during which new
-            // commits are gated. Rotations are serialized by `preparing`, so
-            // the next generation is stable.
-            let new_gen = self.state.read().wal_gen + 1;
-            let new_path = wal_path(&self.dir, new_gen);
-            drop(g);
-            let new_wal = if self.read_only {
-                None
-            } else {
-                Wal::open_buffered(
-                    &new_path,
-                    self.sync_mode,
-                    self.sync_interval,
-                    wal::SegmentId::unified(new_gen),
-                    self.wal_buffer,
-                )
-                .ok()
-                .map(|w| {
-                    w.set_poison(self.poison.clone());
-                    w.set_sync_counter(self.wal_syncs.clone());
-                    Arc::new(w)
-                })
-            };
+            if !force && s.mem.approx_size() < self.write_buffer_size as i64 {
+                return None;
+            }
+        }
+        g.preparing = true;
+        // Open the next WAL before gating commits, as the per-CF rotation
+        // does: creating a segment fsyncs a header per stripe and the
+        // directory, and that must not extend the window during which new
+        // commits are gated. Rotations are serialized by `preparing`, so
+        // the next generation is stable.
+        let new_gen = self.state.read().wal_gen + 1;
+        let new_path = wal_path(&self.dir, new_gen);
+        drop(g);
+        let new_wal = if self.read_only {
+            None
+        } else {
+            Wal::open_buffered(
+                &new_path,
+                self.sync_mode,
+                self.sync_interval,
+                wal::SegmentId::unified(new_gen),
+                self.wal_buffer,
+            )
+            .ok()
+            .map(|w| {
+                w.set_poison(self.poison.clone());
+                w.set_sync_counter(self.wal_syncs.clone());
+                Arc::new(w)
+            })
+        };
+        Some(PreparedUnifiedRotation {
+            store: self.clone(),
+            next: Some((new_gen, new_path, new_wal)),
+        })
+    }
+
+    /// The second half of a rotation: gate commits, swap the memtable for an
+    /// empty one over the segment `prepare_rotation` opened, and enqueue the
+    /// sealed one for its split flush.
+    pub(crate) fn complete_rotation(self: &Arc<Self>, mut next: PreparedUnifiedRotation) {
+        debug_assert!(Arc::ptr_eq(self, &next.store), "another store's rotation");
+        let Some((new_gen, new_path, new_wal)) = next.next.take() else {
+            return;
+        };
+        let imm = {
             let mut g = self.rot.lock();
             g.preparing = false;
             g.rotating = true;
@@ -945,6 +1014,7 @@ impl UnifiedStore {
                 imm = Arc::new(UnifiedImm {
                     mem: old_mem,
                     wal_paths: s.pending_wals.clone(),
+                    flushed: Arc::default(),
                 });
                 s.imm.push(imm.clone());
                 old_wal = s.wal.take();
@@ -960,9 +1030,19 @@ impl UnifiedStore {
             imm
         };
         self.pending_flush.fetch_add(1, Ordering::SeqCst);
+        let flushed = imm.flushed.clone();
         if self.flush_tx.send(FlushJob::Unified { imm }).is_err() {
             self.pending_flush.fetch_sub(1, Ordering::SeqCst);
+            // As in the per-CF rotation: nobody will flush it.
+            flushed.abandoned();
         }
+    }
+
+    /// The flush slots of the sealed immutables, oldest first: what a
+    /// checkpoint's cut still has to wait for (`DbInner::cut_for_snapshot`).
+    pub(crate) fn sealed_slots(&self) -> Vec<Arc<FlushSlot>> {
+        let s = self.state.read();
+        s.imm.iter().map(|imm| imm.flushed.clone()).collect()
     }
 
     /// Sealed immutables still waiting for a flush, oldest first. Read-only
@@ -1445,6 +1525,63 @@ mod tests {
     /// WAL. Replaying a prepared writeset through the ordinary apply would put a
     /// second full copy of it in the log, which recovery would then have to
     /// reconcile against the decision that already describes it.
+    /// The two halves of a rotation, as a checkpoint's cut runs them: between
+    /// them commits still land in the memtable being sealed, and a
+    /// size-triggered rotation returns instead of waiting for the claim (its
+    /// caller holds `commit_mu`, which the cut is waiting for).
+    #[test]
+    fn a_prepared_rotation_seals_what_was_committed_before_its_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let first = store.state.read().wal_gen;
+        store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
+        let next = store.prepare_rotation(true).expect("a non-empty memtable");
+        assert!(store.rot.lock().preparing);
+        assert_eq!(store.state.read().wal_gen, first, "nothing is swapped yet");
+
+        store.apply_with_ranges(&[(7, record(b"b", 2))], &[]).unwrap();
+        assert!(
+            store.prepare_rotation(false).is_none(),
+            "a size-triggered rotation must return while one is in flight"
+        );
+
+        store.complete_rotation(next);
+        let s = store.state.read();
+        assert_eq!(s.wal_gen, first + 1);
+        assert_eq!(s.imm.len(), 1);
+        assert!(s.mem.is_empty_including_ranges());
+        let sealed = s.imm[0].mem.snapshot();
+        assert_eq!(sealed.len(), 2, "both commits are in the sealed memtable");
+    }
+
+    /// A prepared rotation that is dropped gives its claim back and leaves no
+    /// segment behind: the store rotates again, at the same generation.
+    #[test]
+    fn a_dropped_prepared_rotation_is_abandoned_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let first = store.state.read().wal_gen;
+        store.apply_with_ranges(&[(7, record(b"a", 1))], &[]).unwrap();
+        let unused = wal_path(dir.path().to_str().unwrap(), first + 1);
+
+        let next = store.prepare_rotation(true).expect("a non-empty memtable");
+        assert!(std::path::Path::new(&unused).exists(), "the segment is open");
+        drop(next);
+        assert!(!store.rot.lock().preparing, "the claim was given back");
+        assert!(
+            !std::path::Path::new(&unused).exists(),
+            "the unused segment was left behind"
+        );
+        assert_eq!(store.state.read().imm.len(), 0, "nothing was sealed");
+
+        // Not waiting for ever on the abandoned claim, and at the generation
+        // the abandoned rotation had taken.
+        store.rotate(true);
+        let s = store.state.read();
+        assert_eq!(s.wal_gen, first + 1);
+        assert_eq!(s.imm.len(), 1);
+    }
+
     #[test]
     fn apply_memtable_only_writes_no_wal() {
         let dir = tempfile::tempdir().unwrap();
