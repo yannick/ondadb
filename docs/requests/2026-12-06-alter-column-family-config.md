@@ -2,8 +2,10 @@
 
 - **Requested by:** marekvs (v0.4.0, pinned to ondaDB `v0.23.0`)
 - **Date:** 2026-12-06
-- **Status:** proposal, nothing implemented
-- **Working name:** `DB::set_column_family_maintenance`
+- **Status:** implemented (unreleased, after 0.23.0) as
+  `DB::alter_column_family(&self, cf, ColumnFamilyTuning) -> Result<ColumnFamilyConfig>`
+  and `ColumnFamilyTuning::diff`; all three phases
+- **Working name:** `DB::set_column_family_maintenance` (shipped as `alter_column_family`)
 
 All file and line references are to ondaDB at tag `v0.23.0`
 (`ba891d5`). Everything below comes from reading the source; none of it has
