@@ -294,8 +294,6 @@ impl UnifiedStore {
         let mut recovered = crate::prepared::RecoveredPrepares::default();
         #[cfg(feature = "waves08")]
         let mut waves_prepares = crate::waves08::wal::Prepares::default();
-        #[cfg(not(feature = "waves08"))]
-        let _ = caps;
         let mut gens = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
@@ -361,13 +359,10 @@ impl UnifiedStore {
                 Ok(())
             };
             let last = match format {
+                // With the catalog's word: it decides whether a prepare frame
+                // may hold a range delete (CAP_PREPARED_RANGE_DELETES).
                 crate::format::FormatProfile::Epoch1 => {
-                    Wal::replay_checked(
-                        &p,
-                        wal::SegmentId::unified(*g),
-                        caps & crate::format::CAP_MANAGED_MODE != 0,
-                        &mut apply,
-                    )?
+                    Wal::replay_with_caps(&p, wal::SegmentId::unified(*g), caps, &mut apply)?
                 }
                 #[cfg(feature = "legacy-onda")]
                 crate::format::FormatProfile::Onda09 => {
@@ -607,8 +602,8 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Apply an already-durable batch to the **memtable only**, at sequences
-    /// `start + slot` (3.2).
+    /// Apply an already-durable batch to the **memtable only**, each record at
+    /// `start +` the ordinal its `seq` field carries (3.2).
     ///
     /// The one apply path a prepared commit uses — both `DB::commit_prepared`
     /// and recovery pass 2 go through here, so there is one code path and one
@@ -623,9 +618,10 @@ impl UnifiedStore {
     /// ordinary apply's, because invariant 9 is the same: a rotation may not
     /// swap the memtable out from under a writer mid-batch.
     ///
-    /// The `seq` field of each [`wal::RecordRef`] is ignored — a prepared
-    /// record carries the `0` sentinel on disk, and its real sequence is the
-    /// one the decision names.
+    /// The `seq` field of each [`wal::RecordRef`] is not a sequence here — a
+    /// prepared record carries the `0` sentinel on disk — but the record's
+    /// ordinal in its prepare frame, and its real sequence is the decision's
+    /// first plus that ordinal (see `insert_at`).
     /// Insert records recovery resolved after the WAL walk (a wavesdb log's
     /// committed prepares) into the active memtable, keys and bounds already
     /// family-prefixed, at the sequences they carry. Open-time only: nothing
@@ -669,27 +665,62 @@ impl UnifiedStore {
         self.cond.notify_all();
     }
 
-    /// Insert `items` into `mem` at `start + slot`, cf-id prefixed.
+    /// Insert a prepared writeset into `mem`, cf-id prefixed: the record whose
+    /// `seq` field holds ordinal `i` installs at `start + i`.
+    ///
+    /// The ordinal is the record's position in its prepare frame, which is
+    /// what the commit decision's block is counted over — so it is carried by
+    /// the record rather than re-derived from this slice's order, and a caller
+    /// that could not hand over every record still installs the rest at the
+    /// sequences the decision gave them.
+    ///
+    /// A record of kind [`KIND_RANGE_DELETE`](crate::format::KIND_RANGE_DELETE)
+    /// is a prepared range delete: `key` its start, `value` its exclusive
+    /// end, both user keys of the one family the item names. It becomes a
+    /// range tombstone at its own sequence, with both bounds behind that
+    /// family's prefix as [`apply_with_ranges`](Self::apply_with_ranges)
+    /// stores them — never a point entry under its start key.
     fn insert_at(mem: &Memtable, items: &[(u64, wal::RecordRef<'_>)], start: u64) {
-        let total: usize = items.iter().map(|(_, r)| 8 + r.key.len()).sum();
+        let is_range = |r: &wal::RecordRef<'_>| r.kind == crate::format::KIND_RANGE_DELETE;
+        let total: usize = items
+            .iter()
+            .map(|(_, r)| 8 + r.key.len() + if is_range(r) { 8 + r.value.len() } else { 0 })
+            .sum();
         let mut scratch = Vec::with_capacity(total);
+        // Per item: where its prefixed key ends and, for a range delete, where
+        // its prefixed end bound ends (equal for a point).
         let mut ends = Vec::with_capacity(items.len());
         for (id, r) in items {
-            scratch.extend_from_slice(&id.to_be_bytes());
+            let prefix = id.to_be_bytes();
+            scratch.extend_from_slice(&prefix);
             scratch.extend_from_slice(r.key);
-            ends.push(scratch.len());
+            let key_end = scratch.len();
+            if is_range(r) {
+                scratch.extend_from_slice(&prefix);
+                scratch.extend_from_slice(r.value);
+            }
+            ends.push((key_end, scratch.len()));
         }
         let mut at = 0usize;
         let mut recs = Vec::with_capacity(items.len());
-        for (slot, ((_, r), &end)) in items.iter().zip(&ends).enumerate() {
-            recs.push(wal::RecordRef {
-                key: &scratch[at..end],
-                seq: start + slot as u64,
-                ..*r
-            });
+        let mut ranges = Vec::new();
+        for ((_, r), &(key_end, end)) in items.iter().zip(&ends) {
+            let seq = start + r.seq;
+            if is_range(r) {
+                ranges.push((&scratch[at..key_end], &scratch[key_end..end], seq));
+            } else {
+                recs.push(wal::RecordRef {
+                    key: &scratch[at..key_end],
+                    seq,
+                    ..*r
+                });
+            }
             at = end;
         }
         mem.put_batch(&recs);
+        for (range_start, range_end, seq) in ranges {
+            mem.add_range(range_start, range_end, seq);
+        }
     }
 
     pub(crate) fn apply_memtable_only(
@@ -710,7 +741,8 @@ impl UnifiedStore {
     }
 
     /// Write a prepared transaction's decision durably and, for a commit,
-    /// install its records at `start + slot` — **under one writer slot**, so
+    /// install its records at `start +` their ordinals — range deletes as range
+    /// tombstones, see `insert_at` — **under one writer slot**, so
     /// the decision frame and the records share a generation. The replay floor
     /// depends on it: a commit decision found below the floor installs nothing,
     /// on the grounds that its records reached that generation's memtable,
@@ -1757,14 +1789,15 @@ mod tests {
         join.join().unwrap();
     }
 
-    /// The records are in the memtable at their assigned sequences, so they
-    /// become visible exactly when the caller publishes the range — not before.
+    /// The records are in the memtable at their assigned sequences — the
+    /// block's first plus the ordinal each record carries — so they become
+    /// visible exactly when the caller publishes the range, not before.
     #[test]
     fn apply_memtable_only_is_visible_after_publish() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(&dir);
         store
-            .apply_memtable_only(&[(7, record(b"a", 0)), (7, record(b"b", 0))], 10)
+            .apply_memtable_only(&[(7, record(b"a", 0)), (7, record(b"b", 1))], 10)
             .unwrap();
 
         // A reader at the pre-publication watermark sees nothing...
@@ -1775,6 +1808,35 @@ mod tests {
         assert!(store.get(7, b"b", 11, 0).found);
         assert_eq!(store.get(7, b"a", 11, 0).seq, 10);
         assert_eq!(store.get(7, b"b", 11, 0).seq, 11);
+    }
+
+    /// A prepared range delete installs as a range tombstone at the sequence
+    /// of its own record, between the point writes around it, over its own
+    /// family only — and leaves no point entry under its start bound.
+    #[test]
+    fn apply_memtable_only_installs_a_range_delete_at_its_ordinal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let range = wal::RecordRef {
+            key: b"k0",
+            value: b"k8",
+            seq: 1,
+            ttl: 0,
+            kind: crate::format::KIND_RANGE_DELETE,
+        };
+        store
+            .apply_memtable_only(&[(7, record(b"k1", 0)), (7, range), (7, record(b"k6", 2))], 10)
+            .unwrap();
+
+        assert_eq!(store.covering_seq(7, b"k5", u64::MAX), Some(11));
+        assert_eq!(store.covering_seq(7, b"k0", u64::MAX), Some(11), "the start is covered");
+        assert_eq!(store.covering_seq(7, b"k8", u64::MAX), None, "the end is exclusive");
+        assert_eq!(store.covering_seq(7, b"k5", 10), None, "not below its sequence");
+        assert_eq!(store.covering_seq(8, b"k5", u64::MAX), None, "another family");
+        assert!(!store.get(7, b"k0", u64::MAX, 0).found, "no point entry under the start");
+        // The points keep their own ordinals on either side of it.
+        assert_eq!(store.get(7, b"k1", u64::MAX, 0).seq, 10);
+        assert_eq!(store.get(7, b"k6", u64::MAX, 0).seq, 12);
     }
 
     #[test]

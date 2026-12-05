@@ -94,7 +94,7 @@ own bytes use in its footer's capability word (§ Footer).
 | `1 << 7` | `CAP_MANAGED_MODE` | managed sequence mode (§ Managed-sequence state); taken only by the open that creates the database |
 | `1 << 11` | `CAP_WAL_FLOOR` | the unified WAL's replay floor (§ Replay floor) |
 
-`KNOWN_CAPS = 0x8FF` (bits 8–10 are wavesdb's native profile, in the
+`KNOWN_CAPS = 0x18FF` (bits 8–10 are wavesdb's native profile, in the
 registry). The values are an interoperability contract with wavesdb:
 a bit is never renumbered, only retired. Enabling is **one-way and idempotent**.
 A bit outside `KNOWN_CAPS` in a manifest or a footer is `UnsupportedFormat`.

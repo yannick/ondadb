@@ -23,11 +23,20 @@
 //!   committed (one in a flushed generation, so its decision outlives its
 //!   prepare), aborted and one left undecided, whose writes a reader must not
 //!   show — stopped without a close, striped.
+//! - `unified-prepared-ranges`: the same shape under
+//!   `CAP_PREPARED_RANGE_DELETES` — every prepare holds range deletes between
+//!   point writes: committed (one in a flushed generation), aborted and one
+//!   left undecided, whose spans a reader must keep reserved and whose
+//!   decision either engine may make.
 //!
 //! The bytes are not reproducible (file ids, nonces and stripe placement
 //! follow the run), so the generator is not a golden test: regenerate with
 //! `ONDADB_DIR_FIXTURES=1 cargo test --test ondadb_dir_fixtures -- --ignored`
 //! only for a reviewed format change, then re-vendor wavesdb's copy.
+//! `ONDADB_DIR_FIXTURES=<fixture name>` writes that one fixture and leaves the
+//! others byte-identical — how a new fixture is added, since the older ones
+//! are frozen as the release that wrote them left them (`unified-prepared`
+//! predates the replay floor on purpose).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -39,12 +48,18 @@ use ondadb::config::{ColumnFamilyConfig, Compression, SyncMode};
 use ondadb::entity::EntityColumn;
 use ondadb::format::{
     CAP_EXTENDED_RECORDS, CAP_MANIFEST_EDITS, CAP_MERGE_OPERANDS, CAP_PREFIX_DELTA,
-    CAP_RANGE_DELETES, CAP_TXN_DECISIONS, CAP_WAL_FLOOR,
+    CAP_PREPARED_RANGE_DELETES, CAP_RANGE_DELETES, CAP_TXN_DECISIONS, CAP_WAL_FLOOR,
 };
 use ondadb::{ColumnFamily, Options, DB};
 use sha2::{Digest, Sha256};
 
-const FIXTURES: &[&str] = &["percf-caps", "percf-plain", "unified", "unified-prepared"];
+const FIXTURES: &[&str] = &[
+    "percf-caps",
+    "percf-plain",
+    "unified",
+    "unified-prepared",
+    "unified-prepared-ranges",
+];
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ondadb-dirs")
@@ -370,6 +385,93 @@ fn gen_unified(dir: &Path, prepared: bool) -> (Meta, BTreeMap<String, Vec<(Strin
     )
 }
 
+/// Keys only this round's prepares touch, so a range delete decided in a
+/// flushed generation is still what the final scan shows: `r<round>-<i>`.
+fn range_key(round: usize, i: usize) -> Vec<u8> {
+    format!("r{round}-{i:02}").into_bytes()
+}
+
+/// `unified-prepared-ranges`: prepared transactions holding range deletes
+/// (`CAP_PREPARED_RANGE_DELETES`, taken by the first of them), each between
+/// point writes of its own transaction that it does not cover.
+fn gen_unified_ranges(dir: &Path) -> (Meta, BTreeMap<String, Vec<(String, String)>>) {
+    let db = DB::open(options(dir, true)).unwrap();
+    db.enable_format_capabilities(
+        CAP_EXTENDED_RECORDS | CAP_RANGE_DELETES | CAP_MANIFEST_EDITS | CAP_TXN_DECISIONS,
+    )
+    .unwrap();
+    assert_eq!(db.format_capabilities() & CAP_PREPARED_RANGE_DELETES, 0);
+    let x = family(&db, "x", ColumnFamilyConfig::default());
+    let y = family(&db, "y", ColumnFamilyConfig::default());
+    for round in 0..2 {
+        let write = |range: std::ops::Range<usize>| {
+            for i in range {
+                let k = format!("u{i:04}").into_bytes();
+                let v = if i % 13 == 0 { big_value(round, i) } else { format!("v{round}-{i}").into_bytes() };
+                db.put(&x, &k, &v, Duration::ZERO).unwrap();
+                db.put(&y, &k, &v, Duration::ZERO).unwrap();
+            }
+        };
+        if round == 1 {
+            std::thread::scope(|s| {
+                for t in 0..4 {
+                    let write = &write;
+                    s.spawn(move || write(t * 40..t * 40 + 40));
+                }
+            });
+        } else {
+            write(0..160);
+        }
+        for i in 0..30 {
+            db.put(&x, &range_key(round, i), format!("x{round}-{i}").as_bytes(), Duration::ZERO).unwrap();
+            db.put(&y, &range_key(round, i), format!("y{round}-{i}").as_bytes(), Duration::ZERO).unwrap();
+        }
+        // Committed: a put, a range delete in each family, a put. Round 0's
+        // is flushed below, so its decision outlives its prepare.
+        let mut txn = db.begin();
+        txn.put(&x, format!("prepared{round}-a").as_bytes(), b"committed", Duration::ZERO).unwrap();
+        txn.delete_range(&x, &range_key(round, 3), &range_key(round, 9)).unwrap();
+        txn.delete_range(&y, &range_key(round, 12), &range_key(round, 15)).unwrap();
+        txn.put(&y, format!("prepared{round}-z").as_bytes(), b"committed", Duration::ZERO).unwrap();
+        let id = txn_id(&format!("ranged-{round}"));
+        txn.prepare(&id).unwrap();
+        assert_ne!(db.format_capabilities() & CAP_PREPARED_RANGE_DELETES, 0, "taken by the first");
+        db.commit_prepared(&id).unwrap();
+        // Aborted: its span is never deleted.
+        let mut txn = db.begin();
+        txn.delete_range(&x, &range_key(round, 20), &range_key(round, 25)).unwrap();
+        txn.put(&y, format!("aborted{round}").as_bytes(), b"never-visible", Duration::ZERO).unwrap();
+        let id = txn_id(&format!("aborted-{round}"));
+        txn.prepare(&id).unwrap();
+        db.abort_prepared(&id).unwrap();
+        if round == 0 {
+            db.rotate_unified_for_tests();
+            while db.pending_flushes_for_tests() > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    // An undecided prepare: a reader must show none of it and keep both spans
+    // reserved; whoever decides it deletes `[r1-26, r1-29)` in x and
+    // `[u0100, u0110)` in y, or nothing.
+    let mut txn = db.begin();
+    txn.delete_range(&x, &range_key(1, 26), &range_key(1, 29)).unwrap();
+    txn.put(&x, b"undecided", b"never-visible", Duration::ZERO).unwrap();
+    txn.delete_range(&y, b"u0100", b"u0110").unwrap();
+    txn.prepare(&txn_id("undecided")).unwrap();
+    let scan = scan_all(&db);
+    db.sync_wal().unwrap();
+    std::mem::forget(db);
+    (
+        Meta {
+            unified: true,
+            crashed: true,
+            containers: &["YOLODBMF", "YOLODBED", "YOLOST01", "YOLODBVL", "YOLODBWL", "wal-tail", "wal-stripe"],
+        },
+        scan,
+    )
+}
+
 fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -429,20 +531,30 @@ fn sha256sums(root: &Path) -> String {
 #[test]
 #[ignore = "regenerates committed fixtures; run manually for a reviewed format change"]
 fn regenerate_dir_corpus() {
-    if std::env::var_os("ONDADB_DIR_FIXTURES").is_none() {
+    let Some(which) = std::env::var_os("ONDADB_DIR_FIXTURES") else {
         return;
-    }
+    };
+    // "1" is the whole corpus; a fixture's name is that fixture alone.
+    let which = which.to_string_lossy().into_owned();
+    assert!(
+        which == "1" || FIXTURES.contains(&which.as_str()),
+        "ONDADB_DIR_FIXTURES={which}: neither 1 nor one of {FIXTURES:?}"
+    );
     let writer = format!("ondadb {}", env!("CARGO_PKG_VERSION"));
     let root = fixture_root();
-    let _ = std::fs::remove_dir_all(&root);
     for name in FIXTURES {
+        if which != "1" && which != *name {
+            continue;
+        }
         let dst = root.join(name);
+        let _ = std::fs::remove_dir_all(&dst);
         let dir = dst.join("db");
         let (meta, scan) = match *name {
             "percf-caps" => gen_percf(&dir, true),
             "percf-plain" => gen_percf(&dir, false),
             "unified" => gen_unified(&dir, false),
             "unified-prepared" => gen_unified(&dir, true),
+            "unified-prepared-ranges" => gen_unified_ranges(&dir),
             _ => unreachable!(),
         };
         let _ = std::fs::remove_file(dir.join("LOCK"));
@@ -500,7 +612,7 @@ fn every_fixture_reopens_to_its_expected_scan() {
         let want = std::fs::read_to_string(src.join("expected.json")).unwrap();
         assert_eq!(render_expected(&scan_all(&db)), want, "{name}");
         let prepared: Vec<_> = db.list_prepared().iter().map(|p| p.id).collect();
-        if *name == "unified-prepared" {
+        if name.starts_with("unified-prepared") {
             // Recovered and registered, never shown; a close refuses while
             // it is undecided, so the handle is dropped as a participant
             // leaves one.
@@ -587,4 +699,67 @@ fn a_wavesdb_table_in_an_ondadb_directory_is_corruption() {
         it.next();
     }
     is_refusal(it.err().expect("a wavesdb table read as one of ondaDB's"));
+}
+
+/// `unified-prepared-ranges` carries `CAP_PREPARED_RANGE_DELETES` with what it
+/// implies, and its undecided prepare is whole after the crash: a read-write
+/// open reserves both spans and the key, a commit deletes exactly the two
+/// spans and installs the put, an abort changes nothing.
+#[test]
+fn the_prepared_range_delete_fixture_resolves_both_ways() {
+    let src = fixture_root().join("unified-prepared-ranges");
+    let want = std::fs::read_to_string(src.join("expected.json")).unwrap();
+    for commit in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db");
+        copy_dir(&src.join("db"), &dir);
+        let caps = ondadb::manifest_edit::recover_catalog(&dir).unwrap().caps;
+        assert_eq!(
+            caps & ondadb::format::implied_caps(CAP_PREPARED_RANGE_DELETES),
+            ondadb::format::implied_caps(CAP_PREPARED_RANGE_DELETES),
+            "the catalog word {caps:#x}"
+        );
+
+        let db = DB::open(options(&dir, true)).unwrap();
+        let before = scan_all(&db);
+        assert_eq!(render_expected(&before), want);
+        let (x, y) = (db.get_column_family("x").unwrap(), db.get_column_family("y").unwrap());
+        for (cf, key) in [(&x, &b"r1-27"[..]), (&y, b"u0105"), (&x, b"undecided")] {
+            let err = db.put(cf, key, b"v", Duration::ZERO).expect_err("reserved by the recovered prepare");
+            assert_eq!(err.kind(), "conflict", "{key:?}: {err}");
+        }
+        assert_eq!(db.delete_range(&y, b"u0109", b"u0200").unwrap_err().kind(), "conflict");
+        // The exclusive ends are free; writing them back changes nothing.
+        db.put(&x, b"r1-29", b"x1-29", Duration::ZERO).unwrap();
+        assert_eq!(scan_all(&db), before);
+
+        if commit {
+            db.commit_prepared(&txn_id("undecided")).unwrap();
+        } else {
+            db.abort_prepared(&txn_id("undecided")).unwrap();
+        }
+        assert!(db.list_prepared().is_empty());
+        let mut expected = before.clone();
+        if commit {
+            let hex_in = |lo: &[u8], hi: &[u8]| {
+                let (lo, hi) = (hex(lo), hex(hi));
+                move |row: &(String, String)| !(row.0 >= lo && row.0 < hi)
+            };
+            let rows_x = expected.get_mut("x").unwrap();
+            let n = rows_x.len();
+            rows_x.retain(hex_in(b"r1-26", b"r1-29"));
+            assert_eq!(rows_x.len(), n - 3, "the fixture holds the three keys the span deletes");
+            rows_x.push((hex(b"undecided"), hex(b"never-visible")));
+            rows_x.sort();
+            let rows_y = expected.get_mut("y").unwrap();
+            let n = rows_y.len();
+            rows_y.retain(hex_in(b"u0100", b"u0110"));
+            assert_eq!(rows_y.len(), n - 10);
+        }
+        assert_eq!(scan_all(&db), expected, "commit={commit}");
+        db.close().unwrap();
+        let db = DB::open(options(&dir, true)).unwrap();
+        assert_eq!(scan_all(&db), expected, "commit={commit}, reopened");
+        db.close().unwrap();
+    }
 }

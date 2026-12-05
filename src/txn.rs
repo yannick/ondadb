@@ -43,6 +43,17 @@ struct PreparedCommit {
     order: Vec<usize>,
 }
 
+/// One record of a prepare frame, as ranges into the prefixed scratch buffer.
+struct PrefixedSlot {
+    /// The cf-id-prefixed key; a range delete's start bound.
+    key: BufRange,
+    /// A range delete's cf-id-prefixed end bound; `None` for a point write,
+    /// whose value stays in the transaction's own buffer.
+    end: Option<BufRange>,
+    /// Index into `Txn::writes`.
+    write: usize,
+}
+
 struct CommitApplication {
     hooks: Vec<(Arc<ColumnFamily>, Vec<CommitOp>)>,
     error: Option<OndaError>,
@@ -1942,12 +1953,13 @@ impl Txn {
     }
 
     /// Refuse this commit if a prepared transaction has reserved any key it
-    /// writes (3.2). Called under `commit_mu`, before any level validation.
+    /// writes or any span it touches (3.2). Called under `commit_mu`, before
+    /// any level validation.
     ///
     /// This is what makes a successful `prepare` unable to lose a conflict
     /// later: from the moment it registers, every other writer at every
-    /// isolation level is refused on its keys, so `commit_prepared` can only
-    /// fail on durability.
+    /// isolation level is refused on its keys and inside the spans of its
+    /// range deletes, so `commit_prepared` can only fail on durability.
     fn check_reservations(&self, prepared: &PreparedCommit) -> Result<()> {
         // One relaxed load in the steady state — no prepared transaction
         // anywhere — so neither branch below is reached.
@@ -1958,30 +1970,43 @@ impl Txn {
         if reg.is_empty() {
             return Ok(());
         }
-        for &i in &prepared.order {
+        match self.reservation_hit(&reg, prepared) {
+            Some(hit) => Err(OndaError::Conflict(format!(
+                "{} is reserved by prepared transaction {:02x?}; the reservation is \
+                 released by commit_prepared or abort_prepared",
+                hit.held, hit.owner
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The first reservation any write of this transaction collides with.
+    ///
+    /// One probe for the commit path and for `prepare`, so the two cannot
+    /// disagree about what a reservation covers. A point write (or merge
+    /// operand) collides with its own key and with a reserved span over it;
+    /// a range delete collides with a reserved span it overlaps and with a
+    /// reserved key it covers, anywhere in its interval — asking about its
+    /// start bound alone would let it through both.
+    fn reservation_hit(
+        &self,
+        reg: &crate::prepared::PreparedRegistry,
+        prepared: &PreparedCommit,
+    ) -> Option<crate::prepared::ReservationHit> {
+        prepared.order.iter().find_map(|&i| {
             let w = &self.writes[i];
             let a = buf_slice(&self.buf, w.key);
-            // A range delete covering a reserved key is another writer changing
-            // it, so it is refused exactly as a point write to that key would
-            // be. A hash probe cannot answer a span, hence the two arms.
-            let hit = if w.is_range() {
-                reg.owner_in_range(
+            if w.is_range() {
+                reg.conflict_for_span(
                     w.cf.id(),
                     w.cf.comparator(),
                     a,
                     buf_slice(&self.buf, w.value),
                 )
             } else {
-                reg.owner_of(w.cf.id(), a).map(|id| (id, a.to_vec()))
-            };
-            if let Some((owner, key)) = hit {
-                return Err(OndaError::Conflict(format!(
-                    "key {key:?} is reserved by prepared transaction {owner:02x?}; the \
-                     reservation is released by commit_prepared or abort_prepared"
-                )));
+                reg.conflict_for_key(w.cf.id(), a)
             }
-        }
-        Ok(())
+        })
     }
 
     fn validate_commit(&self, prepared: &PreparedCommit, needs_write_check: bool) -> Result<()> {
@@ -2475,7 +2500,8 @@ impl Txn {
     /// `id`, the first phase of two-phase commit (3.2).
     ///
     /// Consumes the transaction. On `Ok` the writeset is on disk and every key
-    /// it writes is reserved: no other writer, at any isolation level, can
+    /// it writes is reserved, together with the whole half-open span of every
+    /// range delete it holds: no other writer, at any isolation level, can
     /// change them until the transaction is resolved with
     /// [`DB::commit_prepared`] or [`DB::abort_prepared`]. That is the guarantee
     /// a coordinator needs from a participant — **a prepare that returns `Ok`
@@ -2496,17 +2522,29 @@ impl Txn {
     ///
     /// * [`InvalidArgs`](OndaError::InvalidArgs) in the per-column-family
     ///   layout — per-CF WALs cannot atomically establish a record across
-    ///   independent logs — and for a transaction holding a range delete, which
-    ///   the prepare record has no shape for;
+    ///   independent logs — and for a transaction whose own range delete
+    ///   covers one of its point writes, as [`commit`](Self::commit) refuses
+    ///   it;
     /// * [`ReadOnly`](OndaError::ReadOnly) on a read-only handle
     ///   ([`DB::list_prepared`] still works);
     /// * [`Poisoned`](OndaError::Poisoned) on a fail-stopped database;
     /// * [`Exists`](OndaError::Exists) for an id that is still live, or whose
     ///   previous instance's WAL generations are not yet unlinked;
     /// * [`Conflict`](OndaError::Conflict) on level validation or on overlap
-    ///   with another prepare's reservation;
+    ///   with another prepare's reservation — a key it holds, or a span one of
+    ///   its range deletes holds;
     /// * [`TooLarge`](OndaError::TooLarge) past
     ///   [`Options::max_prepared_bytes`](crate::Options::max_prepared_bytes).
+    ///
+    /// **A range delete may be prepared** (0.23). Its record sits in the frame
+    /// among the point writes, in write order, and installs at its own
+    /// sequence when the transaction commits; until then no reader sees it and
+    /// its span is reserved. The first prepare that holds one durably takes
+    /// [`CAP_PREPARED_RANGE_DELETES`](crate::format::CAP_PREPARED_RANGE_DELETES)
+    /// before its frame is written — a **one-way door**: from then on the
+    /// database is refused by ondaDB and wavesdb releases before 0.23. A
+    /// prepare without a range delete never takes it. The bit is taken ahead
+    /// of validation, so it stays even if this prepare is then refused.
     ///
     /// **Cross-thread.** `commit_prepared` is a [`DB`] method and normally runs
     /// on another thread. `note_thread_commit` records the read-your-writes
@@ -2572,17 +2610,30 @@ impl Txn {
                 "prepared transactions require unified_memtable=true for atomic commit".into(),
             ));
         };
-        if self.writes.iter().any(|w| w.is_range()) {
-            return Err(OndaError::InvalidArgs(
-                "a transaction holding a range delete cannot be prepared: the prepare \
-                 record carries one-key writes only (kinds 1/2/3, and 1.1's operand)"
-                    .into(),
-            ));
-        }
         let prepared = self.prepare_commit();
+        if prepared.order.iter().any(|&i| self.writes[i].is_range()) {
+            // The check `commit` makes, for the reason it makes it: the write
+            // order gives a key the slot of its first write, so a range
+            // delete issued between two writes of one key would be ordered
+            // after both. Before the capability below, so a call that can
+            // never succeed does not open a one-way door.
+            self.check_own_range_overlap()?;
+            // A range delete in a prepare frame is bytes a 0.20-0.22 reader
+            // takes for corruption, so the permission is durable BEFORE the
+            // frame exists (and with no lock held: it is a catalog write).
+            // Only this branch takes it — a database that never prepares a
+            // range delete never carries the bit and stays readable by those
+            // releases. It is taken ahead of validation, so a prepare that
+            // then loses a conflict leaves the bit and no frame, which is the
+            // state a crash between the two leaves as well.
+            if self.db.caps() & crate::format::CAP_PREPARED_RANGE_DELETES == 0 {
+                self.db
+                    .enable_capability(crate::format::CAP_PREPARED_RANGE_DELETES)?;
+            }
+        }
         // Build the writeset once, outside the lock: the cf-id-prefixed keys the
         // frame carries, and the registry entry that mirrors them.
-        let (scratch, spans) = self.prefixed_writeset(&prepared);
+        let (scratch, slots) = self.prefixed_writeset(&prepared);
         let mut cf_ids: Vec<u64> = prepared
             .order
             .iter()
@@ -2615,14 +2666,14 @@ impl Txn {
                     "prepared transaction {id:02x?} is already registered"
                 )));
             }
-            for &i in &prepared.order {
-                let w = &self.writes[i];
-                let key = buf_slice(&self.buf, w.key);
-                if let Some(owner) = reg.owner_of(w.cf.id(), key) {
-                    return Err(OndaError::Conflict(format!(
-                        "key {key:?} is already reserved by prepared transaction {owner:02x?}"
-                    )));
-                }
+            // First preparer wins, for a span as for a key: a point write
+            // under another prepare's range delete, and a range delete over
+            // another prepare's key or span, are refused here.
+            if let Some(hit) = self.reservation_hit(&reg, &prepared) {
+                return Err(OndaError::Conflict(format!(
+                    "{} is already reserved by prepared transaction {:02x?}",
+                    hit.held, hit.owner
+                )));
             }
             reg.check_capacity(bytes)?;
         }
@@ -2633,14 +2684,19 @@ impl Txn {
         // concurrent rotation has just closed out.
         let (wal, prepare_gen) = unified.wal_handle();
         let wal = wal.ok_or_else(|| OndaError::InvalidDb("unified wal closed".into()))?;
-        let recs: Vec<RecordRef<'_>> = spans
+        let recs: Vec<RecordRef<'_>> = slots
             .iter()
-            .map(|(key, w)| RecordRef {
-                key: &scratch[key.0..key.0 + key.1],
-                value: buf_slice(&self.buf, self.writes[*w].value),
+            .map(|slot| RecordRef {
+                key: buf_slice(&scratch, slot.key),
+                // A range delete's `b` slot is its end bound, which schema 2
+                // spells behind the family prefix like the start.
+                value: match slot.end {
+                    Some(end) => buf_slice(&scratch, end),
+                    None => buf_slice(&self.buf, self.writes[slot.write].value),
+                },
                 seq: 0, // the sentinel; `append_prepare` enforces it too
-                ttl: self.writes[*w].ttl,
-                kind: self.writes[*w].kind,
+                ttl: self.writes[slot.write].ttl,
+                kind: self.writes[slot.write].kind,
             })
             .collect();
         wal.append_prepare(
@@ -2682,7 +2738,16 @@ impl Txn {
             prepare_gen,
         };
         let mut reg = self.db.prepared.lock();
-        reg.register(entry);
+        // A span is ordered by its family's comparator, which the registry —
+        // keyed by durable id — takes from the handles this writeset holds.
+        let writes = &self.writes;
+        reg.register(entry, |cf_id| {
+            writes
+                .iter()
+                .find(|w| w.cf.id() == cf_id)
+                .map(|w| w.cf.comparator().clone())
+                .unwrap_or_else(crate::comparator::default_comparator)
+        });
         self.db.note_prepared_count(&reg);
         drop(reg);
         // The lock-to-reservation conversion (3.3 × 3.2), inside the same
@@ -2706,26 +2771,38 @@ impl Txn {
     }
 
     /// The commit's keys with their 8-byte big-endian CF-id prefix, in one
-    /// scratch buffer, plus `(span, write index)` pairs into it.
+    /// scratch buffer, plus one [`PrefixedSlot`] per record into it.
     ///
     /// Same shape `UnifiedStore::apply` builds, because the prepare frame's
-    /// keys must be byte-identical to the ones the eventual apply writes.
-    fn prefixed_writeset(&self, prepared: &PreparedCommit) -> (Vec<u8>, Vec<(BufRange, usize)>) {
+    /// keys must be byte-identical to the ones the eventual apply writes. A
+    /// range delete gets both bounds prefixed, as that apply prefixes them.
+    fn prefixed_writeset(&self, prepared: &PreparedCommit) -> (Vec<u8>, Vec<PrefixedSlot>) {
         let total: usize = prepared
             .order
             .iter()
-            .map(|&i| 8 + self.writes[i].key.1)
+            .map(|&i| {
+                let w = &self.writes[i];
+                8 + w.key.1 + if w.is_range() { 8 + w.value.1 } else { 0 }
+            })
             .sum();
         let mut scratch = Vec::with_capacity(total);
-        let mut spans = Vec::with_capacity(prepared.order.len());
+        let mut slots = Vec::with_capacity(prepared.order.len());
         for &i in &prepared.order {
             let w = &self.writes[i];
+            let prefix = w.cf.id().to_be_bytes();
             let at = scratch.len();
-            scratch.extend_from_slice(&w.cf.id().to_be_bytes());
+            scratch.extend_from_slice(&prefix);
             scratch.extend_from_slice(buf_slice(&self.buf, w.key));
-            spans.push(((at, scratch.len() - at), i));
+            let key = (at, scratch.len() - at);
+            let end = w.is_range().then(|| {
+                let at = scratch.len();
+                scratch.extend_from_slice(&prefix);
+                scratch.extend_from_slice(buf_slice(&self.buf, w.value));
+                (at, scratch.len() - at)
+            });
+            slots.push(PrefixedSlot { key, end, write: i });
         }
-        (scratch, spans)
+        (scratch, slots)
     }
 
     /// The isolation level this transaction runs at — the one it was begun

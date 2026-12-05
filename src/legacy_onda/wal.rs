@@ -45,7 +45,9 @@ where
             Err(e) => return Err(e.into()),
         };
         let mut r = BufReader::with_capacity(64 << 10, file);
-        let seq = crate::wal::replay_frames(&mut r, super::checksum_ieee, &mut f)?;
+        // An empty capability word: 0.9 has no prepared range delete, so one
+        // in a 0.9 prepare frame is corruption.
+        let seq = crate::wal::replay_frames(&mut r, super::checksum_ieee, 0, &mut f)?;
         last = last.max(seq);
     }
     Ok(last)

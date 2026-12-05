@@ -396,7 +396,12 @@ mod tests {
             decode(&b).unwrap_err()
         };
         let caps = crate::encoding::read_u64(&good[12..20]);
-        assert!(matches!(with_caps(caps | 1 << 12), OndaError::UnsupportedFormat(_)));
+        // Bit 12 is the common profile's (`CAP_PREPARED_RANGE_DELETES`): beside
+        // `CAP_WAVES08_BODIES` it is a bit the native profile never defined,
+        // refused like bit 13, which nothing defines.
+        for unknown in [crate::format::CAP_PREPARED_RANGE_DELETES, 1 << 13] {
+            assert!(matches!(with_caps(caps | unknown), OndaError::UnsupportedFormat(_)));
+        }
         assert!(matches!(with_caps(caps & !CAP_WAVES08_BODIES), OndaError::InvalidArgs(_)));
         assert!(matches!(
             with_caps(caps & !CAP_MANAGED_MODE),

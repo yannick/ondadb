@@ -210,6 +210,48 @@ pub const CAP_MANAGED_MODE: u64 = 1 << 7;
 /// feature that keeps a flushed generation on disk. Database-level: never in a
 /// table's footer word.
 pub const CAP_WAL_FLOOR: u64 = 1 << 11;
+/// A prepare frame (kind 16) may hold range deletes (3.2 with 1.2): kind-5
+/// records among the point writes, in the order the transaction wrote them.
+/// Implies [`CAP_TXN_DECISIONS`] and [`CAP_RANGE_DELETES`] ([`implied_caps`]).
+/// Taken by the first `Txn::prepare` holding a range delete, before its frame
+/// is written: a 0.20–0.22 binary reads such a frame as `Corruption`, and the
+/// bit is what makes it refuse the database as `UnsupportedFormat` before it
+/// reads a WAL at all. A database that never prepares a range delete never
+/// carries it. Database-level: never in a table's footer word — once the
+/// prepare commits, its tombstone reaches tables under [`CAP_RANGE_DELETES`]
+/// like any other.
+pub const CAP_PREPARED_RANGE_DELETES: u64 = 1 << 12;
+
+/// `bits` with every capability they imply.
+///
+/// The one place the implication rules live, so `enable_format_capabilities`
+/// and the automatic paths cannot disagree about what a bit brings with it:
+///
+/// * a prepared range delete is a range delete inside a prepare frame, so
+///   [`CAP_PREPARED_RANGE_DELETES`] takes both of those permissions;
+/// * kinds 5 and 16-18 exist only in the kind-bearing envelope, so
+///   [`CAP_RANGE_DELETES`] and [`CAP_TXN_DECISIONS`] take
+///   [`CAP_EXTENDED_RECORDS`] — authorizing them without it would let a
+///   writer emit bytes the manifest does not describe;
+/// * a prepare is the only thing that keeps a flushed unified generation on
+///   disk, and replaying one without a floor brings back versions compaction
+///   has since changed, so [`CAP_TXN_DECISIONS`] takes [`CAP_WAL_FLOOR`].
+///
+/// The rules are applied in dependency order, so one pass is the closure: no
+/// rule adds a bit an earlier rule reads.
+pub const fn implied_caps(bits: u64) -> u64 {
+    let mut bits = bits;
+    if bits & CAP_PREPARED_RANGE_DELETES != 0 {
+        bits |= CAP_TXN_DECISIONS | CAP_RANGE_DELETES;
+    }
+    if bits & (CAP_RANGE_DELETES | CAP_TXN_DECISIONS) != 0 {
+        bits |= CAP_EXTENDED_RECORDS;
+    }
+    if bits & CAP_TXN_DECISIONS != 0 {
+        bits |= CAP_WAL_FLOOR;
+    }
+    bits
+}
 /// Capabilities a writer must hold before it may emit a prefix-delta table
 /// (2.1). Both, not just [`CAP_PREFIX_DELTA`]: a delta block *is* an extended
 /// block — the layout is defined only over the kind-bearing envelope — and
@@ -222,7 +264,7 @@ pub const CAPS_PREFIX_DELTA_WRITE: u64 = CAP_EXTENDED_RECORDS | CAP_PREFIX_DELTA
 /// [`CAP_EXTENDED_RECORDS`] is the permission for that envelope.
 pub const CAPS_MERGE_WRITE: u64 = CAP_EXTENDED_RECORDS | CAP_MERGE_OPERANDS;
 
-/// Mask of every capability bit this binary writes (`0x8FF`); bits 8-10 are
+/// Mask of every capability bit this binary writes (`0x18FF`); bits 8-10 are
 /// wavesdb's native profile ([`wavesdb_reserved`]).
 pub const KNOWN_CAPS: u64 = CAP_EXTENDED_RECORDS
     | CAP_MERGE_OPERANDS
@@ -232,13 +274,34 @@ pub const KNOWN_CAPS: u64 = CAP_EXTENDED_RECORDS
     | CAP_PERIODIC_AGE
     | CAP_TXN_DECISIONS
     | CAP_MANAGED_MODE
-    | CAP_WAL_FLOOR;
+    | CAP_WAL_FLOOR
+    | CAP_PREPARED_RANGE_DELETES;
+const _: () = assert!(KNOWN_CAPS == 0x18FF);
+// A bit never implies one this binary does not write, and what a known word
+// implies is itself known.
+const _: () = assert!(implied_caps(KNOWN_CAPS) == KNOWN_CAPS);
+const _: () = assert!(
+    implied_caps(CAP_PREPARED_RANGE_DELETES)
+        == CAP_PREPARED_RANGE_DELETES
+            | CAP_TXN_DECISIONS
+            | CAP_RANGE_DELETES
+            | CAP_EXTENDED_RECORDS
+            | CAP_WAL_FLOOR
+);
 
 /// Reject a capability word naming a bit this binary does not implement.
 pub fn check_caps(caps: u64) -> crate::error::Result<()> {
-    if caps & !KNOWN_CAPS != 0 {
+    check_caps_within(caps, KNOWN_CAPS)
+}
+
+/// [`check_caps`] against an explicit mask: the admission rule of a binary
+/// that knows `known` and nothing else. The engine only ever asks with
+/// [`KNOWN_CAPS`]; the mask is a parameter so a test can ask what a release
+/// that predates a bit makes of a database carrying it.
+pub fn check_caps_within(caps: u64, known: u64) -> crate::error::Result<()> {
+    if caps & !known != 0 {
         return Err(crate::error::OndaError::UnsupportedFormat(format!(
-            "manifest capabilities {caps:#x} outside known mask {KNOWN_CAPS:#x}"
+            "manifest capabilities {caps:#x} outside known mask {known:#x}"
         )));
     }
     Ok(())
@@ -418,8 +481,8 @@ pub mod sst_footer {
     /// The capability bits a table may declare in its footer word: the
     /// kind-bearing entry layout, merge operands, range-delete fragments in the
     /// aux block, and prefix-delta blocks. Database-level bits (edit log,
-    /// periodic age, transaction decisions) describe no table byte and are
-    /// `Corruption` in a footer.
+    /// periodic age, transaction decisions, prepared range deletes) describe
+    /// no table byte and are `Corruption` in a footer.
     pub const TABLE_CAPS: u64 = super::CAP_EXTENDED_RECORDS
         | super::CAP_MERGE_OPERANDS
         | super::CAP_RANGE_DELETES
@@ -1055,14 +1118,45 @@ mod tests {
         assert_eq!(CAP_TXN_DECISIONS, 0x40);
         assert_eq!(CAP_MANAGED_MODE, 0x80);
         assert_eq!(CAP_WAL_FLOOR, 0x800);
+        assert_eq!(CAP_PREPARED_RANGE_DELETES, 0x1000);
     }
 
     #[test]
-    fn known_caps_is_0x8ff() {
-        assert_eq!(KNOWN_CAPS, 0x8FF);
+    fn known_caps_is_0x18ff() {
+        assert_eq!(KNOWN_CAPS, 0x18FF);
         assert!(check_caps(KNOWN_CAPS).is_ok());
-        let err = check_caps(1 << 8).expect_err("an unassigned capability bit must fail closed");
-        assert_eq!(err.kind(), "unsupported_format");
+        for unassigned in [1u64 << 8, 1 << 13] {
+            let err = check_caps(unassigned)
+                .expect_err("an unassigned capability bit must fail closed");
+            assert_eq!(err.kind(), "unsupported_format");
+        }
+    }
+
+    /// What each bit brings with it, spelled out: the closure is what reaches
+    /// the manifest in one write, so a missing implication is a database
+    /// whose word does not describe its bytes.
+    #[test]
+    fn capability_implications_are_pinned() {
+        for bit in [
+            CAP_EXTENDED_RECORDS,
+            CAP_MERGE_OPERANDS,
+            CAP_PREFIX_DELTA,
+            CAP_MANIFEST_EDITS,
+            CAP_PERIODIC_AGE,
+            CAP_WAL_FLOOR,
+        ] {
+            assert_eq!(implied_caps(bit), bit, "{bit:#x} implies nothing");
+        }
+        assert_eq!(implied_caps(0), 0);
+        assert_eq!(implied_caps(CAP_RANGE_DELETES), 0x05);
+        assert_eq!(implied_caps(CAP_TXN_DECISIONS), 0x841);
+        // Bit 12: decisions and range deletes, and through them the envelope
+        // and the replay floor.
+        assert_eq!(implied_caps(CAP_PREPARED_RANGE_DELETES), 0x1845);
+        // Idempotent: the closure of a closure adds nothing.
+        for bits in [0x1000u64, 0x40, 0x04, KNOWN_CAPS] {
+            assert_eq!(implied_caps(implied_caps(bits)), implied_caps(bits));
+        }
     }
 
     #[test]

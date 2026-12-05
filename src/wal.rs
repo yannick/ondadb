@@ -695,14 +695,125 @@ fn control_id(a: &[u8]) -> Result<[u8; 16]> {
     })
 }
 
+/// A kind-5 record inside a prepare frame: the range delete a prepared
+/// transaction holds, with its start in the `a` slot and its exclusive end in
+/// the `b` slot.
+///
+/// Without the capability bit the record is `Corruption`, not
+/// `UnsupportedFormat`: the bit is durable before the first such frame, so a
+/// frame holding one in a database that never took it is one no writer
+/// produced. With the bit it must be the schema-2 record of an ordinary range
+/// delete — no modifiers, both bounds behind the SAME 8-byte family prefix,
+/// neither user bound empty. A prepare exists only in the unified layout, so
+/// schema 2 is the only schema such a record has: a bound that is its prefix
+/// and nothing else is the empty bound the API refuses, and a span whose
+/// bounds name two families would delete across the prefix boundary.
+fn check_prepared_range(r: &RawRecord<'_>, schema: u64, caps: u64) -> Result<()> {
+    let corrupt = |why: &str| OndaError::Corruption(format!("wal: control frame {why}"));
+    if schema != ENVELOPE_SCHEMA_UNIFIED {
+        return Err(corrupt("prepare holds a range delete outside the unified schema"));
+    }
+    if caps & crate::format::CAP_PREPARED_RANGE_DELETES == 0 {
+        return Err(corrupt(
+            "prepare holds a range delete in a database without CAP_PREPARED_RANGE_DELETES",
+        ));
+    }
+    if r.mods != 0 {
+        return Err(corrupt("prepared range delete carries modifiers"));
+    }
+    if r.a.len() < 8 || r.b.len() < 8 {
+        return Err(corrupt("prepared range delete has a bound without a family prefix"));
+    }
+    if r.a[..8] != r.b[..8] {
+        return Err(corrupt("prepared range delete whose end is not in its start's family"));
+    }
+    if r.a.len() == 8 || r.b.len() == 8 {
+        return Err(corrupt("prepared range delete has an empty bound"));
+    }
+    Ok(())
+}
+
+/// The frame [`Wal::append_prepare`] submits: the id record, then the writeset
+/// at the `seq = 0` sentinel in the order given. Whatever a reader would refuse
+/// is refused here, before a byte of the frame reaches a file.
+fn encode_prepare_frame(
+    schema: u64,
+    id: &[u8; 16],
+    cf_ids: &[u64],
+    recs: &[RecordRef<'_>],
+) -> Result<Vec<u8>> {
+    let mut ids = Vec::with_capacity(cf_ids.len() * 8);
+    for cf in cf_ids {
+        ids.extend_from_slice(&cf.to_le_bytes());
+    }
+    let mut frame: Vec<EnvelopeRecord<'_>> = Vec::with_capacity(1 + recs.len());
+    frame.push(EnvelopeRecord::Control(ControlRef {
+        kind: crate::format::KIND_PREPARE,
+        a: id,
+        b: &ids,
+    }));
+    for r in recs {
+        // The sentinel is applied here rather than trusted from the caller: a
+        // prepared record that kept a real sequence would raise the replay
+        // watermark for a transaction that may abort.
+        if r.kind == crate::format::KIND_RANGE_DELETE {
+            check_prepared_range_ref(schema, r)?;
+            frame.push(EnvelopeRecord::Range(RangeRef {
+                start: r.key,
+                end: r.value,
+                seq: 0,
+            }));
+        } else if crate::format::is_point_kind(r.kind) || r.kind == crate::format::KIND_MERGE {
+            frame.push(EnvelopeRecord::Point(RecordRef { seq: 0, ..*r }));
+        } else {
+            return Err(OndaError::InvalidArgs(format!(
+                "a prepare frame holds point writes, merge operands and range deletes, \
+                 not kind {}",
+                r.kind
+            )));
+        }
+    }
+    Ok(encode_frame(Some(schema), &frame))
+}
+
+/// The writer's half of [`check_prepared_range`]: refuse a prepared range
+/// delete no reader would accept, before a byte of its frame exists.
+///
+fn check_prepared_range_ref(schema: u64, r: &RecordRef<'_>) -> Result<()> {
+    let refuse = |why: &str| OndaError::InvalidArgs(format!("prepared range delete {why}"));
+    if schema != ENVELOPE_SCHEMA_UNIFIED {
+        return Err(refuse("exists only in the unified layout's schema"));
+    }
+    if r.ttl != 0 {
+        return Err(refuse("carries a TTL"));
+    }
+    if r.key.len() <= 8 || r.value.len() <= 8 {
+        return Err(refuse("needs both bounds, each behind its family prefix"));
+    }
+    if r.key[..8] != r.value[..8] {
+        return Err(refuse("has its end in another family than its start"));
+    }
+    Ok(())
+}
+
 /// Decode a **control** frame (3.2) as a unit: its records relate to each
 /// other, so the shape rules are enforced here rather than inferred by a caller
 /// from callback adjacency.
 ///
 /// Every record must carry the `seq == 0` sentinel and no modifiers. Anything
-/// else is `Corruption`: these bytes are only ever written by this crate's
-/// prepare and decision paths, which produce exactly one shape each.
-fn decode_control_frame(payload: &[u8], count: u64) -> Result<ReplayRecord> {
+/// else is `Corruption`: these bytes are only ever written by the prepare and
+/// decision paths (this crate's and wavesdb's compat mode), which produce
+/// exactly one shape each.
+///
+/// `caps` is the database's capability word, as its catalog declares it. One
+/// decision reads it: whether a prepare frame may hold a range delete
+/// ([`CAP_PREPARED_RANGE_DELETES`](crate::format::CAP_PREPARED_RANGE_DELETES)).
+fn decode_control_frame(
+    payload: &[u8],
+    count: u64,
+    schema: u64,
+    caps: u64,
+) -> Result<ReplayRecord> {
     let corrupt = |why: &str| OndaError::Corruption(format!("wal: control frame {why}"));
     let mut p = payload;
     let mut raws = Vec::with_capacity(count as usize);
@@ -742,15 +853,19 @@ fn decode_control_frame(payload: &[u8], count: u64) -> Result<ReplayRecord> {
                 .collect();
             let mut records = Vec::with_capacity(raws.len() - 1);
             for (r, _) in &raws[1..] {
-                // The writeset is replayed through the same memtable path a
-                // commit uses, so it may hold exactly what that path has a
-                // shape for: the three point kinds and 1.1's merge operand,
-                // which is one key and one value like any of them. A range
-                // delete (two keys, no value) and a nested control record are
-                // refused — `Txn::prepare` refuses them at the API too, so
-                // these bytes are ones no writer produces.
-                if !crate::format::is_point_kind(r.kind) && r.kind != crate::format::KIND_MERGE {
-                    return Err(corrupt("prepare holds a record that is not a point write"));
+                // The writeset holds exactly what a commit can install: the
+                // three point kinds, 1.1's merge operand and — only in a
+                // database whose word carries CAP_PREPARED_RANGE_DELETES — a
+                // range delete. A nested control record, and anything else,
+                // are bytes no writer produces.
+                if r.kind == crate::format::KIND_RANGE_DELETE {
+                    check_prepared_range(r, schema, caps)?;
+                } else if !crate::format::is_point_kind(r.kind)
+                    && r.kind != crate::format::KIND_MERGE
+                {
+                    return Err(corrupt(
+                        "prepare holds a record that is neither a point write nor a range delete",
+                    ));
                 }
                 records.push(raw_to_point(r));
             }
@@ -792,8 +907,13 @@ fn decode_control_frame(payload: &[u8], count: u64) -> Result<ReplayRecord> {
 /// Decode a whole envelope payload (its leading [`ENVELOPE_TAG`] included).
 ///
 /// `count` is verified against the payload: a short payload or trailing bytes
-/// are `Corruption`, so a frame can never deliver a partial batch.
-fn decode_envelope(payload: &[u8], mut f: impl FnMut(ReplayRecord) -> Result<u64>) -> Result<u64> {
+/// are `Corruption`, so a frame can never deliver a partial batch. `caps` is the
+/// database's capability word; see [`decode_control_frame`] for what reads it.
+fn decode_envelope(
+    payload: &[u8],
+    caps: u64,
+    mut f: impl FnMut(ReplayRecord) -> Result<u64>,
+) -> Result<u64> {
     let corrupt = || OndaError::Corruption("wal: malformed envelope".into());
     debug_assert_eq!(payload.first(), Some(&ENVELOPE_TAG));
     let mut p = &payload[1..];
@@ -815,7 +935,7 @@ fn decode_envelope(payload: &[u8], mut f: impl FnMut(ReplayRecord) -> Result<u64
             if count == 0 {
                 return Err(corrupt());
             }
-            f(decode_control_frame(p, count)?)?;
+            f(decode_control_frame(p, count, schema, caps)?)?;
             // Control records never raise the watermark; see `replay_seq`.
             return Ok(0);
         }
@@ -1346,6 +1466,21 @@ impl Wal {
     /// registered reservation with half a writeset behind it. Every record
     /// carries `seq = 0` — nothing here has committed.
     ///
+    /// The records keep the order they are given in — record `i` installs at
+    /// the commit decision's first sequence `+ i`, so the order *is* the
+    /// transaction's. A **range delete** is a record of kind
+    /// [`KIND_RANGE_DELETE`](crate::format::KIND_RANGE_DELETE) with its start
+    /// in `key` and its exclusive end in `value`, both behind the family
+    /// prefix, and is written as the kind-5 record an ordinary range delete
+    /// is. What a reader would refuse is refused here instead of written: a
+    /// TTL, an empty bound, bounds in two families, or any kind a prepare has
+    /// no shape for (`InvalidArgs`).
+    ///
+    /// The WAL holds no capability word, so the *permission* is the caller's:
+    /// a range delete may be handed in only once the database durably declares
+    /// [`CAP_PREPARED_RANGE_DELETES`](crate::format::CAP_PREPARED_RANGE_DELETES)
+    /// — every reader takes the frame for corruption without it.
+    ///
     /// The caller is responsible for the durability half: `append` does not
     /// fsync, so a prepare must `sync()` **this same handle** before it returns
     /// `Ok` (a rotation can replace the store's current handle in between).
@@ -1356,26 +1491,7 @@ impl Wal {
         cf_ids: &[u64],
         recs: &[RecordRef<'_>],
     ) -> Result<()> {
-        let mut ids = Vec::with_capacity(cf_ids.len() * 8);
-        for cf in cf_ids {
-            ids.extend_from_slice(&cf.to_le_bytes());
-        }
-        let mut frame: Vec<EnvelopeRecord<'_>> = Vec::with_capacity(1 + recs.len());
-        frame.push(EnvelopeRecord::Control(ControlRef {
-            kind: crate::format::KIND_PREPARE,
-            a: id,
-            b: &ids,
-        }));
-        frame.extend(recs.iter().map(|r| {
-            EnvelopeRecord::Point(RecordRef {
-                // The sentinel is applied here rather than trusted from the
-                // caller: a prepared record that kept a real sequence would
-                // raise the replay watermark for a transaction that may abort.
-                seq: 0,
-                ..*r
-            })
-        }));
-        self.append_batch_envelope(schema, &frame)
+        self.submit_frame(encode_prepare_frame(schema, id, cf_ids, recs)?)
     }
 
     /// Append a **decision** frame for a prepared transaction (3.2):
@@ -1617,11 +1733,40 @@ impl Wal {
     /// *inside* a CRC-valid frame is not crash residue and fails with
     /// [`OndaError::Corruption`]. Returns the highest sequence number seen.
     /// Missing files replay as empty.
-    pub fn replay<F>(path: impl AsRef<Path>, id: SegmentId, mut f: F) -> Result<u64>
+    ///
+    /// This form replays against an **empty capability word**, which is right
+    /// for every segment but one: a prepare frame holding a range delete is
+    /// readable only in a database declaring
+    /// [`CAP_PREPARED_RANGE_DELETES`](crate::format::CAP_PREPARED_RANGE_DELETES)
+    /// and is `Corruption` here. The engine replays its unified log through
+    /// [`replay_with_caps`](Self::replay_with_caps), with the catalog's word.
+    pub fn replay<F>(path: impl AsRef<Path>, id: SegmentId, f: F) -> Result<u64>
     where
         F: FnMut(ReplayRecord) -> Result<()>,
     {
-        Self::replay_checked(path, id, false, &mut f)
+        Self::replay_with_caps(path, id, 0, f)
+    }
+
+    /// [`replay`](Self::replay) for a segment of a database whose catalog
+    /// declares the capability word `caps`.
+    ///
+    /// Replay checks no other bit: a frame is decoded by its own bytes, and
+    /// the word decides only whether a prepare frame may hold a range delete.
+    /// That one needs the catalog because the frame alone cannot say — a
+    /// 0.20–0.22 writer never produced it, and its reader takes it for
+    /// corruption, which is why the bit is durable before the first such frame.
+    pub fn replay_with_caps<F>(
+        path: impl AsRef<Path>,
+        id: SegmentId,
+        caps: u64,
+        mut f: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(ReplayRecord) -> Result<()>,
+    {
+        // A managed catalog's segments are checked for admission order too.
+        let admitted = caps & crate::format::CAP_MANAGED_MODE != 0;
+        Self::replay_stripes(path, id, caps, admitted, &mut f)
     }
 
     /// [`Wal::replay`], asserting managed sequence mode's order when
@@ -1634,9 +1779,26 @@ impl Wal {
     /// stripe by thread, and order across them is not meaningful, as for any
     /// replay. Control records carry no data sequence and are outside the
     /// assertion.
+    ///
+    /// Replays against an empty capability word, as [`replay`](Self::replay)
+    /// does; [`replay_with_caps`](Self::replay_with_caps) applies this check
+    /// itself when the word declares managed mode.
     pub fn replay_checked<F>(
         path: impl AsRef<Path>,
         id: SegmentId,
+        admitted: bool,
+        f: &mut F,
+    ) -> Result<u64>
+    where
+        F: FnMut(ReplayRecord) -> Result<()>,
+    {
+        Self::replay_stripes(path, id, 0, admitted, f)
+    }
+
+    fn replay_stripes<F>(
+        path: impl AsRef<Path>,
+        id: SegmentId,
+        caps: u64,
         admitted: bool,
         f: &mut F,
     ) -> Result<u64>
@@ -1662,16 +1824,21 @@ impl Wal {
                     }
                     f(rec)
                 };
-                Self::replay_file(stripe, id, &mut guarded)?
+                Self::replay_file(stripe, id, caps, &mut guarded)?
             } else {
-                Self::replay_file(stripe, id, f)?
+                Self::replay_file(stripe, id, caps, f)?
             };
             last_seq = last_seq.max(seq);
         }
         Ok(last_seq)
     }
 
-    fn replay_file<F>(path: std::path::PathBuf, id: SegmentId, f: &mut F) -> Result<u64>
+    fn replay_file<F>(
+        path: std::path::PathBuf,
+        id: SegmentId,
+        caps: u64,
+        f: &mut F,
+    ) -> Result<u64>
     where
         F: FnMut(ReplayRecord) -> Result<()>,
     {
@@ -1694,7 +1861,7 @@ impl Wal {
         if state == SegmentHead::Empty {
             return Ok(0);
         }
-        replay_frames(&mut r, checksum, f)
+        replay_frames(&mut r, checksum, caps, f)
     }
 }
 
@@ -1706,7 +1873,12 @@ impl Wal {
 /// the contract of [`Wal::replay`]: a short header, a short payload or a CRC
 /// mismatch ends the stripe cleanly; anything that fails to decode *inside* a
 /// verified frame is `Corruption`.
-pub(crate) fn replay_frames<R, F>(r: &mut R, crc: fn(&[u8]) -> u32, f: &mut F) -> Result<u64>
+pub(crate) fn replay_frames<R, F>(
+    r: &mut R,
+    crc: fn(&[u8]) -> u32,
+    caps: u64,
+    f: &mut F,
+) -> Result<u64>
 where
     R: Read,
     F: FnMut(ReplayRecord) -> Result<()>,
@@ -1726,7 +1898,7 @@ where
         if crc(&payload) != want {
             return Ok(last_seq); // corrupted tail
         }
-        let seq = decode_frame_payload(&payload, f)?;
+        let seq = decode_frame_payload(&payload, caps, f)?;
         last_seq = last_seq.max(seq);
     }
 }
@@ -1739,12 +1911,12 @@ where
 /// the form — an envelope frame (0xFF) or the flags-byte record stream — and
 /// both may appear in one file: enabling the capability changes what is
 /// written next, not what is already there.
-pub(crate) fn decode_frame_payload<F>(payload: &[u8], f: &mut F) -> Result<u64>
+pub(crate) fn decode_frame_payload<F>(payload: &[u8], caps: u64, f: &mut F) -> Result<u64>
 where
     F: FnMut(ReplayRecord) -> Result<()>,
 {
     if payload.first() == Some(&ENVELOPE_TAG) {
-        return decode_envelope(payload, |rec| {
+        return decode_envelope(payload, caps, |rec| {
             // `last_seq` accounting covers range records too: a WAL whose
             // newest record is a range delete must still restore the sequence
             // it committed at. Control records (3.2) contribute nothing — see
@@ -2129,7 +2301,7 @@ mod tests {
     /// Decode a hand-built envelope payload into its records.
     fn decode_envelope_payload(payload: &[u8]) -> Result<Vec<Record>> {
         let mut out = Vec::new();
-        decode_envelope(payload, |rec| {
+        decode_envelope(payload, 0, |rec| {
             let r = point(rec);
             let seq = r.seq;
             out.push(r);
@@ -2141,7 +2313,7 @@ mod tests {
     /// Decode a hand-built envelope payload into replay records of any kind.
     fn decode_envelope_any(payload: &[u8]) -> Result<Vec<ReplayRecord>> {
         let mut out = Vec::new();
-        decode_envelope(payload, |rec| {
+        decode_envelope(payload, 0, |rec| {
             let seq = rec.replay_seq();
             out.push(rec);
             Ok(seq)
@@ -2587,22 +2759,9 @@ mod tests {
 
     /// One frame as `append_prepare`/`append_decision` submit it, without a WAL.
     fn prepare_frame(id: &[u8; 16], cf_ids: &[u64], recs: &[Record]) -> Vec<u8> {
-        let mut ids = Vec::new();
-        for cf in cf_ids {
-            ids.extend_from_slice(&cf.to_le_bytes());
-        }
-        let mut frame = vec![EnvelopeRecord::Control(ControlRef {
-            kind: crate::format::KIND_PREPARE,
-            a: id,
-            b: &ids,
-        })];
-        frame.extend(recs.iter().map(|r| {
-            EnvelopeRecord::Point(RecordRef {
-                seq: 0,
-                ..r.as_ref()
-            })
-        }));
-        encode_frame(Some(ENVELOPE_SCHEMA_UNIFIED), &frame)
+        let refs: Vec<RecordRef<'_>> = recs.iter().map(Record::as_ref).collect();
+        encode_prepare_frame(ENVELOPE_SCHEMA_UNIFIED, id, cf_ids, &refs)
+            .expect("a well-formed prepare")
     }
 
     fn decision_frame(id: &[u8; 16], commit: Option<(u64, u64)>) -> Vec<u8> {
@@ -2709,7 +2868,7 @@ mod tests {
             decision_frame(&TXN_ID, None),
         ] {
             let mut last = 0u64;
-            decode_envelope(&frame[HEADER_SIZE..], |rec| {
+            decode_envelope(&frame[HEADER_SIZE..], 0, |rec| {
                 assert_eq!(rec.replay_seq(), 0, "a control frame raises no watermark");
                 if let ReplayRecord::Prepare { records, .. } = &rec {
                     for r in records {
@@ -2811,8 +2970,10 @@ mod tests {
     }
 
     /// A frame led by kind 16 holds exactly one kind-16 record followed by
-    /// point writes. A range delete, a second prepare, or a decision spliced in
-    /// is `Corruption`; so is a control kind appearing inside a data frame.
+    /// point writes and, under `CAP_PREPARED_RANGE_DELETES` only, range
+    /// deletes. A range delete in a database without the bit (the empty word
+    /// here), a second prepare, or a decision spliced in is `Corruption`; so
+    /// is a control kind appearing inside a data frame.
     #[test]
     fn prepare_frame_with_foreign_kind_is_corruption() {
         let head = control_body(crate::format::KIND_PREPARE, 0, &TXN_ID, &[], 0);
@@ -2969,6 +3130,407 @@ mod tests {
         }
     }
 
+
+    // ---- a range delete in a prepare frame (bit 12) -------------------------
+
+    /// The word of a database that has prepared a range delete: bit 12 with
+    /// everything it implies.
+    const PREPARED_RANGE_CAPS: u64 =
+        crate::format::implied_caps(crate::format::CAP_PREPARED_RANGE_DELETES);
+
+    /// Decode a hand-built envelope payload under a capability word.
+    fn decode_envelope_caps(payload: &[u8], caps: u64) -> Result<Vec<ReplayRecord>> {
+        let mut out = Vec::new();
+        decode_envelope(payload, caps, |rec| {
+            let seq = rec.replay_seq();
+            out.push(rec);
+            Ok(seq)
+        })?;
+        Ok(out)
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0, "odd hex length");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// A key behind its 8-byte big-endian family prefix.
+    fn pkey(cf: u64, user: &[u8]) -> Vec<u8> {
+        let mut k = cf.to_be_bytes().to_vec();
+        k.extend_from_slice(user);
+        k
+    }
+
+    const GOLDEN_CF_A: u64 = 0x0102_0304_0506_0708;
+    const GOLDEN_CF_B: u64 = 0x1112_1314_1516_1718;
+
+    /// The payload of one prepare frame holding point writes and range
+    /// deletes, spelled from the spec's tables (yoloDB `epoch1.md` § Kinds
+    /// 16–18 and § Kind 5):
+    ///
+    /// ```text
+    /// payload := 0xFF | schema uvarint | count uvarint | record*
+    /// record  := kind | modifiers | alen | blen | seq | ttl varint (HAS_TTL) | a | b
+    /// ```
+    ///
+    /// The bytes are **wavesdb's**: this is the literal its
+    /// `internal/wal/onda_prepared_range_test.go` (`preparedRangeGolden`) pins
+    /// its own writer to, for the same transaction — id `00..0f`, families
+    /// `0x0102030405060708` and `0x1112131415161718`, and five operations in
+    /// the order written: a put with a TTL, a range delete in the second
+    /// family, a delete, a merge operand and a range delete in the first
+    /// family. Two engines producing this one literal from the same input is
+    /// what "byte-compatible" means for the frame.
+    const PREPARED_RANGE_GOLDEN: &[&str] = &[
+        "ff", // extended marker
+        "02", // schema 2: the unified layout's, keys behind the family prefix
+        "06", // count = 1 + N, N = 5
+        // Record 0, kind 16: the 16-byte id, then C = 2 family ids, u64 LE each.
+        "10", "00", "10", "10", "00", // kind 16 | no modifiers | alen 16 | blen 8*C | seq 0
+        "000102030405060708090a0b0c0d0e0f",
+        "0807060504030201",
+        "1817161514131211",
+        // Record 1, kind 1 (put) with HAS_TTL: cf_id BE ‖ "k1" -> "v1", ttl 7.
+        "01", "02", "0a", "02", "00", // kind | HAS_TTL | alen 8+2 | blen 2 | seq 0
+        "0e", // ttl, a zigzag varint: 7 -> 14
+        "0102030405060708", "6b31", "7631",
+        // Record 2, kind 5 (range delete) in the second family: [b, d). No
+        // modifiers; BOTH bounds behind the same cf_id BE prefix.
+        "05", "00", "09", "09", "00", // kind | no modifiers | alen 8+1 | blen 8+1 | seq 0
+        "1112131415161718", "62",
+        "1112131415161718", "64",
+        // Record 3, kind 2 (delete): cf_id BE ‖ "k0", no value.
+        "02", "00", "0a", "00", "00",
+        "0102030405060708", "6b30",
+        // Record 4, kind 4 (merge operand): cf_id BE ‖ "m" -> "+x".
+        "04", "00", "09", "02", "00",
+        "0102030405060708", "6d", "2b78",
+        // Record 5, kind 5 (range delete) in the first family: [p, q).
+        "05", "00", "09", "09", "00",
+        "0102030405060708", "70",
+        "0102030405060708", "71",
+    ];
+
+    /// The transaction [`PREPARED_RANGE_GOLDEN`] encodes.
+    fn golden_prepare() -> ([u8; 16], Vec<u64>, Vec<Record>) {
+        let mut id = [0u8; 16];
+        for (i, b) in id.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let range = |cf: u64, start: &[u8], end: &[u8]| Record {
+            key: pkey(cf, start),
+            value: pkey(cf, end),
+            kind: crate::format::KIND_RANGE_DELETE,
+            ..Default::default()
+        };
+        let recs = vec![
+            Record {
+                key: pkey(GOLDEN_CF_A, b"k1"),
+                value: b"v1".to_vec(),
+                ttl: 7,
+                // Handed in with a sequence, which the encoder must not keep.
+                seq: 55,
+                kind: crate::format::KIND_PUT,
+            },
+            range(GOLDEN_CF_B, b"b", b"d"),
+            Record {
+                key: pkey(GOLDEN_CF_A, b"k0"),
+                kind: crate::format::KIND_DELETE,
+                ..Default::default()
+            },
+            Record {
+                key: pkey(GOLDEN_CF_A, b"m"),
+                value: b"+x".to_vec(),
+                kind: crate::format::KIND_MERGE,
+                ..Default::default()
+            },
+            range(GOLDEN_CF_A, b"p", b"q"),
+        ];
+        (id, vec![GOLDEN_CF_A, GOLDEN_CF_B], recs)
+    }
+
+    /// The whole frame for a payload: `len u32 LE | crc32c u32 LE | payload`.
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&checksum(payload).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// The writer produces exactly the bytes the spec gives a prepare holding
+    /// point writes and range deletes — through the encoder and through a WAL
+    /// onto a segment file — and the reader hands the records back in the
+    /// order they were written.
+    #[test]
+    fn prepared_range_delete_golden_frame() {
+        let want = framed(&unhex(&PREPARED_RANGE_GOLDEN.concat()));
+        let (id, cf_ids, recs) = golden_prepare();
+        assert_eq!(prepare_frame(&id, &cf_ids, &recs), want);
+
+        // Through the writer a database uses, onto a segment file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unified-wal-7.log");
+        let seg = SegmentId::unified(7);
+        {
+            let wal = Wal::open(&path, SyncMode::Full, Duration::ZERO, seg).unwrap();
+            let refs: Vec<RecordRef<'_>> = recs.iter().map(Record::as_ref).collect();
+            wal.append_prepare(ENVELOPE_SCHEMA_UNIFIED, &id, &cf_ids, &refs)
+                .unwrap();
+            wal.sync().unwrap();
+        }
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(&file[SEGMENT_HEADER_LEN..], &want[..]);
+
+        // Read back: one prepare, the five records in frame order, every one
+        // at the seq-0 sentinel, ranges as (start, end) behind their prefix.
+        let mut got = Vec::new();
+        let last = Wal::replay_with_caps(&path, seg, PREPARED_RANGE_CAPS, |rec| {
+            got.push(rec);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(last, 0, "a prepare raises no watermark, range deletes included");
+        assert_eq!(got.len(), 1);
+        let ReplayRecord::Prepare {
+            id: got_id,
+            cf_ids: got_cfs,
+            records,
+        } = &got[0]
+        else {
+            panic!("not a prepare: {:?}", got[0]);
+        };
+        assert_eq!((got_id, got_cfs), (&id, &cf_ids));
+        assert_eq!(records.len(), recs.len());
+        for (i, (r, w)) in records.iter().zip(&recs).enumerate() {
+            assert_eq!(
+                (r.kind, &r.key, &r.value, r.ttl, r.seq),
+                (w.kind, &w.key, &w.value, w.ttl, 0),
+                "record {i}"
+            );
+        }
+        // And the decoded frame re-encodes to the bytes it was read from.
+        assert_eq!(prepare_frame(got_id, got_cfs, records), want);
+
+        // The same bytes in a database without bit 12 are corrupt, whatever
+        // else its word holds: no writer puts them there. `Wal::replay` is the
+        // empty word.
+        for caps in [
+            0,
+            PREPARED_RANGE_CAPS & !crate::format::CAP_PREPARED_RANGE_DELETES,
+            crate::format::KNOWN_CAPS & !crate::format::CAP_PREPARED_RANGE_DELETES,
+        ] {
+            let mut handed = 0;
+            let err = Wal::replay_with_caps(&path, seg, caps, |_| {
+                handed += 1;
+                Ok(())
+            })
+            .expect_err("a prepared range delete without the bit");
+            assert_eq!(err.kind(), "corruption", "caps {caps:#x}: {err}");
+            assert_eq!(handed, 0, "caps {caps:#x}: nothing of the frame is handed over");
+        }
+        assert_eq!(
+            Wal::replay(&path, seg, |_| Ok(())).unwrap_err().kind(),
+            "corruption"
+        );
+    }
+
+    /// A prepare without a range delete is the frame it always was: the bit
+    /// changes no byte of it, and it reads the same with or without the bit.
+    #[test]
+    fn prepare_point_frame_is_unchanged_by_the_bit() {
+        let (id, cf_ids, recs) = golden_prepare();
+        let points = [recs[0].clone(), recs[2].clone(), recs[3].clone()];
+        let want = unhex(
+            &[
+                "ff", "02", "04",
+                "10", "00", "10", "10", "00",
+                "000102030405060708090a0b0c0d0e0f", "0807060504030201", "1817161514131211",
+                "01", "02", "0a", "02", "00", "0e", "0102030405060708", "6b31", "7631",
+                "02", "00", "0a", "00", "00", "0102030405060708", "6b30",
+                "04", "00", "09", "02", "00", "0102030405060708", "6d", "2b78",
+            ]
+            .concat(),
+        );
+        assert_eq!(prepare_frame(&id, &cf_ids, &points), framed(&want));
+        for caps in [crate::format::implied_caps(crate::format::CAP_TXN_DECISIONS), PREPARED_RANGE_CAPS] {
+            let got = decode_envelope_caps(&want, caps).unwrap();
+            assert!(
+                matches!(&got[..], [ReplayRecord::Prepare { records, .. }] if records.len() == 3),
+                "caps {caps:#x}: {got:?}"
+            );
+        }
+    }
+
+    /// With bit 12 declared, a kind-5 record in a prepare frame must still be
+    /// § Kind 5's schema-2 record at the seq-0 sentinel. Everything else is
+    /// corruption — never `UnsupportedFormat`: these are bytes no writer
+    /// produces, not a feature this binary lacks.
+    #[test]
+    fn prepared_range_delete_refusals() {
+        let head = control_body(
+            crate::format::KIND_PREPARE,
+            0,
+            &TXN_ID,
+            &5u64.to_le_bytes(),
+            0,
+        );
+        let range = |mods: u64, a: &[u8], b: &[u8], seq: u64| {
+            control_body(crate::format::KIND_RANGE_DELETE, mods, a, b, seq)
+        };
+        let prepare = |schema: u64, recs: &[Vec<u8>]| {
+            let mut p = vec![ENVELOPE_TAG];
+            append_uvarint(&mut p, schema);
+            append_uvarint(&mut p, 1 + recs.len() as u64);
+            p.extend_from_slice(&head);
+            for r in recs {
+                p.extend_from_slice(r);
+            }
+            p
+        };
+        let (a, b) = (pkey(5, b"a"), pkey(5, b"b"));
+        let put = control_body(crate::format::KIND_PUT, 0, &pkey(5, b"k"), b"v", 0);
+
+        // The well-formed frame is accepted under the bit: the cases below
+        // fail for their own reason, not for one the harness shares.
+        let ok = prepare(ENVELOPE_SCHEMA_UNIFIED, &[put.clone(), range(0, &a, &b, 0)]);
+        let got = decode_envelope_caps(&ok, PREPARED_RANGE_CAPS).unwrap();
+        let [ReplayRecord::Prepare { records, .. }] = &got[..] else {
+            panic!("not one prepare: {got:?}");
+        };
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            (records[1].kind, &records[1].key, &records[1].value),
+            (crate::format::KIND_RANGE_DELETE, &a, &b)
+        );
+
+        let unified = ENVELOPE_SCHEMA_UNIFIED;
+        let without_bit = PREPARED_RANGE_CAPS & !crate::format::CAP_PREPARED_RANGE_DELETES;
+        let cases: Vec<(&str, u64, Vec<u8>)> = vec![
+            ("without the bit", without_bit, ok.clone()),
+            ("start has no family prefix", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, b"a", &b, 0)])),
+            ("end has no family prefix", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, &a, b"b", 0)])),
+            ("end in another family", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, &a, &pkey(6, b"b"), 0)])),
+            ("empty user start", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, &pkey(5, b""), &b, 0)])),
+            ("empty user end", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, &a, &pkey(5, b""), 0)])),
+            ("empty start", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, b"", &b, 0)])),
+            ("empty end", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, &a, b"", 0)])),
+            ("HAS_VLOG", PREPARED_RANGE_CAPS, prepare(unified, &[range(0x04, &a, &b, 0)])),
+            ("an unknown modifier", PREPARED_RANGE_CAPS, prepare(unified, &[range(0x08, &a, &b, 0)])),
+            ("a non-zero sequence", PREPARED_RANGE_CAPS, prepare(unified, &[range(0, &a, &b, 9)])),
+            (
+                "a good record, then a bad range",
+                PREPARED_RANGE_CAPS,
+                prepare(unified, &[put.clone(), range(0, &a, &pkey(6, b"b"), 0)]),
+            ),
+            (
+                "a range, then a decision",
+                PREPARED_RANGE_CAPS,
+                prepare(
+                    unified,
+                    &[
+                        range(0, &a, &b, 0),
+                        control_body(crate::format::KIND_ABORT_DECISION, 0, &TXN_ID, &[], 0),
+                    ],
+                ),
+            ),
+            (
+                "the per-family schema, which has no prepare",
+                PREPARED_RANGE_CAPS,
+                prepare(ENVELOPE_SCHEMA_PER_CF, &[range(0, &a, &b, 0)]),
+            ),
+        ];
+        for (name, caps, payload) in &cases {
+            let err = decode_envelope_caps(payload, *caps).expect_err(name);
+            assert_eq!(err.kind(), "corruption", "{name}: {err}");
+        }
+
+        // HAS_TTL on a range delete needs its varint to be a well-formed
+        // record at all, so it is built by hand: kind | mods | alen | blen |
+        // seq | ttl | a | b.
+        let mut ttl = Vec::new();
+        append_uvarint(&mut ttl, crate::format::KIND_RANGE_DELETE);
+        append_uvarint(&mut ttl, crate::format::modifiers::HAS_TTL);
+        append_uvarint(&mut ttl, a.len() as u64);
+        append_uvarint(&mut ttl, b.len() as u64);
+        append_uvarint(&mut ttl, 0);
+        append_varint(&mut ttl, 7);
+        ttl.extend_from_slice(&a);
+        ttl.extend_from_slice(&b);
+        let err = decode_envelope_caps(&prepare(unified, &[ttl]), PREPARED_RANGE_CAPS)
+            .expect_err("a range delete carries no TTL");
+        assert_eq!(err.kind(), "corruption", "{err}");
+    }
+
+    /// What a reader would refuse is refused at append, before a byte of the
+    /// frame reaches the segment.
+    #[test]
+    fn prepared_range_delete_writer_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unified-wal-1.log");
+        let seg = SegmentId::unified(1);
+        let wal = Wal::open(&path, SyncMode::Full, Duration::ZERO, seg).unwrap();
+        let rd = |start: &[u8], end: &[u8], ttl: i64| Record {
+            key: start.to_vec(),
+            value: end.to_vec(),
+            ttl,
+            kind: crate::format::KIND_RANGE_DELETE,
+            ..Default::default()
+        };
+        let prepare = |schema: u64, r: &Record| {
+            wal.append_prepare(schema, &[1; 16], &[5], &[r.as_ref()])
+        };
+        let unified = ENVELOPE_SCHEMA_UNIFIED;
+        let (a, b) = (pkey(5, b"a"), pkey(5, b"b"));
+        let cases = [
+            ("a TTL", unified, rd(&a, &b, 3)),
+            ("an empty user start", unified, rd(&pkey(5, b""), &b, 0)),
+            ("an empty user end", unified, rd(&a, &pkey(5, b""), 0)),
+            ("a start without prefix", unified, rd(b"a", &b, 0)),
+            ("an end without prefix", unified, rd(&a, b"b", 0)),
+            ("an end in another family", unified, rd(&a, &pkey(6, b"b"), 0)),
+            ("the per-family schema", ENVELOPE_SCHEMA_PER_CF, rd(&a, &b, 0)),
+            (
+                "a nested control kind",
+                unified,
+                Record {
+                    key: a.clone(),
+                    kind: crate::format::KIND_ABORT_DECISION,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, schema, r) in &cases {
+            let err = prepare(*schema, r).expect_err(name);
+            assert_eq!(err.kind(), "invalid_args", "{name}: {err}");
+        }
+        wal.sync().unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            SEGMENT_HEADER_LEN as u64,
+            "a refused prepare reached the segment"
+        );
+        prepare(unified, &rd(&a, &b, 0)).unwrap();
+    }
+
+    /// The control decoder stays total over arbitrary bytes with the bit set,
+    /// where a prepare frame has one more shape to get wrong.
+    #[test]
+    fn fuzz_decode_prepared_range_frame_never_panics() {
+        let seed = unhex(&PREPARED_RANGE_GOLDEN.concat());
+        let mut rng = crate::util::FuzzRng::new(0x0BAD_5EED_12C0_FFEE);
+        for _ in 0..4000 {
+            let mut case = crate::util::fuzz_mutate(&mut rng, &seed);
+            if case.is_empty() {
+                case.push(ENVELOPE_TAG);
+            }
+            case[0] = ENVELOPE_TAG;
+            let _ = decode_envelope_caps(&case, PREPARED_RANGE_CAPS);
+            let _ = decode_envelope_caps(&case, 0);
+        }
+    }
     #[test]
     fn new_wal_creation_propagates_parent_sync_failure() {
         let dir = tempfile::tempdir().unwrap();

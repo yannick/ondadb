@@ -1186,9 +1186,15 @@ impl DbInner {
     /// Order-free, because pass 1's input is: the unified WAL is four-striped
     /// and a prepare and its decision routinely land in different stripe files
     /// with no recoverable relative order.
+    ///
+    /// `cmp_of` gives a family's comparator by its durable id. Pass 2 runs
+    /// before the column families are loaded, so the caller resolves it from
+    /// the catalog; it is asked only for a family in which an undecided
+    /// prepare holds a range delete, whose span is ordered by it.
     pub(crate) fn resolve_recovered_prepares(
         &self,
         mut recovered: crate::prepared::RecoveredPrepares,
+        cmp_of: &dyn Fn(u64) -> ComparatorRef,
     ) -> Result<()> {
         // A decision naming an id no prepare frame carries is a no-op: the pair
         // was already retired, which by the retirement ordering means its
@@ -1256,9 +1262,12 @@ impl DbInner {
                             ));
                         }
                     }
+                    // Registered — keys and the spans of its range deletes —
+                    // before the open returns, so the first write after it
+                    // meets the reservation exactly as it would have.
                     let entry = recovered_entry(&p, now);
                     let mut reg = self.prepared.lock();
-                    reg.register_recovered(entry);
+                    reg.register_recovered(entry, cmp_of);
                     if reg.over_capacity() {
                         // The cap governs new prepares, never recovery. Say so
                         // rather than refusing to open: `list_prepared` is how
@@ -1280,8 +1289,9 @@ impl DbInner {
         Ok(())
     }
 
-    /// Apply a recovered prepare's writeset at `commit_seq + slot`, through the
-    /// same memtable-only path `commit_prepared` uses.
+    /// Apply a recovered prepare's writeset — record `i` of its frame at
+    /// `commit_seq + i` — through the same memtable-only path
+    /// `commit_prepared` uses.
     fn apply_recovered_prepare(
         &self,
         p: &crate::prepared::RecoveredPrepare,
@@ -1291,19 +1301,25 @@ impl DbInner {
             return Ok(());
         };
         // Recovered keys are still cf-id prefixed, exactly as the frame carried
-        // them; `apply_memtable_only` re-prefixes, so strip once here.
+        // them; `apply_memtable_only` re-prefixes, so strip once here. A range
+        // delete's end bound carries the same prefix (the decoder checked it)
+        // and is stripped with it. The ordinal is the record's index in the
+        // FRAME, taken before the filter: the decision counted its block over
+        // every record, so one that cannot be installed must not shift the
+        // sequences of those after it.
         let items: Vec<(u64, crate::wal::RecordRef<'_>)> = p
             .records
             .iter()
-            .filter(|r| r.key.len() >= 8)
-            .map(|r| {
+            .enumerate()
+            .filter(|(_, r)| r.key.len() >= 8)
+            .map(|(ordinal, r)| {
                 let cf_id = u64::from_be_bytes(r.key[..8].try_into().unwrap());
                 (
                     cf_id,
                     crate::wal::RecordRef {
                         key: &r.key[8..],
-                        value: &r.value,
-                        seq: 0,
+                        value: recovered_value(r),
+                        seq: ordinal as u64,
                         ttl: r.ttl,
                         kind: r.kind,
                     },
@@ -1962,31 +1978,12 @@ impl DbInner {
                 crate::format::KNOWN_CAPS
             )));
         }
-        // Implied capabilities: a range delete is written as a kind-bearing
-        // envelope record, so enabling it without CAP_EXTENDED_RECORDS would
-        // let a writer produce bytes the manifest does not authorize. Expanding
-        // here keeps the caller's contract simple (`enable(CAP_RANGE_DELETES)`)
-        // and the durability rule exact (both bits land in one manifest write).
-        // ...and 3.2's transaction control records for the same reason: kinds
-        // 16-18 exist only in the kind-bearing envelope, so authorizing them
-        // without authorizing the envelope would let a writer emit bytes the
-        // manifest does not describe.
-        let bits = if bits
-            & (crate::format::CAP_RANGE_DELETES | crate::format::CAP_TXN_DECISIONS)
-            != 0
-        {
-            bits | crate::format::CAP_EXTENDED_RECORDS
-        } else {
-            bits
-        };
-        // A prepare is the only thing that keeps a flushed unified generation
-        // on disk, and replaying one without a floor brings back versions
-        // compaction has since changed. So the floor rides with the decisions.
-        let bits = if bits & crate::format::CAP_TXN_DECISIONS != 0 {
-            bits | crate::format::CAP_WAL_FLOOR
-        } else {
-            bits
-        };
+        // Implied capabilities, expanded here so the caller's contract stays
+        // simple (`enable(CAP_RANGE_DELETES)`) and the durability rule exact:
+        // a bit and everything it implies land in ONE manifest write, so no
+        // crash can leave a word that authorizes bytes it does not describe.
+        // The rules themselves are `format::implied_caps`.
+        let bits = crate::format::implied_caps(bits);
         let _mu = self.enable_mu.lock();
         let active = self.caps.load(Ordering::SeqCst);
         if active & bits == bits {
@@ -2864,7 +2861,22 @@ fn build_db_inner(
         let mut r = recovered_prepares;
         (r.waves08.take(), r)
     };
-    inner.resolve_recovered_prepares(recovered_prepares)?;
+    // The column families are not loaded yet, so a recovered span's order
+    // comes from the catalog. `preflight_catalog_names` has already refused an
+    // open whose catalog names a comparator this process cannot resolve, so
+    // the byte-wise fallback is reached only for a family the catalog does not
+    // hold: it orders nothing there, and keeping the claim under some order is
+    // better than dropping a reservation the log says is held.
+    let span_order = |cf_id: u64| -> ComparatorRef {
+        manifest
+            .cfs
+            .iter()
+            .find(|cf| cf.effective_unified_id() == cf_id)
+            .and_then(|cf| ColumnFamilyConfig::decode(&cf.config).ok())
+            .and_then(|config| resolve_comparator(&config.comparator_name, &opts.comparators))
+            .unwrap_or_else(crate::comparator::default_comparator)
+    };
+    inner.resolve_recovered_prepares(recovered_prepares, &span_order)?;
     #[cfg(feature = "waves08")]
     if let Some(prepares) = waves_prepares {
         inner.install_waves08_prepares(prepares, manifest)?;
@@ -2893,15 +2905,19 @@ fn commit_prepared_durably(
     start: u64,
     n: u64,
 ) -> (Result<()>, u64) {
+    // In the entry's order, which is the prepare frame's: record `i` installs
+    // at `start + i`, a range delete (key = start, value = end) as a range
+    // tombstone at its own sequence among the point writes.
     let items: Vec<(u64, crate::wal::RecordRef<'_>)> = entry
         .records()
-        .map(|(cf_id, key, value, w)| {
+        .enumerate()
+        .map(|(ordinal, (cf_id, key, value, w))| {
             (
                 cf_id,
                 crate::wal::RecordRef {
                     key,
                     value,
-                    seq: 0, // assigned by `apply_memtable_only` as `start + slot`
+                    seq: ordinal as u64, // the ordinal; installed at `start + ordinal`
                     ttl: w.ttl,
                     kind: w.kind,
                 },
@@ -2928,6 +2944,12 @@ fn run_prepared_hooks(
     let mut groups: HashMap<u64, (Arc<ColumnFamily>, Vec<crate::column_family::CommitOp>)> =
         HashMap::new();
     for (cf_id, key, value, w) in entry.records() {
+        // As `Txn::commit` has it: a hook describes point writes (`CommitOp`
+        // is one key and one value), so a range delete is not surfaced rather
+        // than given a shape a hook could misread as a put of its start key.
+        if w.is_range() {
+            continue;
+        }
         let slot = match groups.entry(cf_id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -2953,6 +2975,21 @@ fn run_prepared_hooks(
     }
 }
 
+/// The value slot of a recovered prepare record as the registry and the apply
+/// path hold it: a range delete's exclusive end bound with its cf-id prefix
+/// stripped — the frame spells it behind the start's prefix, and everything
+/// past the WAL holds user keys — and any other record's value as it is.
+///
+/// The decoder guarantees the prefix (`wal::check_prepared_range`); the length
+/// test keeps this total rather than trusting that at a distance.
+fn recovered_value(r: &crate::wal::Record) -> &[u8] {
+    if r.kind == crate::format::KIND_RANGE_DELETE && r.value.len() >= 8 {
+        &r.value[8..]
+    } else {
+        &r.value
+    }
+}
+
 /// Rebuild a registry entry from a recovered prepare frame.
 ///
 /// The arena is rebuilt with the cf-id prefix **stripped**, so a recovered
@@ -2971,12 +3008,13 @@ fn recovered_entry(
         let cf_id = u64::from_be_bytes(r.key[..8].try_into().unwrap());
         let koff = buf.len();
         buf.extend_from_slice(&r.key[8..]);
+        let value = recovered_value(r);
         let voff = buf.len();
-        buf.extend_from_slice(&r.value);
+        buf.extend_from_slice(value);
         writes.push(crate::prepared::PreparedWrite {
             cf_id,
             key: (koff, r.key.len() - 8),
-            value: (voff, r.value.len()),
+            value: (voff, value.len()),
             ttl: r.ttl,
             kind: r.kind,
         });
@@ -4178,13 +4216,17 @@ impl DB {
             drop(guard);
             return Err(error);
         }
-        // A prepared commit installs point writes but records no span markers:
-        // the marker set is reserved and inserted by `Txn::commit`, and a
-        // prepare has no reservation to hand forward across an unbounded wait.
-        // So the window it opened is not describable, and every range writer
-        // reading at or below `commit_seq` must conflict — the same
-        // conservative fallback a point commit takes when the index is full.
-        // Inert unless `CAP_RANGE_DELETES` is enabled.
+        // A prepared commit installs its writes — range deletes among them —
+        // but records no span markers: the marker set is reserved and inserted
+        // by `Txn::commit`, and a prepare has no reservation to hand forward
+        // across an unbounded wait. So the window it opened is not
+        // describable, and every writer the index answers for — a range
+        // writer, and a point writer asking whether a newer range delete
+        // covers its key — conflicts when it reads at or below `commit_seq`:
+        // the same conservative fallback a commit takes when the index is
+        // full. That is what makes a snapshot older than a prepared range
+        // delete lose its write to a key the delete covers. Inert unless
+        // `CAP_RANGE_DELETES` is enabled.
         if n > 0 {
             if let Some(index) = db.span_index() {
                 index.note_overflow(start + n - 1);

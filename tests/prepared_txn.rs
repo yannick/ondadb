@@ -352,21 +352,51 @@ fn prepare_byte_cap_rejects_with_too_large() {
     db.close().unwrap();
 }
 
-/// The prepare record carries point writes only (kinds 1/2/3), so a
-/// transaction holding a range delete is refused rather than silently losing
-/// the span.
+/// A prepare frame carries a range delete (kind 5) beside its point writes,
+/// under `CAP_PREPARED_RANGE_DELETES`, which the first such prepare takes.
+/// The commit hook describes point writes, so it sees the put and not the
+/// span — what `Txn::commit` delivers for the same transaction. The cross-
+/// feature rules (span reservations, recovery, the replay floor, frame order)
+/// are pinned in `tests/composition.rs`.
 #[test]
-fn prepare_refuses_a_range_delete() {
+fn prepare_accepts_a_range_delete() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_unified(dir.path().to_str().unwrap());
     db.enable_format_capabilities(ondadb::format::CAP_RANGE_DELETES)
         .unwrap();
     let a = cf(&db, "a");
+    db.put(&a, b"p", b"old", Duration::ZERO).unwrap();
+    let seen: Arc<parking_lot::Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let sink = seen.clone();
+    a.set_commit_hook(Some(Arc::new(move |_seq, ops: &[ondadb::CommitOp]| {
+        sink.lock().extend(ops.iter().map(|op| op.key.clone()));
+    })));
+    seen.lock().clear();
+
+    assert_eq!(
+        db.format_capabilities() & ondadb::format::CAP_PREPARED_RANGE_DELETES,
+        0
+    );
     let mut t = db.begin();
     t.delete_range(&a, b"m", b"z").unwrap();
-    let err = t.prepare(&id(1)).unwrap_err();
-    assert_eq!(err.kind(), "invalid_args");
-    assert!(err.to_string().contains("range delete"));
+    t.put(&a, b"k", b"v", Duration::ZERO).unwrap();
+    t.prepare(&id(1)).unwrap();
+    assert_ne!(
+        db.format_capabilities() & ondadb::format::CAP_PREPARED_RANGE_DELETES,
+        0,
+        "the permission is durable before the frame"
+    );
+    assert_eq!(db.get(&a, b"p").unwrap(), b"old", "a prepare installs nothing");
+    assert_eq!(
+        db.put(&a, b"q", b"v", Duration::ZERO).unwrap_err().kind(),
+        "conflict",
+        "the span is reserved"
+    );
+
+    db.commit_prepared(&id(1)).unwrap();
+    assert!(db.get(&a, b"p").is_err(), "the span is deleted");
+    assert_eq!(db.get(&a, b"k").unwrap(), b"v");
+    assert_eq!(*seen.lock(), vec![b"k".to_vec()], "the hook sees the put only");
     db.close().unwrap();
 }
 
