@@ -64,6 +64,18 @@ fn check(db: &DB, cf: &std::sync::Arc<ondadb::ColumnFamily>, model: &BTreeMap<Ve
             .unwrap_or_else(|e| panic!("{ctx}: get({k:?}) failed: {e}; scan: {scanned:?}"));
         assert_eq!(&got, v, "{ctx}: get({k:?})");
     }
+    // A deleted spelling is gone for every read, and only that spelling.
+    let all = keys();
+    let refs: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+    let mut t = db.begin();
+    for (k, got) in all.iter().zip(t.multi_get(cf, &refs)) {
+        assert_eq!(got.ok().as_ref(), model.get(k), "{ctx}: multi_get({k:?})");
+        if !model.contains_key(k) {
+            let e = db.get(cf, k).expect_err("a deleted key was read");
+            assert_eq!(e.kind(), "not_found", "{ctx}: get({k:?}): {e}");
+        }
+    }
+    t.rollback().unwrap();
 }
 
 #[test]
@@ -103,6 +115,29 @@ fn get_and_scan_agree_for_every_builtin_comparator() {
             check(&db, &cf, &model, &format!("{ctx}, overwrite over table"));
             db.flush_memtable(&cf).unwrap();
             check(&db, &cf, &model, &format!("{ctx}, overwrite flushed"));
+            // Delete one spelling of each case pair: a tombstone for `k10`
+            // must not hide `K10`, in the memtable over a table, in a table,
+            // after a compaction and after a reopen.
+            for k in ["k10", "ABC", "z"] {
+                db.delete(&cf, k.as_bytes()).unwrap();
+                model.remove(k.as_bytes());
+            }
+            check(&db, &cf, &model, &format!("{ctx}, delete over table"));
+            db.flush_memtable(&cf).unwrap();
+            check(&db, &cf, &model, &format!("{ctx}, delete flushed"));
+            db.compact(&cf).unwrap();
+            check(&db, &cf, &model, &format!("{ctx}, compacted"));
+            db.close().unwrap();
+
+            let mut o = Options::new(dir.path().to_str().unwrap());
+            o.unified_memtable = unified;
+            let db = DB::open(o).unwrap();
+            let cf = db.get_column_family("c").unwrap();
+            check(&db, &cf, &model, &format!("{ctx}, reopened"));
+            // And a write of the deleted spelling brings back that one alone.
+            db.put(&cf, b"k10", b"again", Duration::ZERO).unwrap();
+            model.insert(b"k10".to_vec(), b"again".to_vec());
+            check(&db, &cf, &model, &format!("{ctx}, re-put"));
             db.close().unwrap();
         }
     }
