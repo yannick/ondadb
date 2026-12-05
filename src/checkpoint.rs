@@ -427,6 +427,10 @@ impl DB {
         }
         let _pause = self.inner.pause_deletions();
         let mut plan = self.plan_snapshot()?;
+        #[cfg(debug_assertions)]
+        for cf in &plan.cfs {
+            crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::SnapshotBeforeCopy);
+        }
         let scratch = ScratchDir::new("objckpt")?;
         let staged_before: HashSet<(String, u64)> = plan
             .manifest

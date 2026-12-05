@@ -399,8 +399,16 @@ impl DB {
             cf.remove_bottom_tables(&ids, p);
         })?;
 
-        // 3. Move the file pairs aside. Existing readers hold their own open
-        //    descriptors/mmaps, so the moves don't disturb them.
+        // 3. Put the file pairs aside. Existing readers hold their own open
+        //    descriptors/mmaps, so this doesn't disturb them.
+        //
+        //    Not a rename: the old path is an obsolete table's, and that goes
+        //    through `remove_sst_file` like every other one (invariant 6). A
+        //    checkpoint or backup cut before this detach names these tables
+        //    and may still be copying them; renamed away, the copy failed on
+        //    a missing file. So each file is linked into place (copied where
+        //    a link cannot be made) and the old name is retired — at once
+        //    when nothing is copying, when the pause ends otherwise.
         let dest_dir = format!("{}/detached/{}", cf.dir(), partition);
         std::fs::create_dir_all(&dest_dir)?;
         let mut files = Vec::new();
@@ -410,11 +418,13 @@ impl DB {
             let src_vlog = vlog_path_for(&src_klog);
             let dst_klog = format!("{dest_dir}/{}.klog", h.meta.id);
             let dst_vlog = format!("{dest_dir}/{}.vlog", h.meta.id);
-            move_file(&src_klog, &dst_klog)?;
+            link_or_copy(&src_klog, &dst_klog)?;
             files.push(dst_klog);
+            self.inner.remove_sst_file(&src_klog, h.meta.klog_size);
             if Path::new(&src_vlog).exists() {
-                move_file(&src_vlog, &dst_vlog)?;
+                link_or_copy(&src_vlog, &dst_vlog)?;
                 files.push(dst_vlog);
+                self.inner.remove_sst_file(&src_vlog, h.meta.vlog_size);
             }
         }
         Ok(DetachedPart {
@@ -1534,15 +1544,13 @@ impl DB {
 }
 
 /// Move `from` to `to`, falling back to copy + delete across filesystems.
-fn move_file(from: &str, to: &str) -> Result<()> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(from, to)?;
-            std::fs::remove_file(from)?;
-            Ok(())
-        }
+/// Give the file at `from` a second name, `to`: a hard link, or a copy where
+/// one cannot be made (another device). The caller retires `from`.
+fn link_or_copy(from: &str, to: &str) -> Result<()> {
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to)?;
     }
+    Ok(())
 }
 
 /// Copy `from` on `src_storage` to `to` on `storage`, durably committing the

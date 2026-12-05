@@ -628,6 +628,10 @@ pub mod cf_park {
         /// `commit_mu`, before it seals the next one
         /// (`DbInner::cut_for_snapshot`).
         CutAfterSeal,
+        /// A checkpoint, backup or object-store checkpoint whose plan is
+        /// complete — the cut is taken and its flushes are in — before it
+        /// copies the first file. Reached once per family of the plan.
+        SnapshotBeforeCopy,
     }
 
     type Armed = (usize, Point, SyncSender<()>, Receiver<()>);
@@ -2233,6 +2237,68 @@ impl DbInner {
         false
     }
 
+    /// Remove the files of a family that a drop or a clear has just taken out
+    /// of the catalog (the edit is durable), closing its resources first.
+    ///
+    /// The directory holds the family's default-tier tables, its WAL and its
+    /// detached parts, and normally goes whole. A part on a named tier lives
+    /// elsewhere (an S3 tier's objects included) and goes through the
+    /// tier-aware deletion path, or it would leak.
+    ///
+    /// **While deletions are paused the tables stay** (invariant 6): a
+    /// checkpoint or backup cut before the drop names them and is still
+    /// copying, and removing the directory under it failed the copy. They are
+    /// handed to the deferred-deletion list like any obsolete table and go
+    /// when the pause ends; everything else in the directory goes now — a
+    /// re-created family of the same name must not find the old WAL there.
+    /// The directory itself is then left behind, empty once the pause ends,
+    /// unless the name is reused (a clear reuses it at once): it cannot be
+    /// removed later without racing a family created into it, and an open
+    /// ignores the directory of a family its catalog does not name.
+    ///
+    /// The pause is read once. That is exact for a snapshot: the caller holds
+    /// `cf_lifecycle_mu`, a snapshot takes it for its cut and pauses deletions
+    /// before that, so one that names this family's tables paused before this
+    /// drop could start, and one that pauses after this check cuts after the
+    /// drop and does not name the family at all.
+    fn remove_family_files(&self, cf: &ColumnFamily, name: &str) {
+        let tables = cf.snapshot_ssts();
+        cf.close_resources();
+        let dir = self.cf_dir(name);
+        for meta in tables.iter().filter(|meta| meta.tier.is_some()) {
+            self.retire_table_files(cf, meta);
+        }
+        if self.file_deletion.paused.lock().disabled == 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut kept = std::collections::HashSet::new();
+        for meta in tables.iter().filter(|meta| meta.tier.is_none()) {
+            let klog = cf.klog_path_for(meta);
+            for path in [crate::sst::vlog_path_for(&klog), klog] {
+                if let Some(file) = std::path::Path::new(&path).file_name() {
+                    kept.insert(file.to_os_string());
+                }
+            }
+            self.retire_table_files(cf, meta);
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if kept.contains(&entry.file_name()) {
+                    continue;
+                }
+                let path = entry.path();
+                let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+            }
+        }
+        // Succeeds only when no table was kept after all.
+        let _ = std::fs::remove_dir(&dir);
+    }
+
     /// Pause obsolete-file deletion for the lifetime of the returned guard. Nested
     /// pauses are counted; deferred files are retired when the last guard drops.
     pub(crate) fn pause_deletions(&self) -> DeletionPause<'_> {
@@ -2288,14 +2354,6 @@ pub(crate) fn unified_id_op(name: &str, id: u64) -> Option<crate::manifest_edit:
     })
 }
 
-/// The tables of `cf` that live off the default tier, which removing the
-/// family's directory does not reach.
-fn tiered_tables(cf: &ColumnFamily) -> Vec<crate::manifest::SstMeta> {
-    cf.snapshot_ssts()
-        .into_iter()
-        .filter(|meta| meta.tier.is_some())
-        .collect()
-}
 
 fn drop_cf_ops(name: &str, cf: &Arc<ColumnFamily>) -> Vec<crate::manifest_edit::Op> {
     let ids: Vec<u64> = cf.snapshot_ssts().into_iter().map(|meta| meta.id).collect();
@@ -3573,15 +3631,7 @@ impl DB {
             cf.abort_retire();
             return Err(e);
         }
-        let tiered = tiered_tables(&cf);
-        cf.close_resources();
-        // The family directory holds its default-tier files; a part moved to a
-        // named tier lives elsewhere (an S3 tier's objects included) and goes
-        // through the tier-aware deletion path, or it would leak.
-        for meta in &tiered {
-            self.inner.retire_table_files(&cf, meta);
-        }
-        let _ = std::fs::remove_dir_all(self.inner.cf_dir(name));
+        self.inner.remove_family_files(&cf, name);
         Ok(())
     }
 
@@ -3654,13 +3704,7 @@ impl DB {
         let rebuilt: Mutex<Option<Result<Arc<ColumnFamily>>>> = Mutex::new(None);
         let publish = |p: &Publish| {
             self.inner.unregister_cf(name, p);
-            let tiered = tiered_tables(&old);
-            old.close_resources();
-            // As in a drop: the directory covers the default tier only.
-            for meta in &tiered {
-                self.inner.retire_table_files(&old, meta);
-            }
-            let _ = std::fs::remove_dir_all(self.inner.cf_dir(name));
+            self.inner.remove_family_files(&old, name);
             let made = ColumnFamily::create(
                 self.inner.ctx.clone(),
                 name.to_string(),

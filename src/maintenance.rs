@@ -335,6 +335,10 @@ impl DB {
         // SSTable that the snapshot's manifest still references. Held until return.
         let _pause = self.inner.pause_deletions();
         let mut plan = self.plan_snapshot()?;
+        #[cfg(debug_assertions)]
+        for cf in &plan.cfs {
+            crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::SnapshotBeforeCopy);
+        }
 
         std::fs::create_dir_all(dir)?;
         for cfm in &plan.manifest.cfs {
