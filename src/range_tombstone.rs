@@ -722,6 +722,92 @@ pub(crate) fn spans_of_fragments(frags: &[Fragment]) -> Vec<Span> {
     out
 }
 
+// ---- what a table's fragment list must be, and one writer that got it wrong -
+
+/// Whether `frags` is a list a table may hold under `cmp`: every fragment a
+/// non-empty interval, sorted by `start`, disjoint.
+///
+/// Every fragment, the first included. The pairwise form of this test (each
+/// fragment against its successor, and each successor's own bounds) never
+/// looks at the first fragment's bounds, and a list starting with an inverted
+/// fragment passed it.
+pub(crate) fn fragments_well_formed(cmp: &ComparatorRef, frags: &[Fragment]) -> bool {
+    frags.iter().all(|f| cmp.compare(&f.start, &f.end).is_lt())
+        && frags
+            .windows(2)
+            .all(|w| cmp.compare(&w[0].end, &w[1].start).is_le())
+}
+
+/// Rebuild the fragment list of a table whose fragments were cut in **byte
+/// order** for a family that is not ordered by bytes.
+///
+/// One writer produced such tables: the unified flush of ondaDB 0.9.0 to
+/// 0.20.x, which kept every family's range tombstones in byte order
+/// (CHANGELOG, the release after 0.20.1). It dropped each span that is an
+/// empty interval in byte order and fragmented the rest at byte-order
+/// boundaries, so its list is well formed in byte order and, as soon as two
+/// spans of the family shared the memtable, usually not in the family's.
+/// The caller has established exactly that: `frags` is well formed under byte
+/// order and is not under `cmp`.
+///
+/// The reconstruction is exact, not a guess. A flush fragments whole spans,
+/// unclipped, so a span `[s, e)` at sequence `q` reached the list as a run of
+/// fragments that abut byte for byte from `s` to `e`, each carrying `q`. And
+/// `q` names that one span: every range delete is a record of its own with a
+/// sequence of its own (a commit gives each of its writes one slot, replay
+/// keeps the sequences, and nothing but a flush ever hands a writer spans).
+/// So each sequence's run is its span, the spans are the ones `delete_range`
+/// accepted, and fragmenting them under `cmp` — with the function every flush
+/// uses — is the list that flush should have written.
+///
+/// Anything that does not fit is `Corruption` rather than a best effort: a
+/// sequence whose fragments are not one abutting run, or a rebuilt span that
+/// is empty or inverted under `cmp`, which `delete_range` refuses.
+pub(crate) fn salvage_byte_order_fragments(
+    cmp: &ComparatorRef,
+    frags: &[Fragment],
+) -> Result<Vec<Fragment>> {
+    let bad = |what: String| {
+        OndaError::Corruption(format!(
+            "sst: range fragments are in byte order and do not rebuild: {what}"
+        ))
+    };
+    // One span per sequence, in order of first appearance.
+    let mut spans: Vec<Span> = Vec::new();
+    let mut open: HashMap<u64, usize> = HashMap::new();
+    for f in frags {
+        for &seq in &f.seqs {
+            match open.get(&seq) {
+                None => {
+                    open.insert(seq, spans.len());
+                    spans.push(Span {
+                        start: f.start.clone(),
+                        end: f.end.clone(),
+                        seq,
+                    });
+                }
+                // The list is sorted and disjoint in byte order, so a
+                // fragment that starts where this run ends is the next one.
+                Some(&i) if spans[i].end == f.start => spans[i].end = f.end.clone(),
+                Some(_) => {
+                    return Err(bad(format!(
+                        "sequence {seq} covers two separate intervals"
+                    )))
+                }
+            }
+        }
+    }
+    if let Some(s) = spans.iter().find(|s| !cmp.compare(&s.start, &s.end).is_lt()) {
+        return Err(bad(format!(
+            "the span at sequence {} is empty under the table's comparator",
+            s.seq
+        )));
+    }
+    let rebuilt = fragment_spans(cmp, &spans, None, None);
+    debug_assert!(fragments_well_formed(cmp, &rebuilt));
+    Ok(rebuilt)
+}
+
 // ---- aux-section codec (section tag 1) -------------------------------------
 
 /// Encode a fragment list as the aux block's section-1 payload.
@@ -1477,6 +1563,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- fragments cut in byte order for a family that is not ---------------
+
+    fn span(start: &[u8], end: &[u8], seq: u64) -> Span {
+        Span {
+            start: start.to_vec(),
+            end: end.to_vec(),
+            seq,
+        }
+    }
+
+    /// What the unified flush of 0.9.0-0.20.x wrote for `spans`: the ones that
+    /// are not an empty interval in byte order, fragmented in byte order.
+    fn old_flush(spans: &[Span]) -> (Vec<Span>, Vec<Fragment>) {
+        let kept: Vec<Span> = spans.iter().filter(|s| s.start < s.end).cloned().collect();
+        let list = fragment_spans(&default_comparator(), &kept, None, None);
+        (kept, list)
+    }
+
+    #[test]
+    fn well_formed_checks_every_fragment_the_first_included() {
+        let cmp = crate::comparator::comparator_by_name("case_insensitive").unwrap();
+        // `[B, a)` is inverted under the comparator and first in the list: the
+        // one fragment a pairwise walk never examines.
+        let list = vec![f("B", "a", &[2]), f("a", "c", &[2, 1]), f("c", "d", &[2])];
+        assert!(fragments_well_formed(&default_comparator(), &list));
+        assert!(!fragments_well_formed(&cmp, &list));
+        assert!(!fragments_well_formed(&cmp, &[f("b", "b", &[1])]), "empty");
+        assert!(!fragments_well_formed(&cmp, &[f("a", "c", &[1]), f("b", "d", &[2])]));
+        assert!(fragments_well_formed(&cmp, &[f("a", "B", &[1]), f("B", "d", &[2])]));
+        assert!(fragments_well_formed(&cmp, &[]));
+    }
+
+    #[test]
+    fn salvage_rebuilds_the_spans_a_byte_order_list_was_cut_from() {
+        // The accepted-and-misread shape.
+        let cmp = crate::comparator::comparator_by_name("case_insensitive").unwrap();
+        let spans = [span(b"a", b"c", 1), span(b"B", b"d", 2)];
+        let (_, list) = old_flush(&spans);
+        assert_eq!(
+            list,
+            vec![f("B", "a", &[2]), f("a", "c", &[2, 1]), f("c", "d", &[2])]
+        );
+        let rebuilt = salvage_byte_order_fragments(&cmp, &list).unwrap();
+        assert_eq!(
+            rebuilt,
+            vec![f("a", "B", &[1]), f("B", "c", &[2, 1]), f("c", "d", &[2])]
+        );
+        // `Aa` sits in `[a, B)`: only the first span covers it.
+        assert_eq!(covering_seq_in(&cmp, &rebuilt, b"Aa", u64::MAX), Some(1));
+
+        // The unsorted shape: two `int64` spans on either side of zero.
+        let cmp = crate::comparator::comparator_by_name("int64").unwrap();
+        let i = |n: i64| n.to_be_bytes();
+        let spans = [span(&i(1), &i(300), 8), span(&i(-300), &i(-1), 9)];
+        let (_, list) = old_flush(&spans);
+        assert!(!fragments_well_formed(&cmp, &list));
+        assert_eq!(
+            salvage_byte_order_fragments(&cmp, &list).unwrap(),
+            fragment_spans(&cmp, &spans, None, None)
+        );
+    }
+
+    #[test]
+    fn salvage_refuses_what_no_flush_wrote() {
+        let cmp = crate::comparator::comparator_by_name("case_insensitive").unwrap();
+        // One sequence, two runs that do not abut: not one span.
+        let e = salvage_byte_order_fragments(&cmp, &[f("B", "C", &[7]), f("a", "b", &[7])])
+            .unwrap_err();
+        assert_eq!(e.kind(), "corruption");
+        assert!(e.to_string().contains("two separate intervals"), "{e}");
+        // A span `delete_range` would have refused under the comparator.
+        let e = salvage_byte_order_fragments(&cmp, &[f("B", "a", &[7])]).unwrap_err();
+        assert_eq!(e.kind(), "corruption");
+        assert!(e.to_string().contains("empty under the table's comparator"), "{e}");
+    }
+
+    /// The property the reader's rule rests on, over random span sets and
+    /// three orders that are not byte order: the byte-order list of the spans
+    /// an old flush kept is either well formed under the comparator — and is
+    /// then exactly the comparator's own list — or it is not, and the salvage
+    /// rebuilds exactly that list from it.
+    #[test]
+    fn a_byte_order_list_is_the_comparators_list_or_rebuilds_into_it() {
+        use crate::comparator::{comparator_by_name, FnComparator};
+        let ints: Vec<Vec<u8>> = [i64::MIN, -300, -2, -1, 0, 1, 2, 300, i64::MAX]
+            .iter()
+            .map(|n| n.to_be_bytes().to_vec())
+            .collect();
+        let words: Vec<Vec<u8>> = ["A", "a", "Aa", "Ab", "B", "b", "C", "c", "D", "d", "Z", "z"]
+            .iter()
+            .map(|k| k.as_bytes().to_vec())
+            .collect();
+        let counted: Vec<Vec<u8>> = ["k1", "k2", "k8", "k9", "k10", "k11", "k12", "k100"]
+            .iter()
+            .map(|k| k.as_bytes().to_vec())
+            .collect();
+        let shortlex: ComparatorRef = Arc::new(FnComparator::new("shortlex", |a, b| {
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+        }));
+        let orders = [
+            (comparator_by_name("int64").unwrap(), ints),
+            (comparator_by_name("case_insensitive").unwrap(), words),
+            (shortlex, counted),
+        ];
+        let mut rng = 0x5eed_1234_abcd_ef01u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut same, mut rebuilt) = (0, 0);
+        for (cmp, keys) in &orders {
+            for _round in 0..400 {
+                let mut spans = Vec::new();
+                for i in 0..1 + next() % 5 {
+                    let a = &keys[(next() % keys.len() as u64) as usize];
+                    let b = &keys[(next() % keys.len() as u64) as usize];
+                    // What `delete_range` admits: `start < end` in the order.
+                    match cmp.compare(a, b) {
+                        std::cmp::Ordering::Less => spans.push(span(a, b, 1 + i)),
+                        std::cmp::Ordering::Greater => spans.push(span(b, a, 1 + i)),
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                let (kept, list) = old_flush(&spans);
+                let want = fragment_spans(cmp, &kept, None, None);
+                if fragments_well_formed(cmp, &list) {
+                    assert_eq!(list, want, "{}: well formed and different", cmp.name());
+                    same += 1;
+                } else {
+                    assert_eq!(
+                        salvage_byte_order_fragments(cmp, &list).unwrap(),
+                        want,
+                        "{}: {spans:?}",
+                        cmp.name()
+                    );
+                    rebuilt += 1;
+                }
+            }
+        }
+        assert!(same > 100 && rebuilt > 100, "{same} well formed, {rebuilt} rebuilt");
     }
 
     /// Brute-force oracle: every key of a small space, against every span the

@@ -1077,8 +1077,10 @@ into epoch 1 and swapped into place, refused, or opened read-only through
    The sequence mode is settled here as well (`managed::check_open`): the
    catalog's `CAP_MANAGED_MODE` must equal `Options::managed_mode`, except
    that an empty database opened read-write with the option becomes managed.
-2. Per CF: open every SST listed (levels rebuilt, level ≥1 sorted by min key),
-   then replay every WAL generation found on disk (`existing_wal_gens` scans
+2. Per CF: build a handle for every SST listed (levels rebuilt, level ≥1
+   sorted by min key; a table's reader is opened on first use, through the
+   bounded table cache), then replay every WAL generation found on disk
+   (`existing_wal_gens` scans
    `wal-<gen>.log` stripe-0 names; `Wal::replay` reads all stripes of each
    generation). Replay is order-independent across stripes because sequence
    numbers define visibility; each frame (= one committed batch) applies
@@ -1089,6 +1091,19 @@ into epoch 1 and swapped into place, refused, or opened read-only through
    comparator and hands the store the id → comparator registry, because a
    replayed range delete is ordered as its family orders it the moment it is
    inserted.
+   One kind of table **is** opened at load: in a unified database, a table
+   with range fragments in a family whose comparator is not byte order. The
+   unified flush of ondaDB 0.9.0 to 0.20.x cut such a family's fragments in
+   byte order and summarized them in byte order for the catalog. The reader
+   rebuilds the fragment list (`docs/formats.md` § Aux block and the
+   range-fragment section, `range_tombstone::salvage_byte_order_fragments`),
+   but the read path decides from the catalog's range summary whether a table
+   is asked at all, and a byte-order summary can exclude most of the keys the
+   fragments cover. So `ColumnFamily::load` opens these tables, and where the
+   reader reports a rebuilt list it replaces the handle's summary with one
+   derived from that list, in memory. Nothing is written; one line on stderr
+   per process names the family and asks for a compaction of it, which
+   rewrites the table.
 3. `observe_seq` bumps `next_seq`/`visible` past the highest replayed seq.
    A managed database (`managed::finish_open`) also observes the catalog's
    `last_managed_commit` (the last commit that was durable when the catalog

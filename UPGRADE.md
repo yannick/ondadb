@@ -220,6 +220,62 @@ on every cell of the `yolodb-format` cross-engine harness, handoffs included:
 - prepared transactions resolve across engines: either can commit or abort a
   prepare the other wrote.
 
+## Range deletes in the unified layout (after 0.20.1)
+
+Read this if you open databases with `Options::unified_memtable`, have a
+column family whose comparator is not byte order (`reverse`, `int64`,
+`case_insensitive`, or one you registered), and call `delete_range` on it.
+Nobody else is affected: not the per-family layout, and not families ordered
+like bytes (`memcmp`, `lexicographic`, `uint64`).
+
+Releases 0.9.0 to 0.20.1 read such a range delete in byte order. Depending on
+the comparator and the bounds, the delete was acknowledged and did nothing, or
+it deleted the keys byte order puts between its bounds, which leaves keys
+inside the range readable and deletes keys **outside** it. `CHANGELOG.md` has
+the cases. The release after 0.20.1 reads every range delete in the family's
+order. What you see when you upgrade depends on where the delete was when the
+old version last touched it:
+
+1. **Flushed and dropped: gone, issue it again.** A range delete that is an
+   empty interval in byte order (every one on a `reverse` family, an `int64`
+   one across zero) was dropped at the first flush of the shared memtable.
+   The call returned `Ok`, the keys are still there, and nothing on disk
+   records the delete. No release can recover it. If you know which ranges
+   you deleted, delete them again after upgrading.
+2. **Still in the WAL: applied at the next open.** If the database was not
+   closed cleanly (a clean close flushes), its unified WAL can still hold
+   range deletes the old version ignored or misapplied. The new version
+   replays them correctly: keys in the range that were written before the
+   delete are gone from then on, although the old version returned them
+   until it stopped, and keys the old version wrongly hid come back. That is
+   what the delete asked for, but it changes what reads return across the
+   upgrade. The same happens when a 0.9 directory with such a WAL is
+   upgraded.
+3. **Flushed into a table: read correctly again.** When two or more range
+   deletes of one family shared a memtable, the old flush wrote them into the
+   family's table cut at byte-order boundaries. Depending on the comparator,
+   every read of the family then failed with `Corruption: sst: range fragments
+   are unsorted, overlapping or empty`, or the table was accepted and some
+   keys read as deleted that were not. From this release on such a table is
+   read as the deletes meant, without rewriting it; the first time a process
+   loads one it prints one line on stderr. Run `DB::compact` on the family to
+   rewrite its tables in the family's order.
+
+Three limits:
+
+- Keys the old version wrongly deleted are back only if their versions are
+  still on disk. A compaction by the old version may have dropped them.
+- A table of the second kind that the old version already compacted cannot
+  be told from a correct one any more.
+- A **0.9 directory** holding such a table is refused by the format upgrade
+  with `Corruption`. Upgrade it with 0.20.1, then open it with this release.
+
+Nothing on disk changes format. An older release reads every table this
+release writes and keeps refusing or misreading the ones it wrote itself; going
+back to it brings the bug back for new range deletes. wavesdb does not read
+the old tables either: it refuses both kinds as corrupt until it is taught the
+same rule (`docs/formats.md` § Aux block and the range-fragment section).
+
 ## Fixes in 0.20.1
 
 - **A deleted key could come back.** With more than one flush worker (the

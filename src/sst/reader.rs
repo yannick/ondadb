@@ -72,6 +72,9 @@ pub struct Reader {
     /// table's fragment list is orders of magnitude smaller than its point
     /// stream.
     fragments: Arc<[crate::range_tombstone::Fragment]>,
+    /// Whether `fragments` was rebuilt at open from a list cut in byte order
+    /// (see [`range_fragments_salvaged`](Self::range_fragments_salvaged)).
+    fragments_salvaged: bool,
 
     /// Background-IO admission, or `None` when unlimited. Charged on the paths
     /// that actually issue device IO — a cache hit and an already-faulted mmap
@@ -327,6 +330,7 @@ impl Reader {
             profile,
             aux_handle: None,
             fragments: Arc::from([]),
+            fragments_salvaged: false,
             vlog_verified: OnceLock::new(),
             vlog_cache_limit,
             pinned_klog: OnceLock::new(),
@@ -372,22 +376,41 @@ impl Reader {
             // binary does not implement must fail the open, not surface later
             // as a silently missing range delete.
             let (payload, _) = read_block_at(&*f, handle.offset, handle.length, profile)?;
+            let mut fragments = Vec::new();
             for (tag, section) in decode_aux_sections(&payload)? {
                 if tag == crate::sst::AUX_SECTION_RANGE {
-                    r.fragments = crate::range_tombstone::decode_fragments(section)?.into();
+                    fragments = crate::range_tombstone::decode_fragments(section)?;
                 }
             }
-            // Fragments are written sorted and disjoint; the read path's
-            // binary search and its monotonic cursor both depend on it, so a
-            // file that claims otherwise is corrupt.
-            if r.fragments.windows(2).any(|w| {
-                r.cmp.compare(&w[0].end, &w[1].start).is_gt()
-                    || r.cmp.compare(&w[1].start, &w[1].end).is_ge()
-            }) {
-                return Err(OndaError::Corruption(
-                    "sst: range fragments are unsorted, overlapping or empty".into(),
-                ));
+            // Fragments are written sorted, disjoint and non-empty under the
+            // table's comparator; the read path's binary search and its
+            // monotonic cursor both depend on it, so a file that claims
+            // otherwise is corrupt.
+            if !crate::range_tombstone::fragments_well_formed(&r.cmp, &fragments) {
+                // With one exception, which is not corruption but the output
+                // of a released writer: the unified flush of ondaDB up to
+                // 0.20.x cut a family's fragments in byte order. A list that
+                // is well formed in byte order, in a table of our own format
+                // whose family is not ordered by bytes, is that writer's, and
+                // the spans it was cut from can be recovered exactly
+                // (`salvage_byte_order_fragments`). In memory only: the file
+                // stays as it is until a compaction rewrites it. Never for a
+                // byte-ordered family, where failing the check and passing it
+                // are the same test, and never for another engine's table.
+                let byte_order = crate::comparator::default_comparator();
+                if profile != FormatProfile::Epoch1
+                    || r.bytewise
+                    || !crate::range_tombstone::fragments_well_formed(&byte_order, &fragments)
+                {
+                    return Err(OndaError::Corruption(
+                        "sst: range fragments are unsorted, overlapping or empty".into(),
+                    ));
+                }
+                fragments =
+                    crate::range_tombstone::salvage_byte_order_fragments(&r.cmp, &fragments)?;
+                r.fragments_salvaged = true;
             }
+            r.fragments = fragments.into();
         }
         // An epoch-1 table declares its range fragments in its capability word,
         // in both directions: fragments without the bit, or the bit without
@@ -617,6 +640,20 @@ impl Reader {
 
     pub(crate) fn range_fragment_snapshot(&self) -> Arc<[crate::range_tombstone::Fragment]> {
         self.fragments.clone()
+    }
+
+    /// Whether [`range_fragments`](Self::range_fragments) is not the list the
+    /// file stores but the one rebuilt from it at open.
+    ///
+    /// True only for a table the unified flush of ondaDB 0.9.0 to 0.20.x wrote
+    /// for a family whose comparator is not byte order: that flush cut the
+    /// fragments in byte order. Every reader of this table — point reads,
+    /// scans, compaction, excise — sees the rebuilt list, so the next rewrite
+    /// of the table is canonical; the catalog's range summary of such a table
+    /// was derived from the stored list and is corrected where the table is
+    /// loaded (`ColumnFamily::load`).
+    pub fn range_fragments_salvaged(&self) -> bool {
+        self.fragments_salvaged
     }
 
     /// Newest sequence at or below `read_seq` of a fragment covering `key`.

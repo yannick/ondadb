@@ -63,6 +63,59 @@ pub enum FilterDecision {
 /// Versions newer than the oldest live snapshot are never filtered.
 pub type CompactionFilterFn = Arc<dyn Fn(&[u8], &[u8]) -> FilterDecision + Send + Sync>;
 
+/// Correct the catalog's range summary of a table whose fragments the unified
+/// flush of ondaDB 0.9.0 to 0.20.x cut in byte order
+/// ([`Reader::range_fragments_salvaged`]).
+///
+/// That flush derived the summary from the list it wrote: `range_min_key` is
+/// the least `start` *in byte order* and `range_max_key` the greatest `end`.
+/// The read path trusts both without opening the table — an L0 table is
+/// consulted only if its span contains the key, a deeper one's gap is owned up
+/// to `range_max_key`, compaction and excise size their jobs by the span — so
+/// a reader that rebuilt the fragments would still never be asked about the
+/// keys the summary leaves out (`int64`: `[1, 300)` and `[-300, -1)` summarize
+/// as "from 1 to -1", which holds no key at all).
+///
+/// The only way to tell such a table from the catalog alone would be the
+/// summary itself, and a wrong one can look sound, so the table is opened
+/// here. Only where one can exist: a database in the unified layout, a family
+/// not ordered by bytes, a table with fragments. Everything else keeps the
+/// lazy open `load` is built around.
+///
+/// In memory only. The handle's summary is what later catalog writes carry,
+/// so the corrected one becomes durable with the next snapshot of the catalog
+/// or when a compaction replaces the table; nothing is written here.
+///
+/// A table that does not open keeps its catalog summary: the open's error is
+/// the read's to report, as it is for any table.
+fn salvaged_range_summary(ctx: &CfCtx, family: &str, cmp: &ComparatorRef, handle: &mut SstHandle) {
+    if ctx.unified.is_none()
+        || ctx.format != crate::format::FormatProfile::Epoch1
+        || cmp.is_bytewise()
+        || !handle.meta.has_ranges()
+    {
+        return;
+    }
+    let Ok(reader) = handle.reader() else {
+        return;
+    };
+    if !reader.range_fragments_salvaged() {
+        return;
+    }
+    crate::parts::adopt_range_summary(&reader, &mut handle.meta);
+    // Once per process, like the 0.9 notice: the operator has one thing to
+    // do, and it is the same for every such table.
+    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !NOTED.swap(true, Ordering::Relaxed) {
+        crate::util::log_warn(&format!(
+            "column family {family:?}: table {} holds range tombstones an ondaDB release up to \
+             0.20.x wrote in byte order; they are read in the family's order now. Compact the \
+             family (`DB::compact`) to rewrite such tables (CHANGELOG, UPGRADE.md)",
+            handle.meta.id
+        ));
+    }
+}
+
 /// A finished SSTable plus its open reader.
 #[derive(Debug)]
 pub struct SstHandle {
@@ -1073,11 +1126,13 @@ impl ColumnFamily {
                 format: ctx.format,
                 catalog_caps: s.table_caps,
             };
-            levels[s.level as usize].push(Arc::new(SstHandle {
+            let mut handle = SstHandle {
                 meta: s.clone(),
                 tref,
                 cache: Arc::clone(&ctx.tables),
-            }));
+            };
+            salvaged_range_summary(&ctx, &name, &cmp, &mut handle);
+            levels[s.level as usize].push(Arc::new(handle));
         }
         for lvl in levels.iter_mut().skip(1) {
             lvl.sort_by(|a, b| cmp.compare(&a.meta.min_key, &b.meta.min_key));

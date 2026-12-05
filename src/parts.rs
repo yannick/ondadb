@@ -54,7 +54,7 @@ use crate::manifest::{manifest_path, CfManifest, Manifest, SstMeta, WalLayout};
 /// a fragment sequence above this database's visible watermark is foreign
 /// lineage exactly as a point's is, and `Reader::max_seq` is the point
 /// maximum only — `SstMeta::top_seq` is the one that covers both.
-fn adopt_range_summary(reader: &crate::sst::Reader, meta: &mut SstMeta) {
+pub(crate) fn adopt_range_summary(reader: &crate::sst::Reader, meta: &mut SstMeta) {
     let range = crate::range_tombstone::summarize(reader.range_fragments());
     meta.range_count = range.count;
     meta.range_min_seq = range.min_seq;
