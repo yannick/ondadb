@@ -3016,7 +3016,6 @@ impl ColumnFamily {
                     &self.cmp,
                     lower,
                     upper,
-                    None,
                 );
             }
         }
@@ -3025,6 +3024,7 @@ impl ColumnFamily {
                 u.add_range_sources(
                     &mut mask,
                     self.id,
+                    &self.cmp,
                     lower,
                     upper,
                     &self.ctx.range_fragment_registry,
@@ -3040,7 +3040,6 @@ impl ColumnFamily {
                     &self.cmp,
                     lower,
                     upper,
-                    None,
                 );
             }
         }
@@ -3054,7 +3053,6 @@ impl ColumnFamily {
                     &self.cmp,
                     lower,
                     upper,
-                    None,
                 );
             }
         }

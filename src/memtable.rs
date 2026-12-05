@@ -329,13 +329,38 @@ pub(crate) fn flag_bits_for_kind(kind: u64, ttl: i64) -> u8 {
 impl Memtable {
     /// Create an empty memtable ordering user keys with `cmp`.
     pub fn new(cmp: ComparatorRef) -> Arc<Memtable> {
+        let ranges = crate::range_tombstone::RangeTombstoneSet::new(cmp.clone());
+        Self::with_ranges(cmp, ranges)
+    }
+
+    /// Create the shared memtable of the unified layout: every key and every
+    /// range bound carries its family's 8-byte id ahead of the user key.
+    ///
+    /// Point entries are ordered by their bytes, as they always were — a point
+    /// is found by exact lookup and a family's slice is re-sorted before it is
+    /// iterated or flushed, so the 8-byte prefix shortcut stays valid here
+    /// (invariant 7). Range tombstones are not: an interval means something
+    /// only in the order it was drawn in, so the range set orders each
+    /// family's spans by that family's comparator, looked up in `families`.
+    pub(crate) fn unified(
+        families: Arc<crate::range_tombstone::FamilyComparators>,
+    ) -> Arc<Memtable> {
+        Self::with_ranges(
+            crate::comparator::default_comparator(),
+            crate::range_tombstone::RangeTombstoneSet::prefixed(families),
+        )
+    }
+
+    fn with_ranges(
+        cmp: ComparatorRef,
+        ranges: crate::range_tombstone::RangeTombstoneSet,
+    ) -> Arc<Memtable> {
         #[cfg(not(feature = "arena-memtable"))]
         let shards = (0..NUM_SHARDS).map(|_| SkipMap::new()).collect();
         #[cfg(feature = "arena-memtable")]
         let shards = (0..NUM_SHARDS)
             .map(|_| ArenaShard::new(cmp.clone()))
             .collect();
-        let cmp_for_ranges = cmp.clone();
         Arc::new(Memtable {
             shards,
             cmp,
@@ -343,7 +368,7 @@ impl Memtable {
             num_entries: AtomicI64::new(0),
             max_seq: AtomicU64::new(0),
             filter: std::sync::OnceLock::new(),
-            ranges: crate::range_tombstone::RangeTombstoneSet::new(cmp_for_ranges),
+            ranges,
         })
     }
 
@@ -354,6 +379,9 @@ impl Memtable {
     }
 
     /// Record a range delete of `[start, end)` at `seq`.
+    ///
+    /// In a [`unified`](Self::unified) memtable both bounds carry the family's
+    /// 8-byte id, as its point keys do; the interval is the family's own.
     ///
     /// Deliberately not routed through `after_insert`: a span is not an entry,
     /// it does not enlarge the point stream, and counting it toward

@@ -1851,6 +1851,11 @@ impl DbInner {
     /// catalog mutation exactly as a level-set swap is, so it demands the same
     /// token (see [`Publish`]).
     pub(crate) fn register_cf(&self, cf: &Arc<ColumnFamily>, _p: &Publish) {
+        // Ahead of the handle: the shared memtable orders this family's range
+        // tombstones by its comparator from the first one on.
+        if let Some(u) = &self.unified {
+            u.register_family(cf.id(), cf.comparator().clone());
+        }
         self.cfs.write().insert(cf.name().to_string(), cf.clone());
         // Same name => same stable id, so this also replaces a cleared family's
         // routing entry.
@@ -1906,6 +1911,9 @@ impl DbInner {
         let cf = self.cfs.write().remove(name);
         if let Some(cf) = &cf {
             self.cf_by_id.write().remove(&cf.id());
+            if let Some(u) = &self.unified {
+                u.forget_family(cf.id());
+            }
         }
         cf
     }
@@ -2410,8 +2418,7 @@ fn build_db_inner(
         &poison,
         &wal_syncs,
         format,
-        manifest.caps,
-        manifest.wal_floor,
+        manifest,
     )?;
     // Built once and shared: `None` unless background IO is limited, so the
     // default configuration costs one nil check at each charge point.
@@ -2680,8 +2687,7 @@ fn open_unified_store(
     poison: &Arc<crate::util::Poison>,
     wal_syncs: &Arc<AtomicU64>,
     format: crate::format::FormatProfile,
-    caps: u64,
-    wal_floor: u64,
+    manifest: &Manifest,
 ) -> Result<(
     Option<Arc<crate::unified::UnifiedStore>>,
     u64,
@@ -2689,6 +2695,19 @@ fn open_unified_store(
 )> {
     if !opts.unified_memtable {
         return Ok((None, 0, crate::prepared::RecoveredPrepares::default()));
+    }
+    // Every catalogued family's comparator, by the id its WAL keys carry. The
+    // store replays the WAL as it opens, ahead of `recover_column_families`,
+    // and a replayed range delete is an interval of its family's order: the
+    // comparators have to be there first. `preflight_catalog_names` already
+    // resolved each of these names.
+    let families = crate::range_tombstone::FamilyComparators::default();
+    for persisted in &manifest.cfs {
+        let config = ColumnFamilyConfig::decode(&persisted.config)?;
+        families.set(
+            persisted.effective_unified_id(),
+            comparator_for(opts, &persisted.name, &config.comparator_name)?,
+        );
     }
     let (store, max_seq, recovered) = crate::unified::UnifiedStore::open(
         dir,
@@ -2699,8 +2718,9 @@ fn open_unified_store(
         poison.clone(),
         wal_syncs.clone(),
         format,
-        caps,
-        wal_floor,
+        manifest.caps,
+        manifest.wal_floor,
+        Arc::new(families),
     )?;
     Ok((Some(store), max_seq, recovered))
 }

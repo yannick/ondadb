@@ -23,12 +23,13 @@
 //! Fragmentation happens at flush/compaction and once per range-set generation
 //! on the first iterator read. Writes invalidate the cache without rebuilding it.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::comparator::ComparatorRef;
+use crate::comparator::{Comparator, ComparatorRef};
 use crate::encoding::{append_uvarint, uvarint};
 use crate::error::{OndaError, Result};
 
@@ -140,8 +141,16 @@ impl std::fmt::Debug for FragmentIter {
 
 /// Spans ordered by `start`, plus the running maximum of `end` that bounds a
 /// backward scan.
-#[derive(Default)]
 struct SetInner {
+    /// The order of this set's keys: a family's comparator, or — in a unified
+    /// memtable — a [`PrefixedOrder`] over the families in `bound`. Under the
+    /// lock because the unified form is replaced when a family is bound; it
+    /// only ever grows, so it agrees with every earlier one on the keys those
+    /// could compare.
+    cmp: ComparatorRef,
+    /// Unified sets only: the families `cmp` knows, sorted by prefix. Exactly
+    /// the prefixes this set holds a span under.
+    bound: Vec<([u8; 8], ComparatorRef)>,
     spans: Vec<Span>,
     cache: Option<Arc<[Fragment]>>,
     resident: Option<Arc<()>>,
@@ -157,6 +166,93 @@ struct SetInner {
     prefix_max_end: Vec<Vec<u8>>,
 }
 
+impl SetInner {
+    fn new(cmp: ComparatorRef) -> SetInner {
+        SetInner {
+            cmp,
+            bound: Vec::new(),
+            spans: Vec::new(),
+            cache: None,
+            resident: None,
+            retired: false,
+            builds: 0,
+            prefix_max_end: Vec::new(),
+        }
+    }
+}
+
+/// The comparator of every column family sharing a unified memtable, by the
+/// family's durable id — the 8-byte prefix its keys carry there.
+///
+/// Seeded from the catalog before the unified WAL is replayed (replay runs
+/// ahead of `ColumnFamily::load`, and a replayed span has to be ordered as its
+/// family orders it), then kept in step with `DbInner::cf_by_id`. A family's
+/// comparator is fixed for its life, so an entry never changes while the
+/// family exists.
+///
+/// A leaf lock: taken with a range set's lock held (binding a family, below)
+/// and with nothing else acquired under it.
+#[derive(Debug, Default)]
+pub(crate) struct FamilyComparators {
+    by_id: RwLock<HashMap<u64, ComparatorRef>>,
+}
+
+impl FamilyComparators {
+    pub(crate) fn set(&self, id: u64, cmp: ComparatorRef) {
+        self.by_id.write().insert(id, cmp);
+    }
+
+    pub(crate) fn remove(&self, id: u64) {
+        self.by_id.write().remove(&id);
+    }
+
+    fn get(&self, id: u64) -> Option<ComparatorRef> {
+        self.by_id.read().get(&id).cloned()
+    }
+}
+
+/// The order of a unified memtable's range tombstones: the 8-byte family id
+/// by its bytes, then the user key under **that family's** comparator.
+///
+/// The memtable's point entries are ordered by their bytes alone, which is
+/// enough for them: a point is found by exact lookup and each family's slice
+/// is re-sorted before it is iterated or flushed. A range tombstone is an
+/// interval, and an interval only means something in the order it was drawn
+/// in — `[k7, k4)` of a `reverse` family is empty in byte order.
+///
+/// Immutable. A set binds a family the first time a span of it arrives and
+/// swaps in a larger order; nothing is ever rebound or removed, so the order
+/// of the keys a set already holds cannot change under it, whatever happens to
+/// the family afterwards.
+#[derive(Debug)]
+struct PrefixedOrder {
+    /// Sorted by prefix.
+    families: Vec<([u8; 8], ComparatorRef)>,
+}
+
+impl Comparator for PrefixedOrder {
+    fn compare(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        match (a.split_first_chunk::<8>(), b.split_first_chunk::<8>()) {
+            (Some((pa, ta)), Some((pb, tb))) => pa.cmp(pb).then_with(|| {
+                match self.families.binary_search_by(|(p, _)| p.cmp(pa)) {
+                    Ok(i) => self.families[i].1.compare(ta, tb),
+                    // A prefix no span of this set carries: two probe keys,
+                    // never a stored bound. Any total order does.
+                    Err(_) => ta.cmp(tb),
+                }
+            }),
+            // Shorter than a family id, which no writer produces. Byte order
+            // keeps the whole a total order: such a key never ties with a
+            // prefixed one.
+            _ => a.cmp(b),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "unified-ranges"
+    }
+}
+
 /// The set of range tombstones a memtable holds beside its point shards.
 ///
 /// **Never sharded by start key.** A lookup for `k` must find *every* covering
@@ -164,8 +260,16 @@ struct SetInner {
 /// given key. The set is small (one entry per `delete_range` call, not per
 /// deleted key), so an ordered vector under one lock is both simpler and
 /// faster than a concurrent structure here.
+///
+/// Two forms. A family's own memtable (and a transaction overlay) holds user
+/// keys under that family's comparator. The unified memtable holds every
+/// family's spans, each bound prefixed with its family's 8-byte id, under a
+/// [`PrefixedOrder`]: one family's spans are one contiguous run, ordered as
+/// that family orders them.
 pub struct RangeTombstoneSet {
-    cmp: ComparatorRef,
+    /// `Some` for a unified memtable's set: where a family's comparator is
+    /// looked up, once, when its first span arrives.
+    families: Option<Arc<FamilyComparators>>,
     inner: RwLock<SetInner>,
     /// Span count, readable without taking the lock.
     ///
@@ -188,8 +292,23 @@ impl std::fmt::Debug for RangeTombstoneSet {
 impl RangeTombstoneSet {
     pub(crate) fn new(cmp: ComparatorRef) -> RangeTombstoneSet {
         RangeTombstoneSet {
-            cmp,
-            inner: RwLock::new(SetInner::default()),
+            families: None,
+            inner: RwLock::new(SetInner::new(cmp)),
+            len: AtomicUsize::new(0),
+            hits: AtomicUsize::new(0),
+            registry: OnceLock::new(),
+        }
+    }
+
+    /// The set of a unified memtable: every bound it is handed carries its
+    /// family's 8-byte id, and each family's spans are ordered by `families`'
+    /// comparator for that id.
+    pub(crate) fn prefixed(families: Arc<FamilyComparators>) -> RangeTombstoneSet {
+        RangeTombstoneSet {
+            families: Some(families),
+            inner: RwLock::new(SetInner::new(Arc::new(PrefixedOrder {
+                families: Vec::new(),
+            }))),
             len: AtomicUsize::new(0),
             hits: AtomicUsize::new(0),
             registry: OnceLock::new(),
@@ -208,14 +327,49 @@ impl RangeTombstoneSet {
         self.len.load(Ordering::Relaxed)
     }
 
+    /// Unified sets: give the family each of `keys` belongs to its place in
+    /// the order, before the first span of it is stored.
+    ///
+    /// The comparator is read from the registry once and kept for the life of
+    /// the set. An id no family owns — a span replayed from the WAL of a
+    /// family since dropped — is ordered by its bytes: nothing reads it, the
+    /// flush discards it, and the id stays unavailable to a new family for as
+    /// long as this set holds it ([`holds_prefix`](Self::holds_prefix)).
+    fn bind(&self, g: &mut SetInner, keys: [&[u8]; 2]) {
+        let Some(families) = &self.families else {
+            return;
+        };
+        let mut grew = false;
+        for key in keys {
+            let Some((prefix, _)) = key.split_first_chunk::<8>() else {
+                continue;
+            };
+            if let Err(at) = g.bound.binary_search_by(|(p, _)| p.cmp(prefix)) {
+                let cmp = families
+                    .get(u64::from_be_bytes(*prefix))
+                    .unwrap_or_else(crate::comparator::default_comparator);
+                g.bound.insert(at, (*prefix, cmp));
+                grew = true;
+            }
+        }
+        if grew {
+            g.cmp = Arc::new(PrefixedOrder {
+                families: g.bound.clone(),
+            });
+        }
+    }
+
     /// Insert `[start, end)` at `seq`.
     pub(crate) fn add(&self, start: &[u8], end: &[u8], seq: u64) {
         let mut g = self.inner.write();
+        let g = &mut *g;
         g.cache = None;
         g.resident = None;
+        self.bind(g, [start, end]);
+        let cmp = &g.cmp;
         let at = g
             .spans
-            .partition_point(|s| self.cmp.compare(&s.start, start).is_le());
+            .partition_point(|s| cmp.compare(&s.start, start).is_le());
         g.spans.insert(
             at,
             Span {
@@ -233,13 +387,12 @@ impl RangeTombstoneSet {
         for i in at..g.spans.len() {
             let end = &g.spans[i].end;
             running = match running {
-                Some(m) if self.cmp.compare(&m, end).is_ge() => Some(m),
+                Some(m) if cmp.compare(&m, end).is_ge() => Some(m),
                 _ => Some(end.clone()),
             };
             g.prefix_max_end
                 .push(running.clone().expect("set above on every arm"));
         }
-        drop(g);
         self.len.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -250,24 +403,42 @@ impl RangeTombstoneSet {
             return None;
         }
         let g = self.inner.read();
+        let cmp = &g.cmp;
         // Spans with `start <= key`; anything above cannot start at or before
         // the key and so cannot cover it.
         let mut i = g
             .spans
-            .partition_point(|s| self.cmp.compare(&s.start, key).is_le());
+            .partition_point(|s| cmp.compare(&s.start, key).is_le());
         let mut best: Option<u64> = None;
         while i > 0 {
             i -= 1;
-            if self.cmp.compare(&g.prefix_max_end[i], key).is_le() {
+            if cmp.compare(&g.prefix_max_end[i], key).is_le() {
                 // No span at or below `i` reaches past `key`.
                 break;
             }
             let s = &g.spans[i];
-            if s.seq <= read_seq && self.cmp.compare(&s.end, key).is_gt() {
+            if s.seq <= read_seq && cmp.compare(&s.end, key).is_gt() {
                 best = Some(best.map_or(s.seq, |b: u64| b.max(s.seq)));
             }
         }
         best
+    }
+
+    /// Whether any span of this set has a bound starting with `prefix` — in a
+    /// unified memtable, whether the family with that id still has a span
+    /// here.
+    ///
+    /// Read off the spans themselves, not their fragments: a span of a family
+    /// that was already gone when it arrived is ordered by its bytes and may
+    /// fragment to nothing, yet it still occupies the id.
+    pub(crate) fn holds_prefix(&self, prefix: &[u8; 8]) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let g = self.inner.read();
+        g.spans
+            .iter()
+            .any(|s| s.start.starts_with(prefix) || s.end.starts_with(prefix))
     }
 
     /// Fragment the set over `[lower, upper)`, `None` meaning unbounded.
@@ -285,7 +456,7 @@ impl RangeTombstoneSet {
         }
         let g = self.inner.read();
         FragmentIter {
-            inner: fragment_spans(&self.cmp, &g.spans, lower, upper).into_iter(),
+            inner: fragment_spans(&g.cmp, &g.spans, lower, upper).into_iter(),
         }
     }
 
@@ -318,7 +489,7 @@ impl RangeTombstoneSet {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return snapshot.clone();
         }
-        let snapshot: Arc<[Fragment]> = fragment_spans(&self.cmp, &g.spans, None, None).into();
+        let snapshot: Arc<[Fragment]> = fragment_spans(&g.cmp, &g.spans, None, None).into();
         g.builds += 1;
         g.resident = (!g.retired).then(|| Arc::new(()));
         self.registry.get_or_init(Default::default).register(
@@ -659,15 +830,19 @@ struct FragCursor {
     frags: Arc<[Fragment]>,
     idx: usize,
     window: std::ops::Range<usize>,
+    /// `Some` for a unified memtable's fragments: the family id each bound in
+    /// the window carries ahead of its user key.
     prefix: Option<[u8; 8]>,
 }
 
 impl FragCursor {
+    /// Order a stored bound against a user key, under the family's comparator.
     fn compare(&self, cmp: &ComparatorRef, bound: &[u8], key: &[u8]) -> std::cmp::Ordering {
         match self.prefix {
-            Some(prefix) => bound[..8]
-                .cmp(&prefix)
-                .then_with(|| cmp.compare(&bound[8..], key)),
+            Some(prefix) => match bound.split_first_chunk::<8>() {
+                Some((head, tail)) => head.cmp(&prefix).then_with(|| cmp.compare(tail, key)),
+                None => bound.cmp(&prefix[..]),
+            },
             None => cmp.compare(bound, key),
         }
     }
@@ -721,19 +896,17 @@ impl RangeMask {
             &crate::comparator::default_comparator(),
             None,
             None,
-            None,
         );
     }
 
-    /// Select a window without copying fragments. Unified sources retain their
-    /// prefixed storage; comparison translates only the endpoints being visited.
+    /// Select a window without copying fragments: those of `frags` reaching
+    /// into `[lower, upper)`, `None` meaning unbounded.
     pub(crate) fn push_snapshot(
         &mut self,
         frags: Arc<[Fragment]>,
         cmp: &ComparatorRef,
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
-        prefix: Option<[u8; 8]>,
     ) {
         let start = lower.map_or(0, |k| {
             frags.partition_point(|f| cmp.compare(&f.end, k).is_le())
@@ -741,13 +914,62 @@ impl RangeMask {
         let end = upper.map_or(frags.len(), |k| {
             frags.partition_point(|f| cmp.compare(&f.start, k).is_lt())
         });
-        if start < end {
+        self.push_window(frags, start..end, None);
+    }
+
+    /// The unified form of [`push_snapshot`](Self::push_snapshot): `frags` is
+    /// a unified memtable's snapshot, every family's fragments in one list
+    /// with each bound behind its family's 8-byte id. Selects the family
+    /// `prefix`'s run, then windows it to `[lower, upper)` — user keys, under
+    /// `cmp`, that family's comparator. The fragments keep their prefixed
+    /// storage; the cursor steps over the id as it compares.
+    ///
+    /// The run is found by the id's bytes alone and the bounds are applied
+    /// inside it, never as one prefixed key against the whole list: an
+    /// unbounded side is "the edge of the family", which no key spells under
+    /// every comparator (the empty key is the least of byte order and the
+    /// greatest of `reverse`).
+    pub(crate) fn push_prefixed_snapshot(
+        &mut self,
+        frags: Arc<[Fragment]>,
+        cmp: &ComparatorRef,
+        prefix: [u8; 8],
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) {
+        // A bound shorter than an id (which no writer produces) sorts by its
+        // bytes, as `PrefixedOrder` has it, and belongs to no family.
+        fn head(k: &[u8]) -> &[u8] {
+            &k[..k.len().min(8)]
+        }
+        fn tail(k: &[u8]) -> &[u8] {
+            k.get(8..).unwrap_or_default()
+        }
+        let first = frags.partition_point(|f| head(&f.start) < &prefix[..]);
+        let run = &frags[first..];
+        let run = &run[..run.partition_point(|f| head(&f.start) == &prefix[..])];
+        let start = lower.map_or(0, |k| {
+            run.partition_point(|f| cmp.compare(tail(&f.end), k).is_le())
+        });
+        let end = upper.map_or(run.len(), |k| {
+            run.partition_point(|f| cmp.compare(tail(&f.start), k).is_lt())
+        });
+        self.push_window(frags, first + start..first + end, Some(prefix));
+    }
+
+    fn push_window(
+        &mut self,
+        frags: Arc<[Fragment]>,
+        window: std::ops::Range<usize>,
+        prefix: Option<[u8; 8]>,
+    ) {
+        if window.start < window.end {
             note_mask_source();
             crate::perf::bump(|p| p.range_sources += 1);
             self.sources.push(FragCursor {
                 frags,
-                idx: start,
-                window: start..end,
+                idx: window.start,
+                window,
                 prefix,
             });
         }
@@ -817,6 +1039,7 @@ mod tests {
     #[test]
     fn unchanged_reads_share_fragment_storage() {
         let s = set();
+        let cmp = default_comparator();
         s.add(b"a", b"m", 5);
         s.add(b"f", b"z", 10);
         let first = s.fragment_snapshot();
@@ -827,12 +1050,12 @@ mod tests {
                 "unchanged reads rebuilt fragments"
             );
             let mut a = RangeMask::default();
-            a.push_snapshot(next.clone(), &s.cmp, None, None, None);
+            a.push_snapshot(next.clone(), &cmp, None, None);
             let mut b = RangeMask::default();
-            b.push_snapshot(next, &s.cmp, None, None, None);
-            assert_eq!(a.covering_seq(&s.cmp, b"x", 10), Some(10));
-            assert_eq!(b.covering_seq(&s.cmp, b"b", 10), Some(5));
-            assert_eq!(a.covering_seq(&s.cmp, b"b", 10), Some(5));
+            b.push_snapshot(next, &cmp, None, None);
+            assert_eq!(a.covering_seq(&cmp, b"x", 10), Some(10));
+            assert_eq!(b.covering_seq(&cmp, b"b", 10), Some(5));
+            assert_eq!(a.covering_seq(&cmp, b"b", 10), Some(5));
         }
         assert_eq!(s.stats().builds, 1);
         assert_eq!(s.stats().hits, 100);
@@ -841,12 +1064,13 @@ mod tests {
     #[test]
     fn overlapping_sources_keep_independent_windows() {
         let a = set();
+        let cmp = default_comparator();
         let b = set();
         a.add(b"a", b"m", 5);
         b.add(b"f", b"z", 10);
         let mut mask = RangeMask::default();
-        mask.push_snapshot(a.fragment_snapshot(), &a.cmp, Some(b"g"), Some(b"q"), None);
-        mask.push_snapshot(b.fragment_snapshot(), &a.cmp, Some(b"g"), Some(b"q"), None);
+        mask.push_snapshot(a.fragment_snapshot(), &cmp, Some(b"g"), Some(b"q"));
+        mask.push_snapshot(b.fragment_snapshot(), &cmp, Some(b"g"), Some(b"q"));
         for (key, seq, want) in [
             (b"g", 4, None),
             (b"g", 5, Some(5)),
@@ -854,7 +1078,7 @@ mod tests {
             (b"p", 9, None),
             (b"g", 9, Some(5)),
         ] {
-            assert_eq!(mask.covering_seq(&a.cmp, key, seq), want);
+            assert_eq!(mask.covering_seq(&cmp, key, seq), want);
         }
         assert!(Arc::ptr_eq(&mask.sources[0].frags, &a.fragment_snapshot()));
         assert!(Arc::ptr_eq(&mask.sources[1].frags, &b.fragment_snapshot()));
@@ -863,6 +1087,7 @@ mod tests {
     #[test]
     fn mutation_keeps_old_snapshot_and_accounts_retention() {
         let s = set();
+        let cmp = default_comparator();
         s.add(b"a", b"z", 5);
         let old = s.fragment_snapshot();
         let bytes = s.registry.get().unwrap().stats().0;
@@ -872,11 +1097,11 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &new));
         for seq in [4, 5, 6, 9, 10, 11] {
             assert_eq!(
-                covering_seq_in(&s.cmp, &old, b"h", seq),
+                covering_seq_in(&cmp, &old, b"h", seq),
                 (seq >= 5).then_some(5)
             );
             assert_eq!(
-                covering_seq_in(&s.cmp, &new, b"h", seq),
+                covering_seq_in(&cmp, &new, b"h", seq),
                 if seq >= 10 {
                     Some(10)
                 } else {
@@ -1020,6 +1245,238 @@ mod tests {
             seqs: vec![1, 9],
         }]);
         assert!(decode_fragments(&bad).is_err());
+    }
+
+    // ---- the unified form: one set, every family in its own order -----------
+
+    fn pk(id: u64, key: &[u8]) -> Vec<u8> {
+        let mut k = id.to_be_bytes().to_vec();
+        k.extend_from_slice(key);
+        k
+    }
+
+    /// Three families sharing one set: byte order, its reverse, and
+    /// case-insensitive. The ids are chosen so the reverse family sits between
+    /// the other two.
+    fn three_families() -> (Arc<FamilyComparators>, [(u64, ComparatorRef); 3]) {
+        use crate::comparator::comparator_by_name;
+        let families = [
+            (3, comparator_by_name("memcmp").unwrap()),
+            (4, comparator_by_name("reverse").unwrap()),
+            (5, comparator_by_name("case_insensitive").unwrap()),
+        ];
+        let registry = FamilyComparators::default();
+        for (id, cmp) in &families {
+            registry.set(*id, cmp.clone());
+        }
+        (Arc::new(registry), families)
+    }
+
+    #[test]
+    fn prefixed_order_is_the_family_order_behind_the_id() {
+        let (registry, _) = three_families();
+        let s = RangeTombstoneSet::prefixed(registry);
+        // Valid only in the reverse family's order: descending bytes.
+        s.add(&pk(4, b"k7"), &pk(4, b"k4"), 9);
+        for (key, covered) in [("k8", false), ("k7", true), ("k5", true), ("k4", false)] {
+            assert_eq!(
+                s.covering_seq(&pk(4, key.as_bytes()), u64::MAX),
+                covered.then_some(9),
+                "{key}"
+            );
+            // The same bytes under another family's id are another key.
+            assert_eq!(s.covering_seq(&pk(3, key.as_bytes()), u64::MAX), None);
+            assert_eq!(s.covering_seq(&pk(5, key.as_bytes()), u64::MAX), None);
+        }
+        assert_eq!(
+            frags(&s),
+            vec![Fragment {
+                start: pk(4, b"k7"),
+                end: pk(4, b"k4"),
+                seqs: vec![9],
+            }]
+        );
+    }
+
+    /// The oracle again, over three families with three orders in one set:
+    /// the live set, each family's run of the fragment list, and a mask cursor
+    /// walked both ways must all agree with a per-family brute force, and no
+    /// family may see another's spans.
+    #[test]
+    fn prefixed_set_matches_a_per_family_oracle() {
+        let (registry, families) = three_families();
+        let keys: Vec<Vec<u8>> = [
+            "A", "a", "Ab", "B", "b", "C", "c", "D", "d", "k1", "k4", "k7", "k9", "Z", "z",
+        ]
+        .iter()
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _round in 0..200 {
+            let s = RangeTombstoneSet::prefixed(registry.clone());
+            let mut oracle: Vec<(u64, Span)> = Vec::new();
+            for i in 0..1 + next() % 8 {
+                let (id, cmp) = &families[(next() % 3) as usize];
+                let a = &keys[(next() % keys.len() as u64) as usize];
+                let b = &keys[(next() % keys.len() as u64) as usize];
+                // `delete_range` only admits `start < end` in the family's order.
+                let (start, end) = match cmp.compare(a, b) {
+                    std::cmp::Ordering::Less => (a, b),
+                    std::cmp::Ordering::Greater => (b, a),
+                    std::cmp::Ordering::Equal => continue,
+                };
+                let seq = 1 + i * 3;
+                s.add(&pk(*id, start), &pk(*id, end), seq);
+                oracle.push((
+                    *id,
+                    Span {
+                        start: start.clone(),
+                        end: end.clone(),
+                        seq,
+                    },
+                ));
+            }
+            let snapshot = s.fragment_snapshot();
+            for (id, cmp) in &families {
+                let prefix = id.to_be_bytes();
+                let run: Vec<&Fragment> = snapshot
+                    .iter()
+                    .filter(|f| f.start.starts_with(&prefix))
+                    .collect();
+                // What a flush writes into this family's table: sorted,
+                // disjoint and non-empty in the family's order.
+                for f in &run {
+                    assert!(f.end.starts_with(&prefix), "a fragment crossed families");
+                    assert!(cmp.compare(&f.start[8..], &f.end[8..]).is_lt(), "{f:?}");
+                }
+                for w in run.windows(2) {
+                    assert!(
+                        cmp.compare(&w[0].end[8..], &w[1].start[8..]).is_le(),
+                        "family {id}: fragments overlap: {w:?}"
+                    );
+                }
+                let want = |key: &[u8], read_seq: u64| {
+                    oracle
+                        .iter()
+                        .filter(|(owner, sp)| {
+                            owner == id
+                                && sp.seq <= read_seq
+                                && cmp.compare(&sp.start, key).is_le()
+                                && cmp.compare(&sp.end, key).is_gt()
+                        })
+                        .map(|(_, sp)| sp.seq)
+                        .max()
+                };
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| cmp.compare(a, b));
+                for read_seq in [0u64, 2, 5, 11, u64::MAX] {
+                    let mut mask = RangeMask::default();
+                    mask.push_prefixed_snapshot(snapshot.clone(), cmp, prefix, None, None);
+                    for key in sorted.iter().chain(sorted.iter().rev()) {
+                        let want = want(key, read_seq);
+                        assert_eq!(
+                            s.covering_seq(&pk(*id, key), read_seq),
+                            want,
+                            "family {id}: set disagrees at {key:?}@{read_seq} for {oracle:?}"
+                        );
+                        assert_eq!(
+                            mask.covering_seq(cmp, key, read_seq),
+                            want,
+                            "family {id}: cursor disagrees at {key:?}@{read_seq} for {oracle:?}"
+                        );
+                    }
+                    // A bounded window answers the same inside its bounds.
+                    let (lo, hi) = (&sorted[3], &sorted[sorted.len() - 3]);
+                    let mut mask = RangeMask::default();
+                    mask.push_prefixed_snapshot(snapshot.clone(), cmp, prefix, Some(lo), Some(hi));
+                    for key in &sorted[3..sorted.len() - 3] {
+                        assert_eq!(
+                            mask.covering_seq(cmp, key, read_seq),
+                            want(key, read_seq),
+                            "family {id}: bounded cursor disagrees at {key:?}@{read_seq}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A set binds a family's comparator when its first span arrives and keeps
+    /// it: the family being dropped, or its id being given another comparator,
+    /// cannot reorder spans the set already holds.
+    #[test]
+    fn a_bound_family_keeps_its_order_for_the_life_of_the_set() {
+        let (registry, _) = three_families();
+        let s = RangeTombstoneSet::prefixed(registry.clone());
+        s.add(&pk(4, b"k7"), &pk(4, b"k4"), 9);
+        registry.remove(4);
+        s.add(&pk(4, b"k3"), &pk(4, b"k1"), 10);
+        registry.set(4, default_comparator());
+        s.add(&pk(4, b"k9"), &pk(4, b"k8"), 11);
+        for (key, want) in [("k9", Some(11)), ("k8", None), ("k5", Some(9)), ("k2", Some(10))] {
+            assert_eq!(s.covering_seq(&pk(4, key.as_bytes()), u64::MAX), want, "{key}");
+        }
+        assert_eq!(frags(&s).len(), 3);
+    }
+
+    /// A span whose family no longer exists when it arrives (replayed from the
+    /// WAL of a dropped family) is ordered by its bytes. It may be an empty
+    /// interval there and fragment to nothing, but it still holds its id.
+    #[test]
+    fn a_span_of_no_family_is_ordered_by_bytes_and_still_holds_its_id() {
+        let (registry, _) = three_families();
+        let s = RangeTombstoneSet::prefixed(registry);
+        s.add(&pk(9, b"k7"), &pk(9, b"k4"), 9); // a reverse family's span, once
+        s.add(&pk(4, b"k7"), &pk(4, b"k4"), 10);
+        assert_eq!(s.covering_seq(&pk(9, b"k5"), u64::MAX), None);
+        assert!(frags(&s).iter().all(|f| f.start.starts_with(&4u64.to_be_bytes())));
+        assert!(s.holds_prefix(&9u64.to_be_bytes()));
+        assert!(s.holds_prefix(&4u64.to_be_bytes()));
+        assert!(!s.holds_prefix(&3u64.to_be_bytes()));
+        // The family beside it is unaffected.
+        assert_eq!(s.covering_seq(&pk(4, b"k5"), u64::MAX), Some(10));
+    }
+
+    /// Bounds shorter than a family id never come from a writer; they must
+    /// still sort consistently, or one of them would break every search.
+    #[test]
+    fn prefixed_order_is_total_over_short_and_foreign_keys() {
+        let (_, families) = three_families();
+        let order = PrefixedOrder {
+            families: families
+                .iter()
+                .map(|(id, cmp)| (id.to_be_bytes(), cmp.clone()))
+                .collect(),
+        };
+        let mut keys: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            vec![0; 7],
+            4u64.to_be_bytes()[..7].to_vec(),
+        ];
+        for id in [3u64, 4, 5, 6] {
+            for tail in ["", "A", "a", "B", "b", "k1", "k9"] {
+                keys.push(pk(id, tail.as_bytes()));
+            }
+        }
+        for a in &keys {
+            for b in &keys {
+                let ab = order.compare(a, b);
+                assert_eq!(ab, order.compare(b, a).reverse(), "antisymmetry: {a:?} {b:?}");
+                assert_eq!(ab.is_eq(), a == b, "Equal iff identical: {a:?} {b:?}");
+                for c in &keys {
+                    if ab.is_le() && order.compare(b, c).is_le() {
+                        assert!(order.compare(a, c).is_le(), "not transitive: {a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// Brute-force oracle: every key of a small space, against every span the

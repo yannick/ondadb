@@ -172,6 +172,8 @@ the two unexamined candidates.
 | `ColumnFamily::live_partition_rules` (RwLock) | the live partition-rule set | one read acquisition to validate a candidate set, one write acquisition to append/remove it inside the transaction's publish step. Exclusion between concurrent duplicate adds comes from `cf_lifecycle_mu`, which spans both (exactly one wins) |
 | `Wal::qstate` / per-stripe file mutexes | group-commit queue / file appends | one frame write |
 | `ArenaShard::arena` (Mutex) | skip-list structure per shard | one batch group's inserts |
+| `RangeTombstoneSet::inner` (RwLock) | one memtable's range tombstones, their fragment cache and — in the unified memtable — the comparators bound to its families | one insert, one probe, or one fragment build |
+| `FamilyComparators` (RwLock, `UnifiedStore::families`) | the unified layout's family id → comparator registry | one map lookup or update. A **leaf**: read with a range set's write lock held (binding a family at its first span), written from `register_cf`/`unregister_cf` inside a catalog transaction's publish step and never with a range set's lock held |
 | `commit_hook` (Mutex) | hook fn | hook invocation |
 | `DbInner::span_permits` (Mutex&lt;usize&gt;) | count of free compaction **span workers** (0.8) | one non-blocking take/release; never held across IO |
 | `CfCtx::block_reads` (`util::Semaphore`, Mutex&lt;usize&gt; + Condvar) | free permits for batched-get data-block reads on slow tiers (P5, `Options::max_concurrent_block_reads`) | the **permit** (not the mutex) is held across exactly one `read_data_block`; the mutex only for take/release. A **leaf**: a permit holder takes no engine lock — the read path below it only touches the block cache's shard locks and the storage backend. `multi_get` holds no CF lock while it waits (its source snapshot is `Arc`s taken earlier) |
@@ -533,6 +535,30 @@ transaction can still be reading in.
 lookup for `k` must find every covering span, and a hash on `start` scatters
 exactly the spans that could cover it. `is_empty()` is one relaxed load, which
 is the gate every read path checks first.
+
+**The unified memtable's set orders each family's spans by that family's
+comparator.** Its bounds carry the family's 8-byte id; the set compares the id
+by its bytes and what follows under the comparator bound to that id
+(`PrefixedOrder`). The comparator is looked up in the store's
+`FamilyComparators` once, under the set's write lock, when the first span of
+the family arrives, and the set then holds it in an immutable order object that
+is only ever replaced by a larger one. Two things follow. A read takes no lock
+beyond the set's own, as before. And the order of what a set already holds
+cannot change under it: a family that is dropped, or an id that is later given
+to a family with another comparator, leaves the spans already inserted exactly
+where they were — a comparator that changed mid-life would break every binary
+search over that family's run, and `sort_by` may panic on an inconsistent
+order. A family's comparator is fixed for its life (invariant 7), so the
+binding is the family's order whenever the family existed at the insert; an id
+no family owns is ordered by its bytes, read by nobody, and discarded by the
+flush. `UnifiedStore::holds_cf` keeps such an id from being handed to a new
+family while the span is there, and reads the spans themselves to decide — in
+byte order a `reverse` family's span is an empty interval and yields no
+fragment.
+
+Point entries of the unified memtable stay in byte order: only an exact lookup
+and a per-family re-sort ever read them, which is why the 8-byte prefix
+shortcut is valid there and is **not** used by the range set.
 
 Scan cursors (`RangeMask`) hold **owned** bounds copied out of their source, so
 invariant 8's pinned-block lifetimes are untouched: a fragment cursor never

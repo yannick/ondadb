@@ -48,6 +48,70 @@
 
 ### Fixes
 
+- **In the unified layout, a range delete was read in byte order instead of
+  the family's order.** Affected: a database opened with
+  `Options::unified_memtable`, a column family whose comparator is not byte
+  order (`reverse`, `int64`, `case_insensitive`, or one registered in
+  `Options::comparators`), and `delete_range` on it, directly or in a
+  transaction. Not affected: the per-family layout, and families ordered like
+  bytes (`memcmp`, `lexicographic`, and `uint64`, which is byte order for
+  every key). The shared memtable keeps each family's keys behind an 8-byte
+  family id and ordered its range tombstones by the bytes of those prefixed
+  bounds. What that did depended on the comparator:
+  - A span that is an empty interval in byte order was **acknowledged and
+    ignored**: every `delete_range` of a `reverse` family, an `int64` span
+    across zero, `[k9, k12)` under a shorter-first comparator. `delete_range`
+    returned `Ok`, every read kept returning the keys, and the next flush
+    dropped the span for good.
+  - Any other span covered the keys byte order puts between its bounds for as
+    long as it was in the memtable: under `case_insensitive`, `[a, c)` left
+    `B` and `Ab` readable and `[B, d)` hid `Z` and `a`, which are outside it.
+    A scan with bounds could miss the span altogether, because the bounds
+    were placed in byte order too: an `int64` scan starting at a negative key
+    returned the keys a span of positive keys had deleted. A flush of a
+    memtable holding **one** such span of the family wrote it correctly, so
+    the reads changed at the flush.
+  - A flush of a memtable holding **two or more** such spans of the family
+    split them at byte-order boundaries. The table it published either fails
+    every read of the family with `Corruption: sst: range fragments are
+    unsorted, overlapping or empty` (two `int64` spans on either side of
+    zero), or is accepted and misread: under `case_insensitive`, after
+    `[a, c)` and then `[B, d)`, a key such as `Aa`, which only the first
+    covers, reads as deleted by the second, so a put of it made between the
+    two deletes is hidden. In a debug build the same flush panicked the flush
+    thread and `DB::close` then waited forever.
+  - A dropped family whose only trace in the shared memtable was an ignored
+    span did not hold its id, so a family re-created under the same name
+    could be given it back.
+
+  The conflict checks were not affected: the committed-span index always
+  compared in the family's order.
+
+  The shared memtable's range set now orders a bound by its family id and then
+  by the user key under that family's comparator (`Memtable::unified`,
+  `RangeTombstoneSet::prefixed`), looked up by id in a registry that is seeded
+  from the catalog before the WAL is replayed. Point reads, scans, the
+  fragments a flush writes, the replay and a read-only open's checkpoint all
+  read that one order. Point entries are ordered as before, and nothing on
+  disk changes format.
+
+  **After upgrading:**
+  - A range delete that is still in the unified WAL is **applied at the next
+    open**, at its own sequence. That is a database that was not closed
+    cleanly: a clean close flushes the shared memtable and releases its WAL.
+    Keys the delete covers that were written before it are deleted from then
+    on, although the old version returned them until the restart; writes made
+    after it are untouched. The delete was acknowledged, so this is the result
+    the caller asked for, but data that was readable becomes unreadable at the
+    upgrade. The same holds for a 0.9 directory whose unified WAL holds such a
+    span when it is upgraded.
+  - A range delete the old version ignored and has since flushed is gone:
+    its frame was released with the WAL. Issue it again.
+  - A table the old version wrote with misordered fragments is read as
+    before. This release does not repair it: the family that fails with the
+    `Corruption` above keeps failing, compaction included, and the other
+    kind keeps hiding the same keys, also after a compaction.
+
 - **A table published across the enabling of `CAP_PERIODIC_AGE` had no age.**
   Enabling the capability stamps every table in the level set. A flush, an
   ingestion or a compaction that was writing at that moment had built its
