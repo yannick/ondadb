@@ -248,6 +248,40 @@ fn range_tombstones_under_the_old_id_are_abandoned() {
     db.close().unwrap();
 }
 
+/// A family whose only trace in the shared memtable is a range tombstone still
+/// holds its id, whatever its comparator: a `reverse` family's span is
+/// descending bytes, and reading it in byte order made it an empty interval
+/// that fragmented to nothing — the id looked free and a re-created family got
+/// it back, old span and all.
+#[test]
+fn a_range_tombstone_alone_holds_a_dropped_familys_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(opts(dir.path())).unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_RANGE_DELETES)
+        .unwrap();
+    let reverse = || ColumnFamilyConfig {
+        comparator_name: "reverse".into(),
+        ..Default::default()
+    };
+    let r = db.create_column_family("r", reverse()).unwrap();
+    let old = r.id();
+    db.delete_range(&r, b"k7", b"k4").unwrap();
+    db.drop_column_family("r").unwrap();
+    let r = db.create_column_family("r", reverse()).unwrap();
+    assert_ne!(r.id(), old, "the id still held a span of the dropped family");
+
+    // And the new incarnation's own spans are intervals of its own order.
+    for k in ["k9", "k6", "k5", "k2"] {
+        db.put(&r, k.as_bytes(), b"v", ZERO).unwrap();
+    }
+    db.delete_range(&r, b"k6", b"k4").unwrap();
+    let want = vec![(b"k9".to_vec(), b"v".to_vec()), (b"k2".to_vec(), b"v".to_vec())];
+    assert_eq!(scan(&db, &r), want);
+    flush_unified(&db);
+    assert_eq!(scan(&db, &r), want);
+    db.close().unwrap();
+}
+
 #[test]
 fn a_prepared_transaction_on_the_family_blocks_the_clear() {
     let dir = tempfile::tempdir().unwrap();

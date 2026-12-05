@@ -35,7 +35,7 @@ type/function names — grep for them; line numbers rot.
 | `storage_s3.rs` | *(feature `s3`)* `S3Storage`: object-store backend — range-GET reads, single-PUT writes, own tokio runtime |
 | `local_cache.rs` | Local disk cache for remote tiers (P8, `Options::local_cache_path`): `DiskCache` (bounded, LRU, CRC32-C-verified entry files, one instance per directory per process) and `CachedStorage`, the `Storage` decorator `build_tier_registry` wraps around every non-local tier; table objects only |
 | `parts.rs` | Part lifecycle: `detach_part`/`attach_part`/`freeze_part`, `move_part_to_tier`, the policy-driven part mover, live partition-rule add/remove |
-| `unified.rs` | Optional shared memtable+WAL across CFs (8-byte CF-id key prefix); split flush |
+| `unified.rs` | Optional shared memtable+WAL across CFs (8-byte CF-id key prefix); split flush; the id → comparator registry that orders each family's range tombstones there |
 | `upgrade.rs` | Automatic 0.9.x → epoch-1 upgrade (plan C §1.3): `FormatUpgrade` dispatch in `DB::open`, the rebuild (one-for-one table transcode + replayed memtables), verification, the journaled two-rename swap and its crash recovery; `yolodb upgrade` runs it offline |
 | `legacy_onda/` | *(feature `legacy-onda`)* frozen, decode-only 0.9 decoders and `open_read_only` — the upgrade's source side |
 | `ioctrl.rs` | Background IO classes (`IoClass` in a thread-local, `scoped` guards) and the `IoLimiter` trait with a work-conserving `TokenBucket` on an injectable `Clock`; bounds flush/compaction bandwidth so it cannot inflate foreground p99 |
@@ -133,6 +133,23 @@ Unified-memtable mode replaces step 6 with `UnifiedStore::apply` (records get
 an 8-byte big-endian CF-id key prefix, one shared WAL + memtable). Its sealed
 queue is bounded by `unified_memtable_stall_threshold` (default 6).
 
+**The shared memtable has two orders.** Point entries are ordered by their
+bytes, id prefix included: a point is found by exact lookup, and a family's
+slice is re-sorted with the family's comparator before it is iterated or
+flushed, so byte order is enough (and keeps the 8-byte prefix shortcut valid,
+invariant 7). Range tombstones are ordered by the id's bytes and then by the
+user key **under the comparator of the family the id belongs to**
+(`Memtable::unified`, `RangeTombstoneSet::prefixed`). A span cannot be re-sorted
+later: `[start, end)` names a set of keys only in the order it was drawn in, and
+`[k7, k4)` of a `reverse` family is an empty interval in byte order. The range
+set reads a family's comparator from the store's id → comparator registry
+(`FamilyComparators`: seeded from the catalog before the WAL is replayed,
+updated by `register_cf`/`unregister_cf`) when the family's first span arrives,
+and keeps it for the life of that memtable. A span of an id no family owns (one
+replayed from the WAL of a dropped family) is ordered by its bytes; nothing
+reads it, the flush discards it, and it keeps the id unavailable to a new
+family until then (`UnifiedStore::holds_cf`).
+
 In per-CF WAL mode, commit rejects a transaction touching more than one column
 family: independent WAL frames cannot provide crash or partial-I/O atomicity.
 Unified mode encodes every touched CF in one shared WAL frame and is the
@@ -205,8 +222,10 @@ exhaustive walk is pinned by `point_read_early_exit_matches_exhaustive`
 
 **Range-delete masking (1.2)** runs beside that walk and is resolved against it
 at the end: the maximum *covering* sequence at or below `read_seq` is taken
-across the memtable sets, the unified set, every L0 table whose **span**
-contains the key, and per level ≥ 1 the point candidate plus its **gap owner**
+across the memtable sets, the unified set (probed with the id-prefixed key; the
+set compares what follows the id with this family's comparator), every L0 table
+whose **span** contains the key, and per level ≥ 1 the point candidate plus its
+**gap owner**
 — the table to its left, consulted only when that table has `range_count > 0`
 and the key sorts below its `range_max_key`. The key is deleted iff the covering
 sequence is above the surviving point version's, or there is no point version.
@@ -442,6 +461,13 @@ For a bytewise CF in unified mode, `UnifiedMemIter` lazily bounds the shared
 memtable cursor to that CF's contiguous eight-byte id prefix and strips it from
 reported keys. Custom-comparator CFs retain the materialize-and-reinsert path,
 because the shared memtable's bytewise order cannot represent their ordering.
+The scan's range mask needs neither: the shared memtable's fragment list holds
+each family's fragments as one run, already in that family's order, and
+`RangeMask::push_prefixed_snapshot` selects the run by the id's bytes and
+applies the scan's bounds inside it with the family's comparator. The bounds
+are never turned into prefixed keys — an unbounded side is the edge of the
+family, and no key spells that under every comparator (the empty key is the
+least of byte order and the greatest of `reverse`).
 
 Bidirectionality follows LevelDB's merging-iterator scheme: a `dir` flag selects
 a min-heap (forward) or max-heap (backward); reversing direction repositions
@@ -492,7 +518,11 @@ Flush worker (`db.rs::flush_worker`):
   keyspace and handed to the writer (`set_range_fragments`) — one L0 file, one
   owned interval, so nothing is clipped. A memtable holding **only** range
   tombstones still produces a table: dropping it as "empty" would lose the
-  deletes.
+  deletes. A unified flush splits the shared memtable's fragments by family id
+  (`unified::split_ranges_by_cf`) and strips the id; each family's group is
+  sorted and disjoint in that family's order because the range set kept it so,
+  which is what `Writer::set_range_fragments` asserts and a reader checks at
+  open.
 - `Writer::finish` fsyncs klog+vlog and the CF directory.
 - **Seal order** (`ColumnFamily::await_flush_turn`; unified:
   `UnifiedStore::await_flush_turn`): the write above runs in parallel across
@@ -1004,6 +1034,12 @@ into epoch 1 and swapped into place, refused, or opened read-only through
    generation). Replay is order-independent across stripes because sequence
    numbers define visibility; each frame (= one committed batch) applies
    atomically; a torn/corrupt tail cleanly ends that stripe.
+   In the unified layout the shared WAL is replayed by `UnifiedStore::open`,
+   which runs **before** the families are loaded. It needs one thing from the
+   catalog first: `open_unified_store` resolves every catalogued family's
+   comparator and hands the store the id → comparator registry, because a
+   replayed range delete is ordered as its family orders it the moment it is
+   inserted.
 3. `observe_seq` bumps `next_seq`/`visible` past the highest replayed seq.
    Control frames (3.2) contribute nothing to that mark: a prepared record
    carries the `seq = 0` sentinel, because it has not committed and may yet be

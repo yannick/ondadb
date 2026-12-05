@@ -245,7 +245,7 @@ vintage produces it; an assigned kind this binary does not implement is
 | Feature | Module | Notes |
 |---|---|---|
 | Merge operators (1.1) | `column_family.rs` (`fold_point_chain`), `iterator.rs` (`resolve_merging_group`), `compaction.rs` (`PendingFold`) | Folding is a space/read optimization, never a correctness requirement; `Options::enable_merge_folding` is its rollout switch |
-| Range tombstones (1.2) | `range_tombstone.rs`, `span_index.rs` | A commit holding a span takes `commit_mu` at every isolation level |
+| Range tombstones (1.2) | `range_tombstone.rs`, `span_index.rs` | A commit holding a span takes `commit_mu` at every isolation level. A span is an interval of its family's comparator everywhere, the unified memtable included: its points are ordered by bytes, its range set by family id and then by that family's comparator (`Memtable::unified`, `RangeTombstoneSet::prefixed`; `docs/concurrency-and-safety.md` § Range fragments). Never compare a prefixed bound, or place a scan bound, in byte order. Tests: `tests/range_delete.rs` (`*_follow*_the_family_comparator`) |
 | Delete-only excise (1.2) | `excise.rs` | Retires a whole table by catalog edit without reading it |
 | Prepared transactions (3.2) | `prepared.rs`, `txn.rs`, `db.rs` | Unified layout only |
 | Pessimistic locking (3.3) | `txn_lock.rs`, `txn.rs`, `db.rs` | Opt-in per transaction (`DB::begin_pessimistic`); point locks only, wait-die, and a snapshot refresh on grant that costs `Snapshot` its read-skew guarantee |

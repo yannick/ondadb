@@ -289,6 +289,14 @@ cf-id prefix on **both** bounds, exactly as it does on a point key; a span can
 never cross a cf-id boundary, because both bounds come from one `delete_range`
 call on one column family, and that is asserted at encode rather than assumed.
 
+In both schemas the interval is one of the **family's comparator**: `start`
+sorts strictly before `end` in that order, which need not be byte order (a
+`reverse` family's `[k7, k4)` is a valid record), and under schema 2 that is
+the order of what follows the prefix. A reader must resolve the family from
+the prefix and apply the span in the family's order. ondaDB 0.9.0 to 0.20.1
+replayed a schema-2 span in byte order instead (CHANGELOG, the release after
+0.20.1): the frames those versions wrote are correct and replay correctly now.
+
 A commit holding a range delete writes **one** envelope frame carrying both
 kinds. One frame, because WAL batch atomicity (invariant 3) is per frame — two
 frames could replay half a commit.
@@ -702,7 +710,16 @@ on those properties. Tables with no fragments carry no aux block at all
 (`aux_off = aux_len = 0` in the footer).
 
 **Where fragments come from.** A flush emits its memtable's range tombstones
-fragmented over the whole keyspace — one L0 file, one owned interval. A
+fragmented over the whole keyspace — one L0 file, one owned interval — in the
+order of the table's comparator. A unified flush does the same per family: the
+shared memtable keeps each family's spans in that family's order behind its id
+(`docs/architecture.md` § Write path), and the flush strips the id. (A unified
+flush of ondaDB 0.9.0 to 0.20.1 fragmented in byte order. For a family whose
+comparator is not byte order it dropped every span that is an empty interval
+in byte order, and split two or more spans of one memtable at byte-order
+boundaries: such a table's section can be unsorted under its comparator, which
+the rule above refuses as `Corruption`, or start with a fragment whose `start`
+sorts after its `end`. See the CHANGELOG entry of the release after 0.20.1.) A
 compaction merges its inputs' fragments over the job span and **clips** each
 output's copy to the interval that output owns:
 
@@ -921,7 +938,10 @@ stored operand back as its own raw bytes. The stored name always wins.
 Same WAL format with layout byte 2; file names `unified-wal-<gen>.log[.sN]`;
 record keys carry the 8-byte big-endian CF-id prefix (§ The unified column-family
 id). Split flush strips the prefix and re-sorts each CF's slice with that CF's
-comparator. The manifest's `DB_UNIFIED_WAL` flag prevents reopening a non-empty
+comparator. A range delete's bounds carry the prefix too and are an interval of
+the family's order behind it (§ Kind 5), so replay orders a span by its
+family's comparator, never by the bytes of the prefixed bounds. The manifest's
+`DB_UNIFIED_WAL` flag prevents reopening a non-empty
 database under a different WAL layout.
 
 Generations are numbered consecutively: a rotation opens `gen + 1`, and an open

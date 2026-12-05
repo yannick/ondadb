@@ -10,6 +10,15 @@
 //!
 //! Point reads work under any per-CF comparator (an exact prefixed-key lookup);
 //! ordered iteration and flush re-sort a CF's slice with that CF's comparator.
+//!
+//! Range tombstones cannot be re-sorted after the fact: a span is an interval,
+//! and `[start, end)` names a set of keys only in the order it was drawn in.
+//! So the memtable's range set is **not** bytewise. It orders a bound by its
+//! 8-byte id and then by the user key under the comparator of the family that
+//! id belongs to ([`crate::range_tombstone::RangeTombstoneSet::prefixed`]),
+//! looked up in [`UnifiedStore`]'s id → comparator registry. One family's
+//! spans are then one contiguous run in that family's own order, which is what
+//! a point read, a scan's mask and the flush's per-family fragments all read.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,10 +27,11 @@ use crossbeam_channel::Sender;
 use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::column_family::FlushJob;
-use crate::comparator::default_comparator;
+use crate::comparator::ComparatorRef;
 use crate::config::Options;
 use crate::error::Result;
 use crate::memtable::{Entry, Lookup, MemIter, Memtable};
+use crate::range_tombstone::FamilyComparators;
 use crate::wal::{self, Wal};
 
 /// The column-family id a name derives: FNV-1a-64 of its bytes, with the
@@ -190,6 +200,10 @@ pub(crate) struct UnifiedStore {
     poison: Arc<crate::util::Poison>,
     /// DB-wide physical-sync counter, wired into every WAL this store opens.
     wal_syncs: Arc<std::sync::atomic::AtomicU64>,
+    /// Every live family's comparator by its id: what orders a family's range
+    /// tombstones in each memtable this store creates. Mirrors
+    /// `DbInner::cf_by_id` ([`register_family`](Self::register_family)).
+    families: Arc<FamilyComparators>,
 }
 
 impl std::fmt::Debug for UnifiedStore {
@@ -216,6 +230,12 @@ impl UnifiedStore {
     /// have no recoverable relative order — matching them is
     /// `DbInner::resolve_recovered_prepares`'s job, once `DbInner` exists and
     /// `observe_seq` is callable.
+    ///
+    /// `families` holds the comparator of every family the catalog lists,
+    /// keyed by the id its WAL keys carry. It has to be complete **before**
+    /// the replay below: the `ColumnFamily` values are built after this
+    /// returns, and a replayed range delete is ordered the moment it is
+    /// inserted.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         dir: &str,
@@ -228,8 +248,9 @@ impl UnifiedStore {
         format: crate::format::FormatProfile,
         caps: u64,
         wal_floor: u64,
+        families: Arc<FamilyComparators>,
     ) -> Result<(Arc<UnifiedStore>, u64, crate::prepared::RecoveredPrepares)> {
-        let mem = Memtable::new(default_comparator());
+        let mem = Memtable::unified(families.clone());
         let mut max_seq = 0;
         let mut recovered = crate::prepared::RecoveredPrepares::default();
         #[cfg(feature = "waves08")]
@@ -270,7 +291,9 @@ impl UnifiedStore {
                     // Schema 2: both bounds carry the 8-byte cf-id prefix and
                     // are stored prefixed, exactly as point keys are — the
                     // unified memtable is keyed that way end to end, so
-                    // nothing is stripped here.
+                    // nothing is stripped here. The range set reads the
+                    // family off that prefix and orders the span as the
+                    // family does.
                     crate::wal::ReplayRecord::RangeDelete { start, end, seq } => {
                         mem.add_range(&start, &end, seq);
                     }
@@ -376,8 +399,22 @@ impl UnifiedStore {
             closing,
             poison,
             wal_syncs,
+            families,
         });
         Ok((store, max_seq, recovered))
+    }
+
+    /// Record a family's comparator under the id its keys carry here, before
+    /// the family can be written to. Its comparator is fixed for its life.
+    pub(crate) fn register_family(&self, id: u64, cmp: ComparatorRef) {
+        self.families.set(id, cmp);
+    }
+
+    /// Forget a dropped (or cleared) family's id. Spans it left in a memtable
+    /// keep the order they were inserted under — a range set binds a family
+    /// once — and stay there, unread, until the flush discards them.
+    pub(crate) fn forget_family(&self, id: u64) {
+        self.families.remove(id);
     }
 
     /// The current WAL handle **and** the generation it belongs to, read in one
@@ -696,6 +733,8 @@ impl UnifiedStore {
     /// The store's spans are keyed exactly as its point entries are — cf-id
     /// prefix included — so one prefixed probe answers for the right family
     /// and a span can never reach across the prefix boundary into another.
+    /// Behind the prefix the range set compares user keys with the family's
+    /// own comparator, so the interval is the one `delete_range` validated.
     pub(crate) fn covering_seq(&self, id: u64, user_key: &[u8], read_seq: u64) -> Option<u64> {
         let s = self.state.read();
         // One relaxed load per memtable when the feature is unused.
@@ -715,34 +754,28 @@ impl UnifiedStore {
     /// Add each shared store generation separately, windowed to this family.
     /// Cursors compare user keys without copying or stripping fragment storage.
     ///
-    /// Used to build a scan's range mask. The bounds handed in are user keys;
-    /// the whole family's keyspace is `[id, id+1)` in prefixed order, which is
-    /// what an unbounded scan clips to.
+    /// Used to build a scan's range mask. `cmp` is the family's comparator and
+    /// the bounds are user keys in its order; the family's fragments are the
+    /// run of each snapshot behind its id.
     pub(crate) fn add_range_sources(
         &self,
         mask: &mut crate::range_tombstone::RangeMask,
         id: u64,
+        cmp: &ComparatorRef,
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
         registry: &Arc<crate::range_tombstone::FragmentRegistry>,
     ) {
         let s = self.state.read();
-        let lo = prefixed(id, lower.unwrap_or_default());
-        // The exclusive top of this family's keyspace is the next cf id; a
-        // family with id `u64::MAX` has no successor, so it clips at nothing.
-        let hi = match upper {
-            Some(u) => Some(prefixed(id, u)),
-            None => id.checked_add(1).map(|next| next.to_be_bytes().to_vec()),
-        };
         for mem in std::iter::once(&s.mem).chain(s.imm.iter().map(|i| &i.mem)) {
             if !mem.ranges().is_empty() {
                 mem.ranges().track_snapshots(registry);
-                mask.push_snapshot(
+                mask.push_prefixed_snapshot(
                     mem.ranges().fragment_snapshot(),
-                    &default_comparator(),
-                    Some(&lo),
-                    hi.as_deref(),
-                    Some(id.to_be_bytes()),
+                    cmp,
+                    id.to_be_bytes(),
+                    lower,
+                    upper,
                 );
             }
         }
@@ -808,12 +841,10 @@ impl UnifiedStore {
             .any(|mem| {
                 let mut it = UnifiedMemIter::new(mem.clone(), id);
                 it.seek_to_first();
-                it.valid()
-                    || (!mem.ranges().is_empty()
-                        && mem
-                            .ranges()
-                            .fragments(None, None)
-                            .any(|f| f.start.len() >= 8 && f.start[..8] == prefix))
+                // The spans themselves, not their fragments: a span that
+                // arrived after its family was gone may fragment to nothing
+                // and still occupies the id.
+                it.valid() || mem.ranges().holds_prefix(&prefix)
             })
     }
 
@@ -909,7 +940,8 @@ impl UnifiedStore {
             let imm;
             {
                 let mut s = self.state.write();
-                let old_mem = std::mem::replace(&mut s.mem, Memtable::new(default_comparator()));
+                let old_mem =
+                    std::mem::replace(&mut s.mem, Memtable::unified(self.families.clone()));
                 imm = Arc::new(UnifiedImm {
                     mem: old_mem,
                     wal_paths: s.pending_wals.clone(),
@@ -1057,7 +1089,10 @@ pub(crate) fn split_by_cf(imm: &UnifiedImm) -> Vec<(u64, Vec<Entry>)> {
 /// already fragmented and with the 8-byte prefix stripped.
 ///
 /// A span never crosses a cf-id boundary (asserted at encode), so every
-/// fragment belongs to exactly one family and the split is a partition.
+/// fragment belongs to exactly one family and the split is a partition. The
+/// range set orders each family's spans by that family's comparator, so each
+/// group comes out sorted and disjoint in the order of the table it is written
+/// into — what `Writer::set_range_fragments` and a reader both require.
 pub(crate) fn split_ranges_by_cf(
     imm: &UnifiedImm,
 ) -> Vec<(u64, Vec<crate::range_tombstone::Fragment>)> {
@@ -1088,6 +1123,7 @@ pub(crate) fn split_ranges_by_cf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comparator::default_comparator;
     use crossbeam_channel::unbounded;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
     use std::time::Duration;
@@ -1140,6 +1176,7 @@ mod tests {
             crate::format::FormatProfile::Epoch1,
             0,
             0,
+            Arc::default(),
         )
         .unwrap();
 
@@ -1157,6 +1194,18 @@ mod tests {
 
     /// Build a store with a large write buffer, so nothing rotates by accident.
     fn test_store(dir: &tempfile::TempDir) -> Arc<UnifiedStore> {
+        test_store_with(dir, &[])
+    }
+
+    /// The same, for a catalog listing `families` (id and comparator).
+    fn test_store_with(
+        dir: &tempfile::TempDir,
+        families: &[(u64, ComparatorRef)],
+    ) -> Arc<UnifiedStore> {
+        let registry = FamilyComparators::default();
+        for (id, cmp) in families {
+            registry.set(*id, cmp.clone());
+        }
         let opts = Options {
             unified_memtable: true,
             ..Options::new(dir.path().to_str().unwrap())
@@ -1176,9 +1225,94 @@ mod tests {
             crate::format::FormatProfile::Epoch1,
             0,
             0,
+            Arc::new(registry),
         )
         .unwrap();
         store
+    }
+
+    fn range<'a>(start: &'a [u8], end: &'a [u8], seq: u64) -> wal::RangeRef<'a> {
+        wal::RangeRef { start, end, seq }
+    }
+
+    /// A span of a `reverse` family is descending bytes. The store orders it
+    /// by its family's comparator — live, in the fragments a flush splits out,
+    /// in a scan's mask, and again after a replay, where the comparator comes
+    /// from the catalog before any `ColumnFamily` exists.
+    #[test]
+    fn a_span_is_an_interval_of_its_familys_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let reverse = crate::comparator::comparator_by_name("reverse").unwrap();
+        let check = |store: &UnifiedStore| {
+            let registry = Arc::new(crate::range_tombstone::FragmentRegistry::default());
+            for (key, covered) in [(b"k8", false), (b"k7", true), (b"k5", true), (b"k4", false)] {
+                assert_eq!(store.covering_seq(7, key, 10), covered.then_some(5), "{key:?}");
+                // The byte-ordered family beside it sees nothing of it.
+                assert_eq!(store.covering_seq(8, key, 10), None);
+                // Unbounded on both sides: the edge of the family, which no
+                // key spells in every order.
+                let mut mask = crate::range_tombstone::RangeMask::default();
+                store.add_range_sources(&mut mask, 7, &reverse, None, None, &registry);
+                assert_eq!(mask.covering_seq(&reverse, key, 10), covered.then_some(5));
+                let mut mask = crate::range_tombstone::RangeMask::default();
+                store.add_range_sources(&mut mask, 8, &default_comparator(), None, None, &registry);
+                assert!(mask.is_empty());
+            }
+        };
+        {
+            let store = test_store_with(&dir, &[(7, reverse.clone()), (8, default_comparator())]);
+            store
+                .apply_with_ranges(&[(8, record(b"k5", 4))], &[(7, range(b"k7", b"k4", 5))])
+                .unwrap();
+            check(&store);
+            store.close();
+        }
+        let store = test_store_with(&dir, &[(7, reverse.clone()), (8, default_comparator())]);
+        check(&store);
+        store.rotate(true);
+        let imm = store.sealed().pop().expect("the rotation sealed the replayed memtable");
+        assert_eq!(
+            split_ranges_by_cf(&imm),
+            vec![(
+                7,
+                vec![crate::range_tombstone::Fragment {
+                    start: b"k7".to_vec(),
+                    end: b"k4".to_vec(),
+                    seqs: vec![5],
+                }]
+            )]
+        );
+    }
+
+    /// A family created after the store opened is registered before it can be
+    /// written to; one dropped is forgotten, and what it left behind keeps its
+    /// id out of reach of a new family (plan C F5′) even when the span is an
+    /// empty interval in the byte order a family-less span falls back to.
+    #[test]
+    fn a_family_is_ordered_from_its_registration_and_holds_its_id_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let reverse = crate::comparator::comparator_by_name("reverse").unwrap();
+        {
+            let store = test_store(&dir);
+            store.register_family(7, reverse.clone());
+            store
+                .apply_with_ranges(&[], &[(7, range(b"k7", b"k4", 5))])
+                .unwrap();
+            assert_eq!(store.covering_seq(7, b"k5", 10), Some(5));
+            assert!(store.holds_cf(7));
+            store.forget_family(7);
+            assert_eq!(store.covering_seq(7, b"k5", 10), Some(5), "bound for the set's life");
+            store.close();
+        }
+        // The catalog no longer lists the family: its replayed span belongs to
+        // nobody, covers nothing, and still occupies the id.
+        let store = test_store(&dir);
+        assert_eq!(store.covering_seq(7, b"k5", 10), None);
+        assert!(store.holds_cf(7));
+        assert!(!store.holds_cf(8));
+        store.rotate(true);
+        let imm = store.sealed().pop().unwrap();
+        assert!(split_ranges_by_cf(&imm).is_empty(), "an empty interval is no fragment");
     }
 
     /// The replay floor a flush may raise to is the lowest generation of the
@@ -1229,6 +1363,7 @@ mod tests {
             crate::format::FormatProfile::Epoch1,
             0,
             0,
+            Arc::default(),
         )
         .unwrap();
         store
@@ -1246,7 +1381,7 @@ mod tests {
             .unwrap();
         let registry = Arc::new(crate::range_tombstone::FragmentRegistry::default());
         let mut old = crate::range_tombstone::RangeMask::default();
-        store.add_range_sources(&mut old, 7, None, None, &registry);
+        store.add_range_sources(&mut old, 7, &default_comparator(), None, None, &registry);
         let old_bytes = registry.stats().0;
         store.rotate(true);
         assert_eq!(store.state.read().imm.len(), 1);
@@ -1266,7 +1401,7 @@ mod tests {
         let cmp = default_comparator();
         for _ in 0..100 {
             let mut mask = crate::range_tombstone::RangeMask::default();
-            store.add_range_sources(&mut mask, 7, Some(b"g"), Some(b"y"), &registry);
+            store.add_range_sources(&mut mask, 7, &cmp, Some(b"g"), Some(b"y"), &registry);
             for (key, seq, want) in [
                 (b"g", 5, Some(5)),
                 (b"g", 10, Some(10)),
@@ -1410,6 +1545,7 @@ mod tests {
             crate::format::FormatProfile::Epoch1,
             0,
             0,
+            Arc::default(),
         )
         .unwrap();
 

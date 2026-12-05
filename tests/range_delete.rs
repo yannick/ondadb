@@ -2173,3 +2173,498 @@ fn unified_flush_of_a_range_only_family_produces_a_table() {
     assert!(db.get(&b, &key(20)).is_ok());
     db.close().unwrap();
 }
+
+// ---- comparators: a range is an interval of the family's own order ----------
+//
+// `delete_range(start, end)` deletes the keys the family's comparator places in
+// `[start, end)`, in either WAL layout. The unified layout keeps every family's
+// spans in one memtable, keyed by an 8-byte family id; ordering them by their
+// bytes made `[k7, k4)` of a `reverse` family an inverted, empty interval, so
+// the delete was acknowledged and ignored. Under a comparator that only
+// reorders some keys the same mistake both missed keys and deleted keys
+// outside the range. Every scenario below runs in both layouts: the per-family
+// one is the control.
+
+use ondadb::comparator::{comparator_by_name, FnComparator};
+use ondadb::ComparatorRef;
+
+/// Shorter keys first, then byte order: `k9 < k10`. A registered comparator
+/// (`Options::comparators`), and visibly not byte order.
+fn shortlex() -> ComparatorRef {
+    Arc::new(FnComparator::new("shortlex", |a: &[u8], b: &[u8]| {
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    }))
+}
+
+/// One comparator's scenario.
+struct OrderCase {
+    comparator: &'static str,
+    /// The family's keys, ascending under `comparator`.
+    keys: Vec<Vec<u8>>,
+    /// Range deletes as index pairs: `(a, b)` is `[keys[a], keys[b])`, so it
+    /// deletes exactly `keys[a..b]`.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl OrderCase {
+    fn cmp(&self) -> ComparatorRef {
+        comparator_by_name(self.comparator).unwrap_or_else(shortlex)
+    }
+
+    /// Which keys the first `n` range deletes cover.
+    fn deleted(&self, n: usize) -> Vec<bool> {
+        (0..self.keys.len())
+            .map(|i| self.ranges[..n].iter().any(|&(a, b)| (a..b).contains(&i)))
+            .collect()
+    }
+}
+
+fn strs(keys: &[&str]) -> Vec<Vec<u8>> {
+    keys.iter().map(|k| k.as_bytes().to_vec()).collect()
+}
+
+/// Every built-in whose `is_bytewise()` is false, and a registered one.
+fn order_cases() -> Vec<OrderCase> {
+    let cases = vec![
+        // Every valid interval is descending bytes.
+        OrderCase {
+            comparator: "reverse",
+            keys: strs(&["k9", "k8", "k7", "k6", "k5", "k4", "k3", "k2", "k1"]),
+            ranges: vec![(2, 5), (6, 8)],
+        },
+        // Byte order in fact (big-endian unsigned), declared otherwise.
+        OrderCase {
+            comparator: "uint64",
+            keys: [0u64, 1, 2, 255, 256, 1 << 32, 1 << 63, u64::MAX]
+                .iter()
+                .map(|n| n.to_be_bytes().to_vec())
+                .collect(),
+            ranges: vec![(1, 3), (4, 7)],
+        },
+        // Negative keys are the greatest bytes and the least integers: an
+        // interval across zero is inverted in byte order, and two intervals on
+        // either side of zero are in the opposite order.
+        OrderCase {
+            comparator: "int64",
+            keys: [i64::MIN, -300, -2, -1, 0, 1, 2, 300, i64::MAX]
+                .iter()
+                .map(|n| n.to_be_bytes().to_vec())
+                .collect(),
+            ranges: vec![(6, 8), (3, 6), (1, 2)],
+        },
+        // `[a, c)` covers `Ab`, `B` and `C`, which byte order puts below `a`;
+        // `[B, d)` does not cover `Z` or `a`, which byte order puts inside it.
+        OrderCase {
+            comparator: "case_insensitive",
+            keys: strs(&["A", "a", "Ab", "B", "b", "C", "c", "D", "d", "Z", "z"]),
+            ranges: vec![(1, 6), (3, 8)],
+        },
+        // `[k9, k12)` is inverted in byte order; `[k1, k8)` holds `k10`,
+        // `k100`, `k11` and `k12` in byte order and none of them here.
+        OrderCase {
+            comparator: "shortlex",
+            keys: strs(&["k1", "k2", "k8", "k9", "k10", "k11", "k12", "k100"]),
+            ranges: vec![(3, 6), (0, 2)],
+        },
+    ];
+    for case in &cases {
+        let cmp = case.cmp();
+        assert_eq!(cmp.name(), case.comparator);
+        assert!(
+            case.keys.windows(2).all(|w| cmp.compare(&w[0], &w[1]).is_lt()),
+            "{}: the scenario's keys are not ascending",
+            case.comparator
+        );
+    }
+    cases
+}
+
+fn order_opts(dir: &std::path::Path, unified: bool) -> Options {
+    let mut opts = Options::new(dir.to_str().unwrap());
+    opts.unified_memtable = unified;
+    opts.comparators = vec![shortlex()];
+    opts
+}
+
+/// Family `r` under the scenario's comparator and a byte-ordered `plain`
+/// beside it, which in the unified layout shares `r`'s memtable and must never
+/// lose a key to one of `r`'s spans.
+fn open_ordered(
+    dir: &std::path::Path,
+    unified: bool,
+    case: &OrderCase,
+) -> (DB, Arc<ColumnFamily>, Arc<ColumnFamily>) {
+    let db = DB::open(order_opts(dir, unified)).unwrap();
+    db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+    let r = db
+        .create_column_family(
+            "r",
+            ColumnFamilyConfig {
+                comparator_name: case.comparator.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let plain = db
+        .create_column_family("plain", ColumnFamilyConfig::default())
+        .unwrap();
+    (db, r, plain)
+}
+
+fn reopen_ordered(
+    dir: &std::path::Path,
+    unified: bool,
+) -> (DB, Arc<ColumnFamily>, Arc<ColumnFamily>) {
+    let db = DB::open(order_opts(dir, unified)).unwrap();
+    let r = db.get_column_family("r").expect("r is catalogued");
+    let plain = db.get_column_family("plain").expect("plain is catalogued");
+    (db, r, plain)
+}
+
+fn put_ordered(db: &DB, r: &Arc<ColumnFamily>, plain: &Arc<ColumnFamily>, case: &OrderCase) {
+    for (i, k) in case.keys.iter().enumerate() {
+        let v = format!("v{i}");
+        db.put(r, k, v.as_bytes(), Duration::ZERO).unwrap();
+        db.put(plain, k, v.as_bytes(), Duration::ZERO).unwrap();
+    }
+}
+
+/// Issue the scenario's `n`th range delete, directly or through a transaction.
+fn delete_ordered(db: &DB, r: &Arc<ColumnFamily>, case: &OrderCase, n: usize, via_txn: bool) {
+    let (a, b) = case.ranges[n];
+    if via_txn {
+        let mut t = db.begin();
+        t.delete_range(r, &case.keys[a], &case.keys[b]).unwrap();
+        t.commit().unwrap();
+    } else {
+        db.delete_range(r, &case.keys[a], &case.keys[b]).unwrap();
+    }
+}
+
+fn collect(mut it: ondadb::Iterator, forward: bool) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if forward {
+        it.seek_to_first();
+    } else {
+        it.seek_to_last();
+    }
+    while it.valid() {
+        out.push(it.key().to_vec());
+        if forward {
+            it.next();
+        } else {
+            it.prev();
+        }
+    }
+    assert!(it.err().is_none(), "{:?}", it.err());
+    if !forward {
+        out.reverse();
+    }
+    out
+}
+
+/// Every read path against the expected survivors: point get, batch get,
+/// unbounded and bounded scans in both directions, and a seek to every key.
+fn check_ordered(
+    db: &DB,
+    r: &Arc<ColumnFamily>,
+    plain: &Arc<ColumnFamily>,
+    case: &OrderCase,
+    deleted: &[bool],
+    ctx: &str,
+) {
+    use std::ops::Bound;
+    let ctx = format!("{}, {ctx}", case.comparator);
+    let n = case.keys.len();
+    let alive = |range: std::ops::Range<usize>| -> Vec<Vec<u8>> {
+        range
+            .filter(|&i| !deleted[i])
+            .map(|i| case.keys[i].clone())
+            .collect()
+    };
+
+    for (i, k) in case.keys.iter().enumerate() {
+        match db.get(r, k) {
+            Ok(v) => {
+                assert!(!deleted[i], "{ctx}: get({k:?}) returned a deleted key");
+                assert_eq!(v, format!("v{i}").into_bytes(), "{ctx}: get({k:?})");
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), "not_found", "{ctx}: get({k:?}): {e}");
+                assert!(deleted[i], "{ctx}: get({k:?}) lost a key outside every range");
+            }
+        }
+    }
+
+    let mut t = db.begin();
+    let refs: Vec<&[u8]> = case.keys.iter().map(Vec::as_slice).collect();
+    for (i, got) in t.multi_get(r, &refs).into_iter().enumerate() {
+        assert_eq!(got.is_ok(), !deleted[i], "{ctx}: multi_get({:?})", case.keys[i]);
+    }
+
+    assert_eq!(collect(t.new_iterator(r), true), alive(0..n), "{ctx}: forward scan");
+    assert_eq!(collect(t.new_iterator(r), false), alive(0..n), "{ctx}: reverse scan");
+    // The same interior window, spelled with each kind of bound.
+    let window = alive(1..n - 1);
+    for (lo, hi) in [
+        (
+            Bound::Included(case.keys[1].as_slice()),
+            Bound::Excluded(case.keys[n - 1].as_slice()),
+        ),
+        (
+            Bound::Excluded(case.keys[0].as_slice()),
+            Bound::Included(case.keys[n - 2].as_slice()),
+        ),
+    ] {
+        for forward in [true, false] {
+            assert_eq!(
+                collect(t.new_iterator_bounded(r, lo, hi), forward),
+                window,
+                "{ctx}: bounded scan, forward={forward}, {lo:?}..{hi:?}"
+            );
+        }
+    }
+    let mut it = t.new_iterator(r);
+    for (i, k) in case.keys.iter().enumerate() {
+        it.seek(k);
+        let want = alive(i..n).into_iter().next();
+        assert_eq!(
+            it.valid().then(|| it.key().to_vec()),
+            want,
+            "{ctx}: seek({k:?})"
+        );
+    }
+    drop(it);
+
+    // The family beside it kept everything.
+    for (i, k) in case.keys.iter().enumerate() {
+        assert_eq!(
+            db.get(plain, k).unwrap(),
+            format!("v{i}").into_bytes(),
+            "{ctx}: plain lost {k:?}"
+        );
+    }
+    assert_eq!(collect(t.new_iterator(plain), true).len(), n, "{ctx}: plain scan");
+    t.rollback().unwrap();
+}
+
+/// A span in the memtable, in a table beside its points, in the memtable over
+/// a table, in a table of its own, after a compaction and after a reopen.
+fn ordered_range_stages(unified: bool, via_txn: bool) {
+    for case in order_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, r, plain) = open_ordered(dir.path(), unified, &case);
+        let ctx = |stage: &str| format!("unified={unified}, txn={via_txn}, {stage}");
+        put_ordered(&db, &r, &plain, &case);
+        check_ordered(&db, &r, &plain, &case, &case.deleted(0), &ctx("no span yet"));
+
+        delete_ordered(&db, &r, &case, 0, via_txn);
+        check_ordered(&db, &r, &plain, &case, &case.deleted(1), &ctx("span in the memtable"));
+        db.flush_memtable(&r).unwrap();
+        check_ordered(&db, &r, &plain, &case, &case.deleted(1), &ctx("span flushed"));
+
+        for n in 1..case.ranges.len() {
+            delete_ordered(&db, &r, &case, n, via_txn);
+        }
+        let all = case.deleted(case.ranges.len());
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("span in the memtable over a table"));
+        db.flush_memtable(&r).unwrap();
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("span in a table of its own"));
+        db.compact(&r).unwrap();
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("compacted"));
+        db.close().unwrap();
+
+        let (db, r, plain) = reopen_ordered(dir.path(), unified);
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("reopened"));
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn range_delete_follows_the_family_comparator() {
+    ordered_range_stages(false, false);
+}
+
+#[test]
+fn unified_range_delete_follows_the_family_comparator() {
+    ordered_range_stages(true, false);
+}
+
+#[test]
+fn unified_txn_range_delete_follows_the_family_comparator() {
+    ordered_range_stages(true, true);
+}
+
+/// Every span of a scenario in **one** memtable generation, so one flush
+/// fragments them together: the fragments it writes must be sorted and
+/// disjoint in the family's order (`Writer::set_range_fragments` asserts it,
+/// and a reader refuses a table whose fragments are not).
+fn ordered_ranges_in_one_flush(unified: bool) {
+    for case in order_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, r, plain) = open_ordered(dir.path(), unified, &case);
+        let ctx = |stage: &str| format!("unified={unified}, one flush, {stage}");
+        put_ordered(&db, &r, &plain, &case);
+        for n in 0..case.ranges.len() {
+            delete_ordered(&db, &r, &case, n, false);
+        }
+        let all = case.deleted(case.ranges.len());
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("memtable"));
+        db.flush_memtable(&r).unwrap();
+        assert!(total_fragments(&r) > 0, "{}: the spans reached a table", case.comparator);
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("flushed"));
+        db.close().unwrap();
+
+        let (db, r, plain) = reopen_ordered(dir.path(), unified);
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("reopened"));
+        db.compact(&r).unwrap();
+        check_ordered(&db, &r, &plain, &case, &all, &ctx("compacted"));
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn range_fragments_of_one_flush_follow_the_family_comparator() {
+    ordered_ranges_in_one_flush(false);
+}
+
+#[test]
+fn unified_range_fragments_of_one_flush_follow_the_family_comparator() {
+    ordered_ranges_in_one_flush(true);
+}
+
+const ORDER_CRASH_ENV: &str = "ONDA_RANGE_ORDER_CRASH";
+
+/// The child half of `*_range_delete_in_the_wal_follows_the_family_comparator`:
+/// the points reach a table, the range deletes only the WAL, and the process
+/// dies. A no-op unless the environment variable is set.
+#[test]
+fn range_order_crash_helper() {
+    let Ok(spec) = std::env::var(ORDER_CRASH_ENV) else {
+        return;
+    };
+    // `<unified>|<case index>|<dir>`
+    let mut parts = spec.splitn(3, '|');
+    let unified = parts.next().unwrap() == "true";
+    let case = &order_cases()[parts.next().unwrap().parse::<usize>().unwrap()];
+    let dir = std::path::Path::new(parts.next().unwrap());
+    let (db, r, plain) = open_ordered(dir, unified, case);
+    put_ordered(&db, &r, &plain, case);
+    db.flush_memtable(&r).unwrap();
+    for n in 0..case.ranges.len() {
+        delete_ordered(&db, &r, case, n, false);
+    }
+    // Simulated crash: no close(), no Drop.
+    std::process::exit(0);
+}
+
+fn ordered_range_crash(unified: bool) {
+    for (index, case) in order_cases().iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["range_order_crash_helper", "--exact", "--nocapture"])
+            .env(
+                ORDER_CRASH_ENV,
+                format!("{unified}|{index}|{}", dir.path().to_str().unwrap()),
+            )
+            .status()
+            .expect("spawn the crash helper");
+        assert!(status.success(), "crash helper child failed");
+
+        let ctx = |stage: &str| format!("unified={unified}, crash, {stage}");
+        let all = case.deleted(case.ranges.len());
+
+        // A read-only open replays the WAL and keeps what it found in sealed
+        // memtables; a checkpoint of it writes those out as tables, the spans
+        // as each family's fragments.
+        let copy = tempfile::tempdir().unwrap();
+        {
+            let mut opts = order_opts(dir.path(), unified);
+            opts.read_only = true;
+            let db = DB::open(opts).unwrap();
+            let r = db.get_column_family("r").unwrap();
+            let plain = db.get_column_family("plain").unwrap();
+            check_ordered(&db, &r, &plain, case, &all, &ctx("replayed read-only"));
+            db.checkpoint(copy.path().join("cp")).unwrap();
+            db.close().unwrap();
+        }
+        let (db, r, plain) = reopen_ordered(&copy.path().join("cp"), unified);
+        check_ordered(&db, &r, &plain, case, &all, &ctx("checkpoint of the read-only open"));
+        db.close().unwrap();
+
+        let (db, r, plain) = reopen_ordered(dir.path(), unified);
+        check_ordered(&db, &r, &plain, case, &all, &ctx("replayed"));
+        // And the replayed spans become durable in their turn.
+        db.flush_memtable(&r).unwrap();
+        check_ordered(&db, &r, &plain, case, &all, &ctx("replayed span flushed"));
+        db.close().unwrap();
+        let (db, r, plain) = reopen_ordered(dir.path(), unified);
+        check_ordered(&db, &r, &plain, case, &all, &ctx("reopened after the flush"));
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn range_delete_in_the_wal_follows_the_family_comparator() {
+    ordered_range_crash(false);
+}
+
+#[test]
+fn unified_range_delete_in_the_wal_follows_the_family_comparator() {
+    ordered_range_crash(true);
+}
+
+/// The conflict side reads the family's order too: a snapshot transaction
+/// that wrote a key a later range delete covers conflicts, and one that wrote
+/// a key outside it (but inside the interval byte order would draw) does not;
+/// a range delete conflicts with a point write committed inside its interval.
+fn ordered_range_conflicts(unified: bool) {
+    for case in order_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, r, plain) = open_ordered(dir.path(), unified, &case);
+        put_ordered(&db, &r, &plain, &case);
+        let ctx = format!("{}, unified={unified}", case.comparator);
+
+        for &(a, b) in &case.ranges {
+            let outside = (0..case.keys.len())
+                .find(|i| !(a..b).contains(i))
+                .expect("a key outside the range");
+            for (i, key) in case.keys.iter().enumerate() {
+                let mut t = db.begin_with_isolation(IsolationLevel::Snapshot);
+                let _ = t.get(&r, &case.keys[outside]); // pins the snapshot; the key may be gone
+                db.delete_range(&r, &case.keys[a], &case.keys[b]).unwrap();
+                t.put(&r, key, b"mine", Duration::ZERO).unwrap();
+                let got = t.commit();
+                if (a..b).contains(&i) {
+                    let e = got.expect_err(&format!("{ctx}: a write to covered {key:?} committed"));
+                    assert_eq!(e.kind(), "conflict", "{ctx}: {e}");
+                } else {
+                    got.unwrap_or_else(|e| panic!("{ctx}: a write to {key:?}, outside: {e}"));
+                }
+            }
+        }
+
+        // The other direction: the point write commits first.
+        let (a, b) = case.ranges[0];
+        let outside = if a > 0 { 0 } else { b };
+        let inside = &case.keys[a];
+        let mut t = db.begin_with_isolation(IsolationLevel::Snapshot);
+        let _ = t.get(&r, &case.keys[outside]); // pins the snapshot; the key may be gone
+        db.put(&r, inside, b"theirs", Duration::ZERO).unwrap();
+        t.delete_range(&r, &case.keys[a], &case.keys[b]).unwrap();
+        let e = t.commit().expect_err("a range delete over a newer write committed");
+        assert_eq!(e.kind(), "conflict", "{ctx}: {e}");
+        assert_eq!(db.get(&r, inside).unwrap(), b"theirs", "{ctx}");
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn range_conflicts_follow_the_family_comparator() {
+    ordered_range_conflicts(false);
+}
+
+#[test]
+fn unified_range_conflicts_follow_the_family_comparator() {
+    ordered_range_conflicts(true);
+}
