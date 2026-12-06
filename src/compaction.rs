@@ -557,7 +557,7 @@ fn density_pick(
     cf: &Arc<ColumnFamily>,
     pass_floor: u64,
 ) -> Option<(CompactionJob, crate::range_lock::RangeGuard)> {
-    // One snapshot for the pick: the trigger and the floor it pairs with.
+    // One snapshot for the pick: the trigger and the minimum it pairs with.
     let tuning = cf.tuning();
     if !tuning.density_enabled() {
         return None;

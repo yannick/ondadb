@@ -367,14 +367,19 @@ impl TableCache {
         self.core.opens.fetch_add(1, Ordering::Relaxed);
 
         let mut shard = self.shard(t.file_id).write();
-        // The family's limit changed while this reader was opening: its
-        // `ColumnFamily::evict_cached_readers` pass may already have swept this shard, so caching
-        // the reader would keep the old limit until an unrelated eviction.
-        // Serve this one read from it and leave the slot for the next open.
-        // Exact: the change is stored before that pass takes this lock.
+        // The family's limit changed while this reader was opening: the
+        // `ColumnFamily::evict_cached_readers` pass may already have swept
+        // this shard, so caching the reader would keep the old limit until an
+        // unrelated eviction. Serve this one caller from it and leave the slot
+        // for the next open. Exact: the change is stored before that pass
+        // takes this lock. The reader is pinned for the same reason an evicted
+        // one held by a caller is (`evict_one_shard`): no cache entry exists
+        // through which a retirement of the table could pin it.
         if t.vlog_cache_limit.load(Ordering::SeqCst) != limit
             && !shard.open.contains_key(&(self.ns, t.file_id))
         {
+            drop(shard);
+            reader.pin_files();
             return Ok(reader);
         }
         // A racing thread may have inserted first; prefer the resident one so
