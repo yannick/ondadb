@@ -21,6 +21,11 @@
 //!     sequence; a commit holds one record per key; a prepare and a
 //!     pessimistic lock, which both need sequences the engine picks, are
 //!     refused.
+//!   * **`alter_column_family`** changes a live family's config through the same
+//!     `SetCfConfig` edit the partition-rule calls write, so neither may build
+//!     its edit from a config that predates the other's; racing a drop it is
+//!     refused, never appended after the `DropCF`; and in managed mode, where
+//!     it writes no data and takes no sequence, it is allowed.
 //!
 //! The three read paths (point, batch and both scan directions) must agree on
 //! every one of them, before and after a flush and a compaction, because each
@@ -2732,5 +2737,204 @@ fn a_commit_decision_that_disagrees_with_its_prepare_is_corruption() {
     let cf = db.get_column_family("a").unwrap();
     assert_eq!(db.visible_seq_for_tests(), first + 1);
     assert_eq!(family(&db, &cf, &["k3", "k9"]), rows(&[("k9", "v")]));
+    db.close().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// `alter_column_family` against the other writers of a family's config
+// ---------------------------------------------------------------------------
+
+/// `alter_column_family` and `add_partition_rule` both replace the whole
+/// config blob (`SetCfConfig`). Racing, each must build its blob from the
+/// other's result: every rule and the last tuning survive, live and after a
+/// reopen.
+#[test]
+fn alter_racing_add_partition_rule_keeps_both() {
+    use ondadb::format::CAP_MANIFEST_EDITS;
+    use ondadb::{ColumnFamilyTuning, PartitionRule};
+    for edits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let db = Arc::new(DB::open(Options::new(path)).unwrap());
+        let cf = db
+            .create_column_family("default", ColumnFamilyConfig::default())
+            .unwrap();
+        if edits {
+            db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+        }
+        const N: u64 = 40;
+        let rules = {
+            let (db, cf) = (db.clone(), cf.clone());
+            std::thread::spawn(move || {
+                for i in 0..N {
+                    db.add_partition_rule(
+                        &cf,
+                        PartitionRule {
+                            prefix: format!("p{i:03}/").into_bytes(),
+                            name: format!("p{i:03}"),
+                        },
+                    )
+                    .unwrap();
+                }
+            })
+        };
+        let alters = {
+            let (db, cf) = (db.clone(), cf.clone());
+            std::thread::spawn(move || {
+                for i in 1..=N {
+                    db.alter_column_family(
+                        &cf,
+                        ColumnFamilyTuning::default()
+                            .periodic_compaction_interval(Duration::from_secs(i))
+                            .tombstone_density_min_entries(i),
+                    )
+                    .unwrap();
+                }
+            })
+        };
+        rules.join().unwrap();
+        alters.join().unwrap();
+        // And a rule change after the last alter: its blob must carry the
+        // altered tuning, or the reopen reverts it.
+        db.add_partition_rule(
+            &cf,
+            PartitionRule {
+                prefix: b"last/".to_vec(),
+                name: "last".into(),
+            },
+        )
+        .unwrap();
+        let check = |cfg: &ColumnFamilyConfig, when: &str| {
+            assert_eq!(cfg.partition_rules.len() as u64, N + 1, "edits={edits} {when}: rules");
+            assert_eq!(
+                cfg.periodic_compaction_interval,
+                Duration::from_secs(N),
+                "edits={edits} {when}: tuning"
+            );
+            assert_eq!(cfg.tombstone_density_min_entries, N, "edits={edits} {when}");
+        };
+        check(&cf.config(), "live");
+        // What a crash now would recover: `close` rewrites the catalog from
+        // live state, which would hide a stale blob in the log.
+        let durable = ondadb::manifest_edit::recover_catalog(dir.path()).unwrap();
+        let blob = &durable.cfs.iter().find(|c| c.name == "default").unwrap().config;
+        check(&ColumnFamilyConfig::decode(blob).unwrap(), "durable");
+        drop(cf);
+        Arc::try_unwrap(db).ok().unwrap().close().unwrap();
+        let db = DB::open(Options::new(path)).unwrap();
+        check(&db.column_family_config("default").unwrap(), "reopened");
+        db.close().unwrap();
+    }
+}
+
+/// An alter racing a drop either lands before the `DropCF` or is refused
+/// with `NotFound` — nothing is appended after the drop, so the next open
+/// replays cleanly and the family is gone. Once refused, always refused.
+#[test]
+fn alter_racing_drop_is_refused_and_leaves_no_stray_edit() {
+    use ondadb::format::CAP_MANIFEST_EDITS;
+    use ondadb::manifest_edit::{decode_records, edit_log_path, Op};
+    use ondadb::ColumnFamilyTuning;
+    for round in 0..8u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let db = Arc::new(DB::open(Options::new(path)).unwrap());
+        // A second family keeps the catalog non-trivial after the drop.
+        db.create_column_family("keep", ColumnFamilyConfig::default())
+            .unwrap();
+        let cf = db
+            .create_column_family("doomed", ColumnFamilyConfig::default())
+            .unwrap();
+        db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+        let alters = {
+            let (db, cf) = (db.clone(), cf.clone());
+            std::thread::spawn(move || {
+                let mut refused = false;
+                for i in 1..=200u64 {
+                    let r = db.alter_column_family(
+                        &cf,
+                        ColumnFamilyTuning::default().tombstone_density_min_entries(i),
+                    );
+                    match r {
+                        Ok(_) => assert!(!refused, "an alter landed after a refusal"),
+                        Err(e) => {
+                            assert_eq!(e.kind(), "not_found", "{e}");
+                            refused = true;
+                        }
+                    }
+                }
+                refused
+            })
+        };
+        std::thread::sleep(Duration::from_micros(200 * round));
+        db.drop_column_family("doomed").unwrap();
+        assert!(alters.join().unwrap(), "the alters outlived the drop");
+        // Nothing names the dropped family after its `DropCF`.
+        let log = std::fs::read(edit_log_path(dir.path())).unwrap();
+        let (records, _) = decode_records(&log).unwrap();
+        let ops: Vec<&Op> = records.iter().flat_map(|r| r.edit.ops.iter()).collect();
+        let dropped_at = ops
+            .iter()
+            .position(|op| matches!(op, Op::DropCf { name } if name == "doomed"))
+            .expect("the drop is in the log");
+        for op in &ops[dropped_at + 1..] {
+            assert!(
+                !matches!(op, Op::SetCfConfig { name, .. } if name == "doomed"),
+                "round {round}: an alter was appended after the drop"
+            );
+        }
+        drop(cf);
+        Arc::try_unwrap(db).ok().unwrap().close().unwrap();
+        let db = DB::open(Options::new(path)).unwrap();
+        assert!(db.get_column_family("doomed").is_none());
+        assert!(db.get_column_family("keep").is_some());
+        db.close().unwrap();
+    }
+}
+
+/// Managed sequence mode refuses every path that would allocate a sequence;
+/// `alter_column_family` writes no data and takes none, so it is allowed,
+/// and the managed catalog state it rewrites beside the config is untouched.
+#[test]
+fn managed_mode_allows_alter_column_family() {
+    use ondadb::{ColumnFamilyTuning, Compression};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let managed = |path: &str| {
+        let mut opts = Options::new(path);
+        opts.managed_mode = true;
+        DB::open(opts).unwrap()
+    };
+    let db = managed(path);
+    let cf = db
+        .create_column_family("c", ColumnFamilyConfig::default())
+        .unwrap();
+    let mut t = db.begin();
+    t.put(&cf, b"k", b"v1", Duration::ZERO).unwrap();
+    t.commit_at(10).unwrap();
+    let altered = db
+        .alter_column_family(
+            &cf,
+            ColumnFamilyTuning::default()
+                .compression(Compression::Zstd)
+                .tombstone_density_trigger(0.5),
+        )
+        .unwrap();
+    assert_eq!(altered.compression, Compression::Zstd);
+    let mut t = db.begin();
+    t.put(&cf, b"k", b"v2", Duration::ZERO).unwrap();
+    t.commit_at(11).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    assert_eq!(db.get_at_seq(&cf, b"k", 10).unwrap(), b"v1");
+    drop(cf);
+    db.close().unwrap();
+
+    let db = managed(path);
+    let cfg = db.column_family_config("c").unwrap();
+    assert_eq!(cfg.compression, Compression::Zstd);
+    assert_eq!(cfg.tombstone_density_trigger, 0.5);
+    let cf = db.get_column_family("c").unwrap();
+    assert_eq!(db.get_at_seq(&cf, b"k", 11).unwrap(), b"v2");
+    drop(cf);
     db.close().unwrap();
 }

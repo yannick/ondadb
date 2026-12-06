@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+### Altering a live column family
+
+- **`DB::alter_column_family(cf, ColumnFamilyTuning)`** changes a defined subset
+  of a live family's options, durably and without a reopen, and returns the
+  resulting effective config: the maintenance triggers
+  (`periodic_compaction_interval`, `tombstone_density_trigger`,
+  `tombstone_density_min_entries`), the write-side policy (`compression`,
+  `compression_per_level`, `enable_prefix_delta_keys`), the vlog value cache
+  limit (`max_cached_vlog_value_bytes`) and write pacing
+  (`soft_pending_compaction_bytes`, `hard_pending_compaction_bytes`). The
+  fields of one call are validated together with the rest of the config and
+  land in one `SetCfConfig` catalog edit, durable before any reader sees the
+  new values; a call that changes nothing writes nothing, so reconciling on
+  every open is free. No format change: every option already had its config
+  tag, and a 0.23.0 binary reads an altered directory.
+- **What takes effect when.** Write-side options apply to tables written
+  after the call; nothing is rewritten (`compact_range` does that on request).
+  A job already running finishes on the values it started with: every
+  compaction, flush and ingestion writer now reads the alterable options once,
+  at construction. A changed interval or density option schedules the family's
+  compaction once, so an idle family is re-evaluated without a write; the
+  periodic scan cadence is recomputed over all families, so a lengthened or
+  disabled interval also stops costing scans. Raising or disabling the hard
+  limit releases writers parked on it. A changed vlog cache limit drops the
+  family's readers from the table cache; a reader an open iterator holds keeps
+  the old limit until released.
+- **Refusals.** `ReadOnly` on a read-only handle (including every 0.9 or wavesdb
+  directory opened read-only), `Poisoned`, `NotFound` for a dropped or cleared
+  family, `InvalidArgs` for a config that fails validation (a periodic interval
+  on FIFO, a negative density trigger, soft above hard, a vlog limit below the
+  separation threshold) or for turning prefix-delta on without
+  `CAPS_PREFIX_DELTA_WRITE` — the call never claims a capability. A periodic
+  interval without `CAP_PERIODIC_AGE` is persisted and stays inert, as at
+  create. Allowed in managed sequence mode.
+- **`ColumnFamilyTuning`** is `#[non_exhaustive]` with chainable setters;
+  **`ColumnFamilyTuning::diff(current, desired)`** returns the tuning that moves
+  one config to the other plus the names of the create-only fields that differ.
+- **Fix:** `add_partition_rule` / `remove_partition_rule` built their edit from
+  the create-time config plus the live rules; they now start from the
+  effective config, so a rule change cannot revert an earlier alter on disk.
+
 ## 0.23.0 — 2026-12-05
 
 ### Managed sequence mode

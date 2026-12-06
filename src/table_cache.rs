@@ -109,10 +109,14 @@ pub(crate) struct TableRef {
     pub bc: Arc<BlockCache>,
     pub file_id: u64,
     pub cmp: ComparatorRef,
-    /// The owning family's `max_cached_vlog_value_bytes`. Carried on the ref
-    /// because the table cache opens readers lazily, long after the family
-    /// that named the table is out of scope.
-    pub vlog_cache_limit: usize,
+    /// The owning family's live `max_cached_vlog_value_bytes`, shared with the
+    /// family. Carried on the ref because the table cache opens readers
+    /// lazily, long after the family that named the table is out of scope; an
+    /// `Arc` rather than a copy so a reader opened after
+    /// [`DB::alter_column_family`](crate::DB::alter_column_family) changes it
+    /// gets the new value. Read once per open: the reader keeps what it was
+    /// opened with.
+    pub vlog_cache_limit: Arc<AtomicUsize>,
     /// Background-IO admission for reads served by this table's reader, or
     /// `None` when unlimited.
     pub io_limiter: Option<Arc<dyn crate::ioctrl::IoLimiter>>,
@@ -348,13 +352,14 @@ impl TableCache {
         }
 
         // `Reader::open` already yields an `Arc`.
+        let limit = t.vlog_cache_limit.load(Ordering::SeqCst);
         let reader = Reader::open_profiled(
             &t.klog,
             Arc::clone(&t.storage),
             Arc::clone(&t.bc),
             t.file_id,
             t.cmp.clone(),
-            t.vlog_cache_limit,
+            limit,
             t.io_limiter.clone(),
             t.format,
         )?;
@@ -362,6 +367,21 @@ impl TableCache {
         self.core.opens.fetch_add(1, Ordering::Relaxed);
 
         let mut shard = self.shard(t.file_id).write();
+        // The family's limit changed while this reader was opening: the
+        // `ColumnFamily::evict_cached_readers` pass may already have swept
+        // this shard, so caching the reader would keep the old limit until an
+        // unrelated eviction. Serve this one caller from it and leave the slot
+        // for the next open. Exact: the change is stored before that pass
+        // takes this lock. The reader is pinned for the same reason an evicted
+        // one held by a caller is (`evict_one_shard`): no cache entry exists
+        // through which a retirement of the table could pin it.
+        if t.vlog_cache_limit.load(Ordering::SeqCst) != limit
+            && !shard.open.contains_key(&(self.ns, t.file_id))
+        {
+            drop(shard);
+            reader.pin_files();
+            return Ok(reader);
+        }
         // A racing thread may have inserted first; prefer the resident one so
         // both callers share a single decode.
         let out = match shard.open.get(&(self.ns, t.file_id)) {
@@ -406,6 +426,30 @@ impl TableCache {
             self.core.open_count.fetch_sub(1, Ordering::Relaxed);
         }
         out
+    }
+
+    /// Drop `file_id`'s reader from the cache as an ordinary eviction would:
+    /// a reader someone still holds (an open iterator, a read in flight) keeps
+    /// working, with its files pinned so a later retirement of the table
+    /// cannot pull them from under it, and is never closed here. The next
+    /// `get` opens a fresh reader.
+    pub(crate) fn evict(&self, file_id: u64) {
+        let removed = {
+            let mut shard = self.shard(file_id).write();
+            let removed = shard.open.remove(&(self.ns, file_id));
+            if let Some(e) = &removed {
+                self.core.open_bytes.fetch_sub(e.bytes, Ordering::Relaxed);
+                self.core.open_count.fetch_sub(1, Ordering::Relaxed);
+                self.core.closes.fetch_add(1, Ordering::Relaxed);
+            }
+            removed
+        };
+        // Outside the lock, as in `evict_one_shard`: pinning may open a file.
+        if let Some(e) = removed {
+            if Arc::strong_count(&e.reader) > 1 {
+                e.reader.pin_files();
+            }
+        }
     }
 
     /// Drop every reader of namespace `ns`, returning them for the caller to

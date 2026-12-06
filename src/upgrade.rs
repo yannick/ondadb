@@ -933,7 +933,8 @@ mod rebuild {
     ) -> Result<Option<SstMeta>> {
         let reader = cf.open_reader_for(src)?;
         let fragments = reader.range_fragments().to_vec();
-        let mut wo = crate::compaction::cf_writer_opts(cf, &cf.cmp(), src.level, bottom);
+        let mut wo =
+            crate::compaction::cf_writer_opts(cf, &cf.tuning(), &cf.cmp(), src.level, bottom);
         // A table the source wrote extended (kind-bearing) stays extended
         // whatever the family's current gates say: its merge operands or
         // fragments have nowhere else to live.

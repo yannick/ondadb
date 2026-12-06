@@ -533,7 +533,7 @@ fn periodic_pick(
     db: &Arc<DbInner>,
     cf: &Arc<ColumnFamily>,
 ) -> Option<(CompactionJob, crate::range_lock::RangeGuard)> {
-    if cf.opts.periodic_compaction_interval.is_zero()
+    if cf.tuning().periodic_compaction_interval.is_zero()
         || db.caps() & crate::format::CAP_PERIODIC_AGE == 0
     {
         return None;
@@ -557,8 +557,9 @@ fn density_pick(
     cf: &Arc<ColumnFamily>,
     pass_floor: u64,
 ) -> Option<(CompactionJob, crate::range_lock::RangeGuard)> {
-    let trigger = cf.opts.tombstone_density_trigger;
-    if trigger <= 0.0 || trigger.is_nan() {
+    // One snapshot for the pick: the trigger and the minimum it pairs with.
+    let tuning = cf.tuning();
+    if !tuning.density_enabled() {
         return None;
     }
     let oldest_snapshot = db.retention_floor();
@@ -566,8 +567,8 @@ fn density_pick(
         dense_tables(
             db,
             levels,
-            trigger,
-            cf.opts.tombstone_density_min_entries,
+            tuning.tombstone_density_trigger,
+            tuning.tombstone_density_min_entries,
             oldest_snapshot,
             pass_floor,
         )
@@ -586,8 +587,8 @@ fn density_pick(
 /// one relaxed branch for a family with the trigger off and a walk over the
 /// level metadata otherwise.
 pub(crate) fn density_due(db: &DbInner, cf: &Arc<ColumnFamily>) -> bool {
-    let trigger = cf.opts.tombstone_density_trigger;
-    if trigger <= 0.0 || trigger.is_nan() {
+    let tuning = cf.tuning();
+    if !tuning.density_enabled() {
         return false;
     }
     let oldest_snapshot = db.retention_floor();
@@ -595,8 +596,8 @@ pub(crate) fn density_due(db: &DbInner, cf: &Arc<ColumnFamily>) -> bool {
         !dense_tables(
             db,
             levels,
-            trigger,
-            cf.opts.tombstone_density_min_entries,
+            tuning.tombstone_density_trigger,
+            tuning.tombstone_density_min_entries,
             oldest_snapshot,
             u64::MAX,
         )
@@ -669,7 +670,7 @@ pub(crate) fn periodic_candidate(
     cf: &Arc<ColumnFamily>,
     now: i64,
 ) -> Option<(usize, Arc<SstHandle>)> {
-    let interval = cf.opts.periodic_compaction_interval;
+    let interval = cf.tuning().periodic_compaction_interval;
     if interval.is_zero() {
         return None;
     }
@@ -1445,6 +1446,11 @@ struct CompactionOutputBuilder<'a> {
     /// oldest input's age forward would leave the output instantly eligible
     /// again, which is the loop the design calls out.
     last_compaction_time: Option<i64>,
+    /// The job's one snapshot of the family's alterable options
+    /// ([`FrozenJob::tuning`]): every output of the job is written with the
+    /// same codec and block encoding, whatever `alter_column_family` does
+    /// meanwhile.
+    tuning: Arc<crate::tuning::LiveTuning>,
     partitioner: Option<crate::config::PartitionResolver>,
     current: Option<CurrentOutput>,
     outputs: Vec<SstMeta>,
@@ -1487,6 +1493,7 @@ struct CompactionOutputBuilder<'a> {
 }
 
 impl<'a> CompactionOutputBuilder<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         db: &'a Arc<DbInner>,
         cf: &'a Arc<ColumnFamily>,
@@ -1494,6 +1501,7 @@ impl<'a> CompactionOutputBuilder<'a> {
         target: usize,
         bottom: bool,
         carry_entry_time: Option<i64>,
+        tuning: Arc<crate::tuning::LiveTuning>,
         partitioner: Option<crate::config::PartitionResolver>,
     ) -> Self {
         Self {
@@ -1506,6 +1514,7 @@ impl<'a> CompactionOutputBuilder<'a> {
             carry_entry_time,
             last_compaction_time: (db.caps() & crate::format::CAP_PERIODIC_AGE != 0)
                 .then(|| db.now()),
+            tuning,
             partitioner,
             current: None,
             outputs: Vec::new(),
@@ -1614,7 +1623,13 @@ impl<'a> CompactionOutputBuilder<'a> {
         let klog = self.cf.klog_path(id);
         let writer = match Writer::new(
             &klog,
-            cf_writer_opts(self.cf, self.cmp, self.target as u32, self.bottom),
+            cf_writer_opts(
+                self.cf,
+                &self.tuning,
+                self.cmp,
+                self.target as u32,
+                self.bottom,
+            ),
         )
         .map(|w| {
             w.with_limiter(self.cf.ctx.io_limiter.clone())
@@ -1853,6 +1868,10 @@ struct FrozenJob {
     above: Option<crate::column_family::AboveInputs>,
     /// `max_entry_time` carried onto every output, from the inputs.
     carry_entry_time: Option<i64>,
+    /// The family's alterable options, read once when the job froze and
+    /// shared by every span, so one job never writes two codecs or two block
+    /// encodings (`DB::alter_column_family` takes effect at the next job).
+    tuning: Arc<crate::tuning::LiveTuning>,
     partitioner: Option<crate::config::PartitionResolver>,
     filter: Option<crate::column_family::CompactionFilterFn>,
     /// The family's merge operator when this job may fold operand chains with
@@ -1918,6 +1937,7 @@ impl FrozenJob {
                 .iter()
                 .filter_map(|handle| handle.meta.max_entry_time)
                 .max(),
+            tuning: cf.tuning(),
             // Only bottom output is partition-cut. Snapshot the resolver once
             // so a concurrent rule addition cannot change boundaries during
             // this run.
@@ -2096,6 +2116,7 @@ fn run_span(
         target,
         frozen.bottom,
         frozen.carry_entry_time,
+        Arc::clone(&frozen.tuning),
         frozen.partitioner.clone(),
     )
     .with_fragments(retained, span_hi.map(<[u8]>::to_vec));
@@ -2978,20 +2999,25 @@ pub(crate) fn target_is_bottom<T>(levels: &[Vec<T>], target: usize) -> bool {
     target >= num_levels - 1 && levels.iter().skip(target + 1).all(|level| level.is_empty())
 }
 
+/// Writer options for a compaction (or upgrade) output of `cf` into
+/// `target_level`. The alterable options come from `tuning`, the caller's one
+/// snapshot for the whole job, never from `cf` here: a job that read them
+/// per output file could cut its outputs with two codecs.
 pub(crate) fn cf_writer_opts(
     cf: &Arc<ColumnFamily>,
+    tuning: &crate::tuning::LiveTuning,
     cmp: &ComparatorRef,
     target_level: u32,
     bottom: bool,
 ) -> crate::sst::WriterOptions {
     // Same gate as flush/ingest: the option alone never produces a delta
     // table, the durably-enabled capability is what authorizes it.
-    let prefix_delta = cf.opts.enable_prefix_delta_keys
+    let prefix_delta = tuning.enable_prefix_delta_keys
         && cf.ctx.caps.load(std::sync::atomic::Ordering::SeqCst)
             & crate::format::CAPS_PREFIX_DELTA_WRITE
             == crate::format::CAPS_PREFIX_DELTA_WRITE;
     crate::sst::WriterOptions {
-        compression: cf.opts.compression_for_level(target_level),
+        compression: tuning.compression_for_level(target_level),
         compression_rules: cf.opts.compression_rules.clone(),
         cmp: cmp.clone(),
         enable_bloom: cf.opts.enable_bloom_filter,

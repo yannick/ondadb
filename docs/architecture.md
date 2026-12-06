@@ -28,6 +28,7 @@ type/function names — grep for them; line numbers rot.
 | `table_cache.rs` | `TableCache`: sharded (CLOCK) LRU of open SSTable readers, bounding resident index+bloom memory by reader count (`max_open_readers`) and byte budget (`max_open_reader_bytes`); the `max_open_files` equivalent |
 | `iterator.rs` | `ChildIter` enum (Mem/Sst), heap `MergingIter`, public `Iterator` with MVCC collapse, pinned-block borrowed keys/values and the merge-operand arena (1.1) |
 | `tailing.rs` | `TailingIterator`: forward-only keyspace tail that refreshes past its own end (not a change feed) |
+| `tuning.rs` | `ColumnFamilyTuning` and the live tuning of a family (`DB::alter_column_family`): the alterable options as one immutable snapshot per family (`TuningCell`), read once per job |
 | `compaction.rs` | Leveled compaction: pick level, k-way merge, kind-aware version collapse, tombstone/TTL GC, merge-operand folding (1.1), compaction filters; bottom-level output cut at partition boundaries; FIFO style (oldest-table eviction) |
 | `ingest.rs` | Bulk ingestion: pre-sorted stream → L0 SSTables directly (no WAL/memtable); atomic install at `finish()` |
 | `manifest.rs` | Durable catalog (`MANIFEST`): next file id, global seq, per-CF config blob + SST set (incl. per-table partition/tier/max-entry-time via the append-tolerant tail); crash-atomic save |
@@ -807,6 +808,61 @@ finishes on the rules it snapshotted. Live-added rules are persisted through
 `effective_config()` in the manifest config blob (the durable `opts` copy is
 otherwise immutable), so they survive reopen.
 
+## Live vs create-time config (`tuning.rs`, `DB::alter_column_family`)
+
+A family has two views of its configuration:
+
+- **`ColumnFamily::opts`** — the config it was created (or last opened)
+  with. Immutable. Everything that defines the meaning of bytes on disk is
+  read from here: comparator, merge operator, partition scheme, compaction
+  style, `klog_value_threshold`, `use_btree`, sync mode and the rest.
+- **The live state** — the partition rules (`live_partition_rules`, above)
+  and the **alterable options** (`live_tuning`, a `tuning::TuningCell`):
+  `periodic_compaction_interval`, the two tombstone-density options,
+  `compression` / `compression_per_level`, `enable_prefix_delta_keys`,
+  `max_cached_vlog_value_bytes` and the soft/hard pending-compaction limits.
+  None of them changes how existing bytes read, so they can change under a
+  running family without a rewrite or a capability.
+
+`effective_config()` is `opts` overlaid with both, and it is what every
+encoder of a family's config uses — the `CreateCf`/`SetCfConfig` ops, the
+snapshot `write_snapshot` builds (so the pre-2.2 full rewrite carries a change
+too), checkpoints, `freeze_part`, copy and clear (a cleared family is
+re-created from it, so it keeps an altered config). The partition-rule calls
+build their candidate from it as well: built from `opts`, a rule change would
+write a blob that reverts an earlier alter.
+
+**No production code reads an alterable field from `opts`.** Readers go
+through `ColumnFamily::tuning()`, which hands out one immutable
+`Arc<LiveTuning>` snapshot, and **a job reads it once**: a compaction at
+`FrozenJob::new` (every span and every output file of the job uses that
+snapshot through `cf_writer_opts`), a flush or ingestion writer at
+`ColumnFamily::writer_opts`, a picker pass once per pick. So a change mid-job
+can never produce a table with two codecs. The two values read on every
+commit — the soft and hard pending-compaction limits — are mirrored into
+atomics, and the vlog cache limit into an `Arc<AtomicUsize>` every `TableRef`
+of the family shares, read when a reader opens.
+`tuning::tests::no_production_reader_of_an_alterable_field_reads_opts` greps
+the sources and fails on a new `cf.opts.<alterable>` read.
+
+`DB::alter_column_family` holds `cf_lifecycle_mu` across plan and publish
+(as the partition-rule calls do), overlays the request on `effective_config()`,
+validates the whole result, returns early without an edit when nothing
+changes, and commits one `SetCfConfig` through `catalog_txn_for` — refused with
+`NotFound` if the family was dropped or cleared — whose publish closure
+installs the new snapshot (`publish_tuning`, which demands the `Publish`
+token). The pre-2.2 path publishes before its full rewrite, so the call
+passes a rollback that reinstalls the old snapshot if the rewrite fails.
+After the durable edit: the periodic cadence is recomputed over every live
+family (`recompute_periodic_check`, lowering or raising it); a change to a
+picker input sends the family on `compact_tx` once; raising or disabling the
+hard limit wakes the writers parked on it; a changed vlog cache limit drops
+the family's readers from the table cache (`TableCache::evict`, which pins a
+held reader's files exactly as an ordinary eviction does and never closes
+it), and `TableCache::get` does not cache a reader whose limit changed while
+it was opening. A reader someone already holds keeps the old limit until it
+is released.
+
 ## Storage tiers (`storage.rs`)
 
 All SSTable file access flows through the `Storage` trait — the seam that
@@ -1015,6 +1071,7 @@ one by reference:
 | `swap_bottom_tables` | `column_family.rs` | the part-mover flip |
 | `remove_l0_tables` | `column_family.rs` | FIFO eviction |
 | `append_partition_rule` / `remove_partition_rule` | `column_family.rs` | live partition rules |
+| `publish_tuning` | `column_family.rs` | the live alterable options (`alter_column_family`) |
 | `register_cf` / `unregister_cf` | `db.rs` | the CF registries |
 | `publish_instance_nonce` / `publish_wal_layout` | `db.rs` | the two scalar catalog fields |
 
@@ -1035,7 +1092,8 @@ nothing; and once the edit is durable nothing is rolled back, because rolling
 back committed state is how a catalog comes to name files a later step deletes.
 
 `cf_lifecycle_mu` serializes the catalog-shape changes that validate before they
-publish — CF create / create-many / drop / clear, and partition-rule add/remove.
+publish — CF create / create-many / drop / clear, partition-rule add/remove,
+and `alter_column_family`.
 Those held `cfs.write()` across validation and insert before 2.2; they cannot
 now, because the insert happens inside `catalog_txn`, which takes `manifest_mu`
 and then `cfs.read()`. Lock order: `cf_lifecycle_mu` → `manifest_mu` → `cfs` →

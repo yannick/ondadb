@@ -1005,6 +1005,12 @@ pub struct ColumnFamily {
     /// mid-run only affects the *next* bottom compaction — write-side-only
     /// semantics: existing bottom files keep the stamps they were cut with.
     live_partition_rules: RwLock<Vec<PartitionRule>>,
+    /// The live values of the alterable options ([`crate::DB::alter_column_family`]),
+    /// seeded from `opts` at create/load. From then on this is the runtime
+    /// authority for those fields: `opts` keeps the create-time config and
+    /// no production code reads an alterable field from it (see
+    /// [`crate::tuning`]).
+    live_tuning: crate::tuning::TuningCell,
     cmp: ComparatorRef,
 
     state: RwLock<CfState>,
@@ -1169,7 +1175,7 @@ impl ColumnFamily {
             bc: self.ctx.bc.clone(),
             file_id: meta.id,
             cmp: self.cmp.clone(),
-            vlog_cache_limit: self.opts.max_cached_vlog_value_bytes,
+            vlog_cache_limit: self.live_tuning.vlog_cache_limit(),
             io_limiter: self.ctx.io_limiter.clone(),
             format: self.ctx.format,
             catalog_caps: meta.table_caps,
@@ -1191,7 +1197,9 @@ impl ColumnFamily {
             self.ctx.bc.clone(),
             meta.id,
             self.cmp.clone(),
-            self.opts.max_cached_vlog_value_bytes,
+            self.live_tuning
+                .vlog_cache_limit()
+                .load(Ordering::SeqCst),
             self.ctx.io_limiter.clone(),
             self.ctx.format,
         )?;
@@ -1233,6 +1241,7 @@ impl ColumnFamily {
             Some(Arc::new(w))
         };
         let live_partition_rules = RwLock::new(opts.partition_rules.clone());
+        let live_tuning = crate::tuning::TuningCell::new(&opts);
         let cf = Arc::new(ColumnFamily {
             ctx,
             id: unified_id,
@@ -1240,6 +1249,7 @@ impl ColumnFamily {
             dir,
             opts,
             live_partition_rules,
+            live_tuning,
             cmp: cmp.clone(),
             state: RwLock::new(CfState {
                 mem,
@@ -1306,6 +1316,8 @@ impl ColumnFamily {
                 table.id, table.level, MAX_MANIFEST_LEVEL
             )));
         }
+        // Ahead of the handles: each carries the live vlog cache limit.
+        let live_tuning = crate::tuning::TuningCell::new(&opts);
         let mut max_level = 1usize;
         for s in ssts {
             max_level = max_level.max(s.level as usize + 1);
@@ -1335,7 +1347,7 @@ impl ColumnFamily {
                 bc: ctx.bc.clone(),
                 file_id: s.id,
                 cmp: cmp.clone(),
-                vlog_cache_limit: opts.max_cached_vlog_value_bytes,
+                vlog_cache_limit: live_tuning.vlog_cache_limit(),
                 io_limiter: ctx.io_limiter.clone(),
                 format: ctx.format,
                 catalog_caps: s.table_caps,
@@ -1442,6 +1454,7 @@ impl ColumnFamily {
             dir,
             opts,
             live_partition_rules,
+            live_tuning,
             cmp: cmp.clone(),
             state: RwLock::new(CfState {
                 mem,
@@ -1535,7 +1548,7 @@ impl ColumnFamily {
 
     /// Is compaction debt at or above the hard ceiling, where commits block?
     pub(crate) fn over_hard_compaction_limit(&self) -> bool {
-        let hard = self.opts.hard_pending_compaction_bytes;
+        let hard = self.live_tuning.hard_pending_compaction_bytes();
         hard != 0 && self.compaction_debt.load(Ordering::Relaxed) >= hard
     }
 
@@ -1556,7 +1569,7 @@ impl ColumnFamily {
     /// delay is deliberately small and per-commit — it shapes the ingest rate
     /// rather than stopping it, leaving the hard ceiling to do the stopping.
     fn pace_for_compaction_debt(&self) {
-        let soft = self.opts.soft_pending_compaction_bytes;
+        let soft = self.live_tuning.soft_pending_compaction_bytes();
         if soft == 0 || self.ctx.closing.load(Ordering::Relaxed) {
             return;
         }
@@ -1564,7 +1577,7 @@ impl ColumnFamily {
         if debt <= soft {
             return;
         }
-        let hard = self.opts.hard_pending_compaction_bytes;
+        let hard = self.live_tuning.hard_pending_compaction_bytes();
         // Fraction of the way from soft to hard, in [0, 1]. With no hard
         // ceiling configured there is no span to interpolate over, so pace at
         // the floor and let debt be bounded by whatever the operator intended.
@@ -2205,16 +2218,19 @@ impl ColumnFamily {
     }
 
     fn writer_opts(&self, expected: usize) -> WriterOptions {
+        // One snapshot of the alterable options per writer: the table this
+        // writer produces carries one codec and one block encoding.
+        let tuning = self.tuning();
         // Delta output is the option AND the durable capability: the bit
         // reaches the manifest before the first byte using it exists, so a
         // binary too old to decode the footer flag refuses the whole database
         // rather than reading delta bytes as legacy ones.
-        let prefix_delta = self.opts.enable_prefix_delta_keys
+        let prefix_delta = tuning.enable_prefix_delta_keys
             && self.ctx.caps.load(Ordering::SeqCst) & crate::format::CAPS_PREFIX_DELTA_WRITE
                 == crate::format::CAPS_PREFIX_DELTA_WRITE;
         WriterOptions {
             // Flush and ingestion always write L0.
-            compression: self.opts.compression_for_level(0),
+            compression: tuning.compression_for_level(0),
             compression_rules: self.opts.compression_rules.clone(),
             cmp: self.cmp.clone(),
             enable_bloom: self.opts.enable_bloom_filter,
@@ -4059,15 +4075,66 @@ impl ColumnFamily {
     }
 
     /// The effective durable config: `opts` with its partition rules replaced by
-    /// the live set. Every path that (re)encodes the config for persistence —
-    /// the `CreateCf`/`SetCfConfig` ops `DbInner::catalog_txn` makes durable,
-    /// the snapshot `DbInner::persist_manifest` rebuilds from them, `freeze_part`,
-    /// CF copy/clear — goes through this so a live-added rule round-trips across
-    /// reopen.
+    /// the live set and its alterable options by the live tuning. Every path
+    /// that (re)encodes the config for persistence — the `CreateCf`/`SetCfConfig`
+    /// ops `DbInner::catalog_txn` makes durable, the snapshot
+    /// `DbInner::persist_manifest` rebuilds from them (also the pre-2.2 full
+    /// rewrite), `freeze_part`, CF copy/clear — goes through this so a live
+    /// change round-trips across reopen.
     pub(crate) fn effective_config(&self) -> ColumnFamilyConfig {
         let mut cfg = self.opts.clone();
         cfg.partition_rules = self.live_partition_rules.read().clone();
+        self.live_tuning.snapshot().write_into(&mut cfg);
         cfg
+    }
+
+    /// One snapshot of the alterable options. A job reads it once, at
+    /// construction, and keeps it.
+    pub(crate) fn tuning(&self) -> Arc<crate::tuning::LiveTuning> {
+        self.live_tuning.snapshot()
+    }
+
+    /// The config `tuning` would leave this family with, validated as a whole:
+    /// the live config with `tuning`'s fields overlaid. In-memory only, and
+    /// nothing is published; the caller holds `DbInner::cf_lifecycle_mu`
+    /// across this and [`publish_tuning`](Self::publish_tuning), as the
+    /// partition-rule calls do.
+    pub(crate) fn plan_tuning(
+        &self,
+        tuning: &crate::tuning::ColumnFamilyTuning,
+    ) -> Result<ColumnFamilyConfig> {
+        let mut candidate = self.effective_config();
+        tuning.apply_to(&mut candidate);
+        candidate.validate().map_err(OndaError::InvalidArgs)?;
+        Ok(candidate)
+    }
+
+    /// Publication half of [`plan_tuning`](Self::plan_tuning): install the
+    /// alterable values of `candidate` and return the ones they replace. A
+    /// publication primitive: reachable only from a `catalog_txn` publish (or
+    /// rollback) closure.
+    pub(crate) fn publish_tuning(
+        &self,
+        candidate: crate::tuning::LiveTuning,
+        _p: &crate::db::Publish,
+    ) -> Arc<crate::tuning::LiveTuning> {
+        self.live_tuning.replace(candidate)
+    }
+
+    /// Drop this family's readers from the table cache, so the next read
+    /// opens each table with the live vlog cache limit. A reader someone holds
+    /// stays valid under its holder (the cache only drops its reference, and
+    /// pins the files of a held one exactly as an ordinary eviction does).
+    pub(crate) fn evict_cached_readers(&self) {
+        let ids: Vec<u64> = self.with_levels(|levels| {
+            levels
+                .iter()
+                .flat_map(|level| level.iter().map(|t| t.meta.id))
+                .collect()
+        });
+        for id in ids {
+            self.ctx.tables.evict(id);
+        }
     }
 
     /// Public read-only view of the effective durable config (see
@@ -4087,9 +4154,10 @@ impl ColumnFamily {
         &self,
         rule: &PartitionRule,
     ) -> Result<ColumnFamilyConfig> {
-        let rules = self.live_partition_rules.read();
-        let mut candidate = self.opts.clone();
-        candidate.partition_rules = rules.clone();
+        // From the effective config, so the candidate also carries the live
+        // tuning: built from `opts`, the edit would revert an earlier
+        // `alter_column_family` on disk.
+        let mut candidate = self.effective_config();
         candidate.partition_rules.push(rule.clone());
         candidate.validate().map_err(OndaError::InvalidArgs)?;
         Ok(candidate)
@@ -4110,11 +4178,10 @@ impl ColumnFamily {
     /// so already-materialized bottom parts keep their stamps until a later
     /// compaction rewrites them.
     pub(crate) fn plan_partition_rule_removal(&self, prefix: &[u8]) -> Result<ColumnFamilyConfig> {
-        let rules = self.live_partition_rules.read();
-        let mut candidate = self.opts.clone();
-        candidate.partition_rules = rules.clone();
+        let mut candidate = self.effective_config();
+        let before = candidate.partition_rules.len();
         candidate.partition_rules.retain(|r| r.prefix != prefix);
-        if candidate.partition_rules.len() == rules.len() {
+        if candidate.partition_rules.len() == before {
             return Err(OndaError::NotFound);
         }
         Ok(candidate)
