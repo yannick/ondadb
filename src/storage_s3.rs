@@ -51,14 +51,14 @@ fn is_ok(code: u16) -> bool {
 
 /// Maximum attempts for one idempotent S3 request (1 try + up to 3 retries).
 ///
-/// rust-s3 0.35's tokio backend drives a raw `hyper::Client` (hyper 0.14) with
+/// rust-s3's tokio backend drives a `reqwest::Client` (hyper underneath) with
 /// the default keep-alive connection pool and **no retry**. When the store —
 /// MinIO here, or the NAT in front of it — closes a pooled idle connection
 /// before hyper's own 90 s idle timeout, the next request that reuses that
 /// connection dies mid-flight with `hyper::Error(IncompleteMessage)`, whose
 /// message is the classic "connection closed before message completed"
 /// (hyperium/hyper#2136). A bodied PUT is the most exposed request because
-/// hyper 0.14 will not silently replay it. rust-s3 0.35 exposes no hook to tune
+/// hyper will not silently replay it. rust-s3 exposes no hook to tune
 /// the pool, so a bounded retry at this layer is the available lever — and it is
 /// safe here because **every** request this backend issues is idempotent
 /// (whole-object PUT, range GET, HEAD, server-side COPY, DELETE, prefix LIST),
@@ -75,7 +75,7 @@ fn backoff_delay(attempt: u32) -> std::time::Duration {
 
 /// A transport-level failure that is safe to retry for an **idempotent**
 /// request. hyper surfaces the keep-alive reuse race (server dropped a pooled
-/// idle connection) as [`S3Error::Hyper`] — "connection closed before message
+/// idle connection) as [`S3Error::Reqwest`] — "connection closed before message
 /// completed"; a reset / broken pipe mid-request arrives as [`S3Error::Io`].
 /// Both mean the request did not complete against the store.
 ///
@@ -85,7 +85,16 @@ fn backoff_delay(attempt: u32) -> std::time::Duration {
 /// Credential, region, and XML-decode errors are not transient and fall
 /// through to `false`.
 fn is_transient(e: &S3Error) -> bool {
-    matches!(e, S3Error::Hyper(_) | S3Error::Io(_))
+    match e {
+        S3Error::Io(_) => true,
+        // reqwest wraps hyper's errors: a dropped pooled connection surfaces as
+        // a request/connect/body error. Status, decode, builder and redirect
+        // failures are not transient.
+        S3Error::Reqwest(re) => {
+            re.is_connect() || re.is_request() || re.is_timeout() || re.is_body()
+        }
+        _ => false,
+    }
 }
 
 /// Bounded-retry driver, factored out from [`with_retry`] so the control flow is
@@ -236,13 +245,10 @@ pub(crate) enum CredOrigin {
 }
 
 fn static_creds(access: String, secret: String, token: Option<String>) -> Credentials {
-    Credentials {
-        access_key: Some(access),
-        secret_key: Some(secret),
-        security_token: None,
-        session_token: token,
-        expiration: None,
-    }
+    // With an access key present `Credentials::new` never consults the
+    // environment or any other source; it only stores the given values.
+    Credentials::new(Some(&access), Some(&secret), None, token.as_deref(), None)
+        .expect("Credentials::new with an explicit access key is infallible")
 }
 
 /// The shared credentials file: `AWS_SHARED_CREDENTIALS_FILE`, else
@@ -373,8 +379,8 @@ fn chain_credentials(env: &dyn CredEnv) -> Result<(Credentials, CredOrigin)> {
             .map_err(|e| s3_err("credentials (web identity)", e))?;
         return Ok((c, CredOrigin::WebIdentity));
     }
-    match Credentials::from_instance_metadata_v2()
-        .or_else(|_| Credentials::from_instance_metadata())
+    match Credentials::from_instance_metadata_v2(false)
+        .or_else(|_| Credentials::from_instance_metadata(false))
     {
         Ok(c) => Ok((c, CredOrigin::InstanceMetadata)),
         Err(e) => Err(s3_err(

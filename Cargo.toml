@@ -102,10 +102,10 @@ rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 # Same optional flag on both tables, so `s3 = ["dep:rust-s3", ...]` activates
 # whichever table matches the target.
 [target.'cfg(target_os = "macos")'.dependencies]
-rust-s3 = { version = "0.35", optional = true, default-features = false, features = ["tags", "use-tokio-native-tls", "fail-on-err"] }
+rust-s3 = { version = "0.39", optional = true, default-features = false, features = ["tags", "tokio-native-tls", "fail-on-err"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rust-s3 = { version = "0.35", optional = true, default-features = false, features = ["tags", "tokio-rustls-tls", "fail-on-err"] }
+rust-s3 = { version = "0.39", optional = true, default-features = false, features = ["tags", "tokio-rustls-tls", "fail-on-err"] }
 
 [dev-dependencies]
 tempfile = "3"
