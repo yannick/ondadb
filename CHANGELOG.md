@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.3 — 2026-12-08
 
 ### Table opens: the learned hint is shared and may shrink
 
