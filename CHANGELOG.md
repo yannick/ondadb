@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.4 — 2026-12-08
 
 ### Dependencies: rust-s3 0.39, lru 0.19
 
