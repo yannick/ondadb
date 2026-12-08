@@ -1,7 +1,7 @@
 # Request: open a table in one read, not a chain of them
 
 Date: 2026-12-08. From: yolosearch (moving to wavesdb `v0.23.1`).
-Status: proposed. Filed identically against wavesdb and ondaDB: both engines
+Status: implemented (PR #63). Filed identically against wavesdb and ondaDB: both engines
 read the yoloDB epoch-1 table format, so the change and its tests should be
 shared. Nothing on disk changes.
 
