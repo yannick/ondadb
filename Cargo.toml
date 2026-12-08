@@ -55,7 +55,7 @@ crossbeam-channel = "0.5"
 # it. Macro-only (no proc-macro), and its `unsafe` lives in its own crate.
 self_cell = "1"
 parking_lot = "0.12"
-lru = "0.12"
+lru = "0.19"
 # CRC32-C (Castagnoli): the checksum of every epoch-1 artifact. Hardware CRC on
 # aarch64 and SSE4.2 on x86-64; the crate's `unsafe` stays in the crate.
 crc32c = "0.6"
