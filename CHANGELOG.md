@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.2 — 2026-12-08
 
 ### Opening a table in one read (object stores)
 
