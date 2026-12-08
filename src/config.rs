@@ -702,11 +702,17 @@ pub struct Options {
     /// 16 KiB). Every open-time block (footer, aux, Bloom filter, index) that
     /// lies in those bytes is decoded from them; whatever they missed is
     /// fetched in one more request (a B+tree index: at most one per level). Each
-    /// column family also learns a hint from its recent opens (1.25 × the
-    /// largest metadata region of its last eight, at most 1 MiB), so the
-    /// second table of a family opens in one request even when the first
-    /// needed two. A cold open then costs one round trip, where it cost a
-    /// `HEAD`, the footer and one request per block.
+    /// column family also learns a hint from its recent opens: 1.25 × the
+    /// largest metadata region of its last eight, between 1 KiB and 1 MiB (or
+    /// this value, when it is larger). One open is enough to read more than
+    /// this value, so the second table of a family opens in one request even
+    /// when the first needed two; two are needed to read less, so a family
+    /// whose metadata is small stops reading the whole hint. Read-only
+    /// databases leasing one [`read_resources`](Self::read_resources) share the
+    /// learned hint by family name, so many small databases of one shape —
+    /// each opening a family's table about once — still learn. A cold open
+    /// then costs one round trip, where it cost a `HEAD`, the footer and one
+    /// request per block.
     ///
     /// Applies only to tables whose storage reports
     /// [`Storage::is_object_store`](crate::Storage::is_object_store) (S3); a
@@ -718,7 +724,7 @@ pub struct Options {
     ///
     /// **Not persisted**, and database-wide: there is no per-family override
     /// (that would be a new config TLV tag), the learned hint stands in for
-    /// one.
+    /// one. This value is also what an unlearned family reads.
     pub table_open_tail_bytes: usize,
     /// Directory of a **local disk cache** in front of remote tiers' range
     /// reads (wavesdb `LocalCachePath`, plan C P8). `None` (the default)

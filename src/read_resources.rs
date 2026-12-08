@@ -34,6 +34,19 @@
 //! *namespace* ends, that namespace's readers and blocks are purged at once, so
 //! a closed database's descriptors and memory do not linger until eviction.
 //!
+//! # Learned table-open hints
+//!
+//! The resources also share each column family's learned table-open tail hint
+//! ([`TableOpenHint`](crate::table_open::TableOpenHint)) by family name, across
+//! every leased database and namespace. A process serving many small
+//! databases of one shape — one per index segment — opens each family's table
+//! about once per database, so a hint per database never learns anything;
+//! one per family name does. Families of one name in different databases are
+//! assumed to be written alike; where they are not, the hint follows the
+//! largest recent metadata region among them, and a larger table costs one
+//! more request. At most [`MAX_SHARED_TAIL_HINTS`] names are kept; past that a
+//! family learns on its own (wavesdb `ReadResources`, the same rule).
+//!
 //! [`Options::read_resources`]: crate::Options::read_resources
 //! [`Options::read_cache_namespace`]: crate::Options::read_cache_namespace
 
@@ -45,6 +58,12 @@ use parking_lot::Mutex;
 use crate::cache::{BlockCache, CacheStats, FileCache};
 use crate::error::{OndaError, Result};
 use crate::table_cache::TableCache;
+use crate::table_open::TableOpenHint;
+
+/// The most family names one [`ReadResources`] shares learned table-open
+/// hints for, so a caller minting family names without end cannot grow it
+/// without end.
+pub const MAX_SHARED_TAIL_HINTS: usize = 4096;
 
 /// Limits for one [`ReadResources`]. Each field has exactly the meaning of the
 /// [`Options`](crate::Options) field it replaces for a leased database, and the
@@ -105,6 +124,8 @@ pub struct ReadResourceStats {
     pub leases: usize,
     /// Whether [`ReadResources::close`] has been called.
     pub closing: bool,
+    /// Family names with a shared learned table-open hint.
+    pub tail_hint_families: usize,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +146,9 @@ pub struct ReadResources {
     files: Arc<FileCache>,
     tables: TableCache,
     state: Mutex<LeaseState>,
+    /// One learned table-open hint per family name; never shrinks (a hint is
+    /// a few dozen bytes), bounded by [`MAX_SHARED_TAIL_HINTS`].
+    tail_hints: Mutex<HashMap<String, Arc<TableOpenHint>>>,
 }
 
 impl std::fmt::Debug for ReadResources {
@@ -149,6 +173,7 @@ impl ReadResources {
                 next_ns: 1,
                 ..LeaseState::default()
             }),
+            tail_hints: Mutex::new(HashMap::new()),
         })
     }
 
@@ -191,6 +216,7 @@ impl ReadResources {
             open_files: self.files.num_open(),
             leases,
             closing,
+            tail_hint_families: self.tail_hints.lock().len(),
         }
     }
 
@@ -256,6 +282,21 @@ impl ReadResources {
         self.files.clear();
     }
 
+    /// The learned table-open hint shared by every family named `name`, or
+    /// `None` once [`MAX_SHARED_TAIL_HINTS`] other names hold one.
+    pub(crate) fn tail_hint(&self, name: &str) -> Option<Arc<TableOpenHint>> {
+        let mut hints = self.tail_hints.lock();
+        if let Some(h) = hints.get(name) {
+            return Some(h.clone());
+        }
+        if hints.len() >= MAX_SHARED_TAIL_HINTS {
+            return None;
+        }
+        let h = Arc::new(TableOpenHint::new());
+        hints.insert(name.to_owned(), h.clone());
+        Some(h)
+    }
+
     /// The shared file-handle cache, for the leased database's local storage.
     pub(crate) fn file_cache(&self) -> Arc<FileCache> {
         self.files.clone()
@@ -282,6 +323,11 @@ impl std::fmt::Debug for ReadLease {
 impl ReadLease {
     pub(crate) fn file_cache(&self) -> Arc<FileCache> {
         self.owner.file_cache()
+    }
+
+    /// The resources this lease is held on.
+    pub(crate) fn resources(&self) -> Arc<ReadResources> {
+        self.owner.clone()
     }
 
     /// This lease's namespaced view of the shared block cache.

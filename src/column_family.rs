@@ -374,14 +374,25 @@ pub(crate) struct CfCtx {
     pub table_open_tail_bytes: usize,
     /// Database-wide sums of what table opens cost ([`crate::DbStats`]).
     pub table_open: Arc<crate::table_open::TableOpenCounters>,
+    /// The leased [`ReadResources`](crate::read_resources::ReadResources),
+    /// whose learned table-open hints this database's families share by name;
+    /// `None` for a database with private caches.
+    pub shared_tail_hints: Option<Arc<crate::read_resources::ReadResources>>,
 }
 
 /// A new family's table-open policy: the database's configured tail hint and
-/// counters, and a learned hint of its own.
-fn table_open_policy(ctx: &CfCtx) -> Arc<crate::table_open::TableOpenPolicy> {
+/// counters, and a learned hint — the one the leased read resources share for
+/// this family's name, or one of its own. A family's name never changes, so
+/// the hint is resolved once.
+fn table_open_policy(ctx: &CfCtx, name: &str) -> Arc<crate::table_open::TableOpenPolicy> {
+    let hint = ctx
+        .shared_tail_hints
+        .as_ref()
+        .and_then(|r| r.tail_hint(name))
+        .unwrap_or_default();
     Arc::new(crate::table_open::TableOpenPolicy {
         tail_bytes: ctx.table_open_tail_bytes,
-        hint: Arc::default(),
+        hint,
         counters: ctx.table_open.clone(),
     })
 }
@@ -1264,7 +1275,7 @@ impl ColumnFamily {
         };
         let live_partition_rules = RwLock::new(opts.partition_rules.clone());
         let live_tuning = crate::tuning::TuningCell::new(&opts);
-        let table_open = table_open_policy(&ctx);
+        let table_open = table_open_policy(&ctx, &name);
         let cf = Arc::new(ColumnFamily {
             ctx,
             id: unified_id,
@@ -1343,7 +1354,7 @@ impl ColumnFamily {
         // Ahead of the handles: each carries the live vlog cache limit and the
         // family's open policy.
         let live_tuning = crate::tuning::TuningCell::new(&opts);
-        let table_open = table_open_policy(&ctx);
+        let table_open = table_open_policy(&ctx, &name);
         let mut max_level = 1usize;
         for s in ssts {
             max_level = max_level.max(s.level as usize + 1);
