@@ -55,7 +55,7 @@ crossbeam-channel = "0.5"
 # it. Macro-only (no proc-macro), and its `unsafe` lives in its own crate.
 self_cell = "1"
 parking_lot = "0.12"
-lru = "0.12"
+lru = "0.19"
 # CRC32-C (Castagnoli): the checksum of every epoch-1 artifact. Hardware CRC on
 # aarch64 and SSE4.2 on x86-64; the crate's `unsafe` stays in the crate.
 crc32c = "0.6"
@@ -102,10 +102,10 @@ rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 # Same optional flag on both tables, so `s3 = ["dep:rust-s3", ...]` activates
 # whichever table matches the target.
 [target.'cfg(target_os = "macos")'.dependencies]
-rust-s3 = { version = "0.35", optional = true, default-features = false, features = ["tags", "use-tokio-native-tls", "fail-on-err"] }
+rust-s3 = { version = "0.39", optional = true, default-features = false, features = ["tags", "tokio-native-tls", "fail-on-err"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rust-s3 = { version = "0.35", optional = true, default-features = false, features = ["tags", "tokio-rustls-tls", "fail-on-err"] }
+rust-s3 = { version = "0.39", optional = true, default-features = false, features = ["tags", "tokio-rustls-tls", "fail-on-err"] }
 
 [dev-dependencies]
 tempfile = "3"
