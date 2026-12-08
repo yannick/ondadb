@@ -388,9 +388,14 @@ What actually happens on the wire:
   buffering `StorageWriter` and committed as **one single-shot PUT** on
   `finish()`. Objects are written whole and never appended — a part file is
   produced by exactly one compaction or copy.
-- **Reads**: opening a reader costs one HEAD (object size, cached) plus
-  range GETs for footer/index/bloom; after that, every block-cache miss on a
-  data block is **exactly one HTTP range GET** of that ~4 KiB framed block,
+- **Reads**: opening a reader costs **one range GET**: no HEAD, because the
+  size comes from the catalog's `klog_size`, and one read of the table's
+  last `Options::table_open_tail_bytes` (default 16 KiB), which holds the
+  footer, aux block, Bloom filter and index of most tables. A table whose
+  metadata is larger costs one more GET (a B+tree index: at most one per
+  level), and each family learns from its recent opens so the next table
+  asks for enough (see "Table opens" below). After that, every block-cache
+  miss on a data block is **exactly one HTTP range GET** of that ~4 KiB framed block,
   and a warm block is zero network. No query ever downloads a whole file.
   `S3Storage::metrics()` (`S3Metrics { range_gets, range_get_bytes, puts,
   heads }`) exposes the counters.
@@ -400,6 +405,43 @@ What actually happens on the wire:
   blooms are held by the reader; data blocks compete for the cache). If S3
   reads matter to you, hundreds of MB (`Options::block_cache_size`, default
   64 MiB) is money well spent; watch `range_gets` to confirm your hit rate.
+
+### Table opens on an object store
+
+A cold open of a table used to be a chain of dependent round trips: a `HEAD`
+for the size, the 96-byte footer, then the aux block, the Bloom filter and
+the index one after another (a B+tree index node by node), each waiting for
+the one before. Every epoch-1 writer puts all of those after the last data
+block, in one range that ends at the end of the file, so the open now reads
+that range speculatively:
+
+- the size is the catalog's, passed to the backend
+  (`Storage::open_read_sized`), so `S3Metrics::heads` stays 0 for tables the
+  catalog describes;
+- the first GET is the last `min(size, max(96, hint))` bytes, and every
+  open-time block wholly inside it is decoded from it — with its CRC checked,
+  exactly as if read on its own;
+- whatever it missed is fetched in **one** more GET, `[lowest missing
+  offset, start of the buffer)`; a B+tree index costs at most one more per
+  level, all of a level's nodes in one range;
+- `hint` is `Options::table_open_tail_bytes` (default 16 KiB), raised per
+  column family to 1.25 × the largest metadata region of its last eight opens
+  (at most 1 MiB): the first table of a family costs at most two GETs, the
+  next ones one.
+
+Measured on S3 (`tests/s3_tier.rs`, `cold_open_on_s3_is_one_get_and_no_head`):
+a cold point read of a part's table costs 2 range GETs (open + data block)
+with the default, 4 with `table_open_tail_bytes = 0` (footer, Bloom, index,
+block), and 5 before this change (the same plus a HEAD).
+
+It applies only to backends that report `Storage::is_object_store()` —
+`S3Storage`, and a custom backend that opts in; a local table keeps the
+footer-only open, where a `pread` costs nothing worth saving. There is no
+per-family override of the option (it would need a new config TLV tag); the
+learned hint covers what one would. `0` is the old open exactly, for
+measuring against. `PerfContext` and `DbStats` report `table_open_requests`
+(size requests included), `table_open_bytes` and `table_open_overread_bytes`
+(tail bytes no block used), and `Reader::open_stats` the same per open.
 
 ### S3 credentials, read-only buckets and listing (0.9.2)
 
@@ -466,6 +508,13 @@ impl Storage for CachingStorage {
     fn list(&self, dir: &str) -> Result<Vec<String>> { self.inner.list(dir) }
     fn supports_mmap(&self) -> bool { false } // Custom tiers never mmap anyway
     fn release(&self, path: &str) { self.inner.release(path) }
+    // Optional, for a remote backend: open with the catalog's size (no size
+    // request), and take the one-request table open (Options::table_open_tail_bytes).
+    fn open_read_sized(&self, path: &str, len: u64) -> Result<Arc<dyn ReadHandle>> {
+        let inner = self.inner.open_read_sized(path, len)?;
+        Ok(Arc::new(CachingReadHandle { inner }))
+    }
+    fn is_object_store(&self) -> bool { self.inner.is_object_store() }
 }
 
 struct CachingReadHandle { inner: Arc<dyn ReadHandle> }

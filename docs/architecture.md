@@ -26,6 +26,7 @@ type/function names — grep for them; line numbers rot.
 | `read_resources.rs` | `ReadResources`: one block cache, file-handle cache and reader cache that many **read-only** opens lease (`Options::read_resources`), keyed per lease namespace so equal file ids of different databases never alias |
 | `snapshot.rs` | `SnapshotHandle` (`DB::snapshot`): a refcounted read snapshot outside a transaction, pinned in the same `snapshots` registry |
 | `table_cache.rs` | `TableCache`: sharded (CLOCK) LRU of open SSTable readers, bounding resident index+bloom memory by reader count (`max_open_readers`) and byte budget (`max_open_reader_bytes`); the `max_open_files` equivalent |
+| `table_open.rs` | How a reader open fetches a table's metadata: sized open (no stat/HEAD), the speculative tail read and its one top-up, the per-family learned hint (`TableOpenHint`), and the `table_open_*` counters (`TableOpenStats`, `TableOpenCounters`). The reads themselves are `MetaIo` in `sst/reader.rs` |
 | `iterator.rs` | `ChildIter` enum (Mem/Sst), heap `MergingIter`, public `Iterator` with MVCC collapse, pinned-block borrowed keys/values and the merge-operand arena (1.1) |
 | `tailing.rs` | `TailingIterator`: forward-only keyspace tail that refreshes past its own end (not a change feed) |
 | `tuning.rs` | `ColumnFamilyTuning` and the live tuning of a family (`DB::alter_column_family`): the alterable options as one immutable snapshot per family (`TuningCell`), read once per job |
@@ -985,8 +986,12 @@ protocol.
 
 - **Reads**: `supports_mmap()` is always false, so the reader takes the
   buffered path and each block-cache miss becomes exactly one HTTP range GET
-  of that block's framed bytes (`S3ReadHandle::read_exact_at`); `size()` is
-  one HEAD, cached. No read ever downloads a whole file. `S3Metrics`
+  of that block's framed bytes (`S3ReadHandle::read_exact_at`). A table the
+  catalog describes opens sized (`Storage::open_read_sized`, from
+  `SstMeta::klog_size`), so `size()` sends no HEAD; only an unsized open
+  costs one, cached. A table open reads its metadata in one speculative tail
+  GET (`Options::table_open_tail_bytes`, `src/table_open.rs`) plus at most one
+  top-up. No read ever downloads a whole file. `S3Metrics`
   (range_gets / range_get_bytes / puts / heads, via `S3Storage::metrics()`)
   makes this observable and testable.
 - **Writes**: a part file is produced whole (one compaction output or one

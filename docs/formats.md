@@ -427,6 +427,16 @@ value with `len >= klog_value_threshold`, default 512 — WiscKey separation).
 [data block 0] … [data block N-1] [bloom block?] [aux block?] [index block(s)] [footer 96B]
 ```
 
+**The metadata region.** Every block the opener reads (aux, Bloom, the flat
+index or every B+tree node) lies after the last data block, so those blocks
+and the footer form one contiguous range ending at EOF; a B+tree's levels are
+written bottom-up, each left to right. wavesdb's epoch-1 writer keeps the same
+property (its order inside the region may differ). Readers rely on it only as
+an optimization — a table open reads that range speculatively in one request
+(`Options::table_open_tail_bytes`, `src/table_open.rs`) and falls back to one
+read per block for anything outside it — so it is not a format rule a reader
+may refuse a table for, and no byte changed when the open started using it.
+
 Every block (data/bloom/aux/index) is framed by `block.rs`:
 
 ```

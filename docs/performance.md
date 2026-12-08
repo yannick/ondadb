@@ -464,6 +464,41 @@ roughly doubles the tables that fit a given cache. Keep
 `block_restart_interval` at 8 or below for reverse-heavy scans: 32 costs 2.4×
 the reverse p99 for another 4–8 % of size.
 
+## Table opens on an object store: one round trip
+
+A cold table open over S3 was a chain of dependent requests — a `HEAD` for the
+size, the footer, then aux, Bloom and index one after another (a B+tree node
+by node) — and the chain, not the bytes, was the cost: 10–100 ms per hop on
+the critical path of every cold query that touches the table. Now
+(`src/table_open.rs`, `MetaIo` in `sst/reader.rs`):
+
+- the size comes from the catalog (`Storage::open_read_sized`): no `HEAD`;
+- the first request reads the last `min(size, max(96, hint))` bytes and decodes
+  every open-time block inside it (each CRC-checked as before);
+- what it missed is **one** further range, `[lowest missing offset, buffer
+  start)`; a B+tree costs at most one per level;
+- `hint` = `Options::table_open_tail_bytes` (16 KiB) raised per family to
+  1.25 × the largest metadata region of its last 8 opens, capped at 1 MiB.
+
+Local tables are untouched (a `pread` is not worth saving), as is the mmap
+path. Request counts through a recording store (`tests/table_open_tail.rs`):
+
+| Table (requests per open; the old open includes its stat) | old open | new |
+|---|---|---|
+| flat index + Bloom, 18 KiB klog, 4.4 KiB metadata, default hint | 4 (stat, footer, Bloom, index) | 1 (11 984 bytes over-read) |
+| flat index + Bloom + aux, 29 KiB metadata, default hint | 5 | 2 (0 over-read) |
+| B+tree, 3 levels over 70 000 blocks, 1.9 MiB metadata, hint 100 B | 279 (one per node) | 4 (one per level) |
+| the same, default hint | 279 | 2 |
+
+and on S3 (`tests/s3_tier.rs`, `cold_open_on_s3_is_one_get_and_no_head`), a
+cold point read: 2 range GETs and 0 HEADs (open + block) against 4 GETs with
+`table_open_tail_bytes = 0`; before this change it was those 4 GETs plus a HEAD
+(hint 0 issues the old reads request for request, `hint_zero_is_today`, and
+the HEAD is the one R1 removes). The
+cost is the over-read, bounded by the hint on a family's first open:
+`table_open_overread_bytes` (`PerfContext`, `DbStats`) shows it, and
+`table_open_tail_bytes = 0` is the same-binary control.
+
 ## Open performance items
 
 1. Reads with 1–2 KiB keys (0.5–0.7× of C): block-level entry-offset restarts

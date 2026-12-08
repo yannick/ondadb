@@ -2864,6 +2864,8 @@ fn build_db_inner(
         read_profile: Arc::default(),
         span_index: span_index.clone(),
         format,
+        table_open_tail_bytes: opts.table_open_tail_bytes,
+        table_open: Arc::default(),
     });
     let inner = Arc::new(DbInner {
         opts: opts.clone(),

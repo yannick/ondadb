@@ -580,3 +580,55 @@ fn startup_sweeps_the_s3_copy_left_by_a_crash_after_the_demote_flip() {
     db.close().unwrap();
     cleanup(&cfg, &prefix);
 }
+
+/// A cold open of an S3-resident table (`docs/requests/2026-12-08-table-open-in-one-read.md`):
+/// no HEAD — the size comes from the catalog — and, with the tail read on,
+/// one range GET for the whole metadata region, where the footer-only open
+/// (`table_open_tail_bytes = 0`) pays the footer, the Bloom filter and the
+/// index one after another. The tier is `TierDef::custom` over the test's own
+/// `S3Storage` so its metrics count the database's requests.
+#[test]
+fn cold_open_on_s3_is_one_get_and_no_head() {
+    let Some(cfg) = env_s3() else {
+        eprintln!("skipping s3 table-open test: ONDADB_S3_ENDPOINT not set");
+        return;
+    };
+    let prefix = unique_prefix();
+    let s3 = S3Storage::new(&cfg).unwrap();
+    let metrics = s3.metrics();
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::custom("s3", prefix.clone(), s3.clone())];
+    opts.part_mover_interval = Duration::ZERO;
+    {
+        let db = DB::open(opts.clone()).unwrap();
+        let cf = db.create_column_family("default", s3_mover_cfg()).unwrap();
+        materialize_parts(&db, &cf);
+        assert_eq!(db.run_part_mover().unwrap(), 1, "the img/ part must move");
+        db.close().unwrap();
+    }
+
+    let mut measured = Vec::new();
+    for tail in [ondadb::table_open::DEFAULT_TABLE_OPEN_TAIL_BYTES, 0] {
+        let mut o = opts.clone();
+        o.table_open_tail_bytes = tail;
+        let db = DB::open(o).unwrap();
+        let cf = db.get_column_family("default").unwrap();
+        let (heads, gets) = (load(&metrics.heads), load(&metrics.range_gets));
+        // A cold point read: the table open, then one data block.
+        assert_eq!(db.get(&cf, b"img/002").unwrap(), b"IMG");
+        let (heads, gets) = (load(&metrics.heads) - heads, load(&metrics.range_gets) - gets);
+        assert_eq!(heads, 0, "tail {tail}: a table the catalog describes opens sized");
+        measured.push((tail, gets));
+        if tail > 0 {
+            assert_eq!(gets, 2, "tail {tail}: one GET to open, one for the block");
+        } else {
+            assert!(gets >= 3, "tail 0: footer, index (and Bloom), then the block");
+        }
+        db.close().unwrap();
+    }
+    eprintln!("cold point read on S3, range GETs by tail hint: {measured:?}");
+    cleanup(&cfg, &prefix);
+}

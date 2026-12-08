@@ -81,6 +81,17 @@ pub struct PerfContext {
     /// Parallel block reads that waited for a permit: the database-wide bound,
     /// not the device, was the limit (wavesdb `MultiGetIOWaits`).
     pub multiget_io_waits: u64,
+    /// Requests SSTable opens issued for their metadata (footer, aux, Bloom,
+    /// index), including a size request (stat or `HEAD`) when the open made
+    /// one. A table on an object store with the tail read on costs one.
+    pub table_open_requests: u64,
+    /// Bytes SSTable opens read for their metadata.
+    pub table_open_bytes: u64,
+    /// Bytes of SSTable opens' tail buffers that no open-time block used:
+    /// what the tail hint ([`Options::table_open_tail_bytes`]) over-read.
+    ///
+    /// [`Options::table_open_tail_bytes`]: crate::Options::table_open_tail_bytes
+    pub table_open_overread_bytes: u64,
 }
 
 impl PerfContext {
@@ -108,6 +119,9 @@ impl PerfContext {
             range_masked: 0,
             multiget_parallel_reads: 0,
             multiget_io_waits: 0,
+            table_open_requests: 0,
+            table_open_bytes: 0,
+            table_open_overread_bytes: 0,
         }
     }
 
@@ -143,6 +157,9 @@ impl PerfContext {
             range_masked,
             multiget_parallel_reads,
             multiget_io_waits,
+            table_open_requests,
+            table_open_bytes,
+            table_open_overread_bytes,
         } = *self;
         [
             bloom_probes,
@@ -164,6 +181,9 @@ impl PerfContext {
             range_masked,
             multiget_parallel_reads,
             multiget_io_waits,
+            table_open_requests,
+            table_open_bytes,
+            table_open_overread_bytes,
         ]
     }
 
@@ -189,6 +209,9 @@ impl PerfContext {
             range_masked,
             multiget_parallel_reads,
             multiget_io_waits,
+            table_open_requests,
+            table_open_bytes,
+            table_open_overread_bytes,
         ] = f;
         PerfContext {
             bloom_probes,
@@ -210,6 +233,9 @@ impl PerfContext {
             range_masked,
             multiget_parallel_reads,
             multiget_io_waits,
+            table_open_requests,
+            table_open_bytes,
+            table_open_overread_bytes,
         }
     }
 
@@ -224,7 +250,7 @@ impl PerfContext {
 }
 
 /// Number of counters in a [`PerfContext`].
-pub(crate) const PERF_FIELDS: usize = 19;
+pub(crate) const PERF_FIELDS: usize = 22;
 
 /// The state `bump` touches. Split from the outer frames on purpose: neither
 /// field owns anything, so this thread-local needs **no destructor** and its

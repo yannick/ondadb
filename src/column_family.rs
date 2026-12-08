@@ -370,6 +370,20 @@ pub(crate) struct CfCtx {
     /// [`FormatProfile::Epoch1`](crate::format::FormatProfile::Epoch1) always,
     /// except for a 0.9 directory opened read-only through `legacy_onda`.
     pub format: crate::format::FormatProfile,
+    /// [`Options::table_open_tail_bytes`](crate::Options::table_open_tail_bytes).
+    pub table_open_tail_bytes: usize,
+    /// Database-wide sums of what table opens cost ([`crate::DbStats`]).
+    pub table_open: Arc<crate::table_open::TableOpenCounters>,
+}
+
+/// A new family's table-open policy: the database's configured tail hint and
+/// counters, and a learned hint of its own.
+fn table_open_policy(ctx: &CfCtx) -> Arc<crate::table_open::TableOpenPolicy> {
+    Arc::new(crate::table_open::TableOpenPolicy {
+        tail_bytes: ctx.table_open_tail_bytes,
+        hint: Arc::default(),
+        counters: ctx.table_open.clone(),
+    })
 }
 
 impl std::fmt::Debug for CfCtx {
@@ -1011,6 +1025,10 @@ pub struct ColumnFamily {
     /// no production code reads an alterable field from it (see
     /// [`crate::tuning`]).
     live_tuning: crate::tuning::TuningCell,
+    /// How this family's tables open: the configured tail hint, the hint
+    /// learned from its recent opens, the database's counters. Shared with
+    /// every table reference it hands the table cache.
+    table_open: Arc<crate::table_open::TableOpenPolicy>,
     cmp: ComparatorRef,
 
     state: RwLock<CfState>,
@@ -1179,6 +1197,8 @@ impl ColumnFamily {
             io_limiter: self.ctx.io_limiter.clone(),
             format: self.ctx.format,
             catalog_caps: meta.table_caps,
+            klog_size: meta.klog_size,
+            open: self.table_open.clone(),
         };
         Arc::new(SstHandle {
             retired: std::sync::OnceLock::new(),
@@ -1191,7 +1211,8 @@ impl ColumnFamily {
 
     pub(crate) fn open_reader_for(&self, meta: &SstMeta) -> Result<Arc<Reader>> {
         let storage = self.ctx.tiers.storage_for(meta.tier.as_deref());
-        let reader = Reader::open_profiled(
+        let open = self.table_open.options_for(&*storage, meta.klog_size);
+        let reader = Reader::open_with_options(
             &self.klog_path_for(meta),
             storage,
             self.ctx.bc.clone(),
@@ -1202,6 +1223,7 @@ impl ColumnFamily {
                 .load(Ordering::SeqCst),
             self.ctx.io_limiter.clone(),
             self.ctx.format,
+            &open,
         )?;
         crate::table_cache::check_catalog_caps(&reader, meta.table_caps, meta.id)?;
         Ok(reader)
@@ -1242,6 +1264,7 @@ impl ColumnFamily {
         };
         let live_partition_rules = RwLock::new(opts.partition_rules.clone());
         let live_tuning = crate::tuning::TuningCell::new(&opts);
+        let table_open = table_open_policy(&ctx);
         let cf = Arc::new(ColumnFamily {
             ctx,
             id: unified_id,
@@ -1250,6 +1273,7 @@ impl ColumnFamily {
             opts,
             live_partition_rules,
             live_tuning,
+            table_open,
             cmp: cmp.clone(),
             state: RwLock::new(CfState {
                 mem,
@@ -1316,8 +1340,10 @@ impl ColumnFamily {
                 table.id, table.level, MAX_MANIFEST_LEVEL
             )));
         }
-        // Ahead of the handles: each carries the live vlog cache limit.
+        // Ahead of the handles: each carries the live vlog cache limit and the
+        // family's open policy.
         let live_tuning = crate::tuning::TuningCell::new(&opts);
+        let table_open = table_open_policy(&ctx);
         let mut max_level = 1usize;
         for s in ssts {
             max_level = max_level.max(s.level as usize + 1);
@@ -1351,6 +1377,8 @@ impl ColumnFamily {
                 io_limiter: ctx.io_limiter.clone(),
                 format: ctx.format,
                 catalog_caps: s.table_caps,
+                klog_size: s.klog_size,
+                open: table_open.clone(),
             };
             let mut handle = SstHandle {
                 retired: std::sync::OnceLock::new(),
@@ -1455,6 +1483,7 @@ impl ColumnFamily {
             opts,
             live_partition_rules,
             live_tuning,
+            table_open,
             cmp: cmp.clone(),
             state: RwLock::new(CfState {
                 mem,

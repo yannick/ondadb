@@ -220,6 +220,14 @@ pub struct DbStats {
     pub managed_history_discarded: u64,
     /// Times `DB::set_discard_seq` raised the floor.
     pub managed_discard_advances: u64,
+    /// Requests SSTable opens issued for their metadata since this open,
+    /// including size requests (stat or `HEAD`); see
+    /// [`Options::table_open_tail_bytes`](crate::Options::table_open_tail_bytes).
+    pub table_open_requests: u64,
+    /// Bytes SSTable opens read for their metadata.
+    pub table_open_bytes: u64,
+    /// Bytes of SSTable opens' tail buffers no open-time block used.
+    pub table_open_overread_bytes: u64,
 }
 
 impl ColumnFamily {
@@ -297,6 +305,8 @@ impl DB {
         let (cache_bytes, retained_bytes) = self.inner.ctx.range_fragment_registry.stats();
         let (deletions_paused, deletions_queued) = self.inner.deletion_pause_state();
         let (managed, relaxed) = (&self.inner.managed, std::sync::atomic::Ordering::Relaxed);
+        let (table_open_requests, table_open_bytes, table_open_overread_bytes) =
+            self.inner.ctx.table_open.snapshot();
         DbStats {
             range_memtable_spans: ranges.spans,
             range_memtable_bytes: ranges.span_bytes,
@@ -321,6 +331,9 @@ impl DB {
             managed_reads_rejected: managed.reads_rejected.load(relaxed),
             managed_history_discarded: managed.history_discarded.load(relaxed),
             managed_discard_advances: managed.discard_advances.load(relaxed),
+            table_open_requests,
+            table_open_bytes,
+            table_open_overread_bytes,
         }
     }
 

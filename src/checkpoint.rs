@@ -639,19 +639,7 @@ struct SeededSizeStorage {
     sizes: HashMap<String, u64>,
 }
 
-struct SizedHandle {
-    inner: Arc<dyn crate::storage::ReadHandle>,
-    size: u64,
-}
-
-impl crate::storage::ReadHandle for SizedHandle {
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        self.inner.read_exact_at(buf, offset)
-    }
-    fn size(&self) -> Result<u64> {
-        Ok(self.size)
-    }
-}
+use crate::storage::SizedHandle;
 
 impl Storage for SeededSizeStorage {
     fn open_read(&self, path: &str) -> Result<Arc<dyn crate::storage::ReadHandle>> {
@@ -663,6 +651,14 @@ impl Storage for SeededSizeStorage {
             }),
             None => handle,
         })
+    }
+    fn open_read_sized(&self, path: &str, len: u64) -> Result<Arc<dyn crate::storage::ReadHandle>> {
+        // The caller's size is the catalog's, where `sizes` came from too:
+        // this storage never asks the backend for a size it was given.
+        Ok(Arc::new(SizedHandle {
+            inner: self.inner.open_read_sized(path, len)?,
+            size: len,
+        }))
     }
     fn create(&self, path: &str) -> Result<Box<dyn crate::storage::StorageWriter>> {
         Err(OndaError::ReadOnly(format!(
@@ -693,6 +689,9 @@ impl Storage for SeededSizeStorage {
     }
     fn is_read_only(&self) -> bool {
         true
+    }
+    fn is_object_store(&self) -> bool {
+        self.inner.is_object_store()
     }
 }
 

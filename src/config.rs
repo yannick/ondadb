@@ -696,6 +696,30 @@ pub struct Options {
     ///
     /// **Not persisted.** Host policy.
     pub max_concurrent_block_reads: usize,
+    /// Bytes an SSTable open on an **object-store** tier reads from the end
+    /// of the table in its first request, speculatively (default
+    /// [`DEFAULT_TABLE_OPEN_TAIL_BYTES`](crate::table_open::DEFAULT_TABLE_OPEN_TAIL_BYTES),
+    /// 16 KiB). Every open-time block (footer, aux, Bloom filter, index) that
+    /// lies in those bytes is decoded from them; whatever they missed is
+    /// fetched in one more request (a B+tree index: at most one per level). Each
+    /// column family also learns a hint from its recent opens (1.25 × the
+    /// largest metadata region of its last eight, at most 1 MiB), so the
+    /// second table of a family opens in one request even when the first
+    /// needed two. A cold open then costs one round trip, where it cost a
+    /// `HEAD`, the footer and one request per block.
+    ///
+    /// Applies only to tables whose storage reports
+    /// [`Storage::is_object_store`](crate::Storage::is_object_store) (S3); a
+    /// local table, and the mmap path, keep the footer-only open. `0` turns it
+    /// off: a footer-only read, then one read per block, as before — the
+    /// same-binary control for measuring it. Nothing on disk changes. What
+    /// opens cost is reported as `table_open_*` in
+    /// [`PerfContext`](crate::PerfContext) and [`DbStats`](crate::DbStats).
+    ///
+    /// **Not persisted**, and database-wide: there is no per-family override
+    /// (that would be a new config TLV tag), the learned hint stands in for
+    /// one.
+    pub table_open_tail_bytes: usize,
     /// Directory of a **local disk cache** in front of remote tiers' range
     /// reads (wavesdb `LocalCachePath`, plan C P8). `None` (the default)
     /// builds none.
@@ -1035,6 +1059,7 @@ impl Default for Options {
             wal_write_buffer_size: 0,
             sst_sync_follows_wal: false,
             max_concurrent_block_reads: 8,
+            table_open_tail_bytes: crate::table_open::DEFAULT_TABLE_OPEN_TAIL_BYTES,
             local_cache_path: None,
             local_cache_max_bytes: 0,
             format_upgrade: FormatUpgrade::Auto,
