@@ -438,7 +438,11 @@ It applies only to backends that report `Storage::is_object_store()` —
 `S3Storage`, and a custom backend that opts in; a local table keeps the
 footer-only open, where a `pread` costs nothing worth saving. There is no
 per-family override of the option (it would need a new config TLV tag); the
-learned hint covers what one would. `0` is the old open exactly, for
+learned hint covers what one would: after two opens a family reads 1.25 × its
+largest recent metadata region (at least 1 KiB), less than the option when its
+metadata is small. Read-only databases leasing one `ReadResources` share the
+learned hint by family name (`ReadResourceStats::tail_hint_families`), so a
+process serving many small databases of one shape learns across them. `0` is the old open exactly, for
 measuring against. `PerfContext` and `DbStats` report `table_open_requests`
 (size requests included), `table_open_bytes` and `table_open_overread_bytes`
 (tail bytes no block used), and `Reader::open_stats` the same per open.

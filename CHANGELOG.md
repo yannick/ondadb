@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Table opens: the learned hint is shared and may shrink
+
+yolosearch's R8, from its round-trip measurements of the one-read open (made
+on wavesdb 0.23.2, which has the same design; wavesdb 0.23.3 carries the same
+change). No format change.
+
+- **Read-only databases leasing one `ReadResources` share the learned
+  table-open hint by family name.** A process serving many small databases
+  of one shape — one per index segment — opens each family's table about
+  once per database, so a hint per database never learned anything and every
+  open read the whole `table_open_tail_bytes`. At most 4096 names are shared
+  (`read_resources::MAX_SHARED_TAIL_HINTS`); past that a family learns on
+  its own. `ReadResourceStats::tail_hint_families` counts them. Databases
+  with private caches are unchanged.
+- **The learned hint may go below `table_open_tail_bytes`.** After two
+  opens a family reads 1.25 × the largest of its last eight metadata regions,
+  at least 1 KiB (`table_open::MIN_LEARNED_TAIL_BYTES`), where it used to
+  read at least the option. Growing past the option still takes one open, and
+  the learned part is still capped at 1 MiB (or the option, when larger).
+  Measured on a 4000-key segment opened from an object store
+  (`tests/table_open_tail.rs`, `learned_hint_is_shared_across_read_resources`):
+  16,384 bytes per open unlearned, 7,632 learned, one request either way.
+
 ## 0.23.2 — 2026-12-08
 
 ### Opening a table in one read (object stores)

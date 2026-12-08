@@ -2866,6 +2866,7 @@ fn build_db_inner(
         format,
         table_open_tail_bytes: opts.table_open_tail_bytes,
         table_open: Arc::default(),
+        shared_tail_hints: read_lease.as_ref().map(|l| l.resources()),
     });
     let inner = Arc::new(DbInner {
         opts: opts.clone(),

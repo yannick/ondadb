@@ -918,3 +918,157 @@ fn local_tables_keep_the_footer_only_open() {
     assert!(s.table_open_bytes < 1 << 20);
     db.close().unwrap();
 }
+
+/// The learned hint is shared across the databases leasing one
+/// `ReadResources`, by family name (yolosearch's R8; wavesdb's
+/// `TestTableOpenTail_SharedAcrossReadResourcesDatabases`): a deployment of
+/// many small read-only databases of one shape opens each family's table
+/// about once per database, so only a hint shared across them learns — and
+/// once it has, a family whose metadata is small reads less than the
+/// configured hint, still in one request.
+#[test]
+fn learned_hint_is_shared_across_read_resources() {
+    use ondadb::checkpoint::{open_remote_checkpoint, ObjectCheckpointOptions};
+    use ondadb::{ColumnFamilyConfig, Options, ReadResourceOptions, ReadResources, DB};
+    use std::time::Duration;
+
+    let src = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let prefix = bucket.path().join("seg").to_str().unwrap().to_string();
+    let store = Rec::new(true);
+
+    let db = DB::open(Options::new(src.path().to_str().unwrap())).unwrap();
+    let cf = db
+        .create_column_family("terms", ColumnFamilyConfig::default())
+        .unwrap();
+    let val = vec![b'p'; 48];
+    for i in 0..4000u32 {
+        db.put(&cf, format!("term{i:07}").as_bytes(), &val, Duration::ZERO)
+            .unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.checkpoint_to_object_store(store.as_ref(), &prefix, &ObjectCheckpointOptions::default())
+        .unwrap();
+    db.close().unwrap();
+
+    // One cold read through a fresh read-only database; what its table open
+    // cost.
+    let cold = |name: &str, shared: Option<&Arc<ReadResources>>| {
+        let mut o = Options::new(local.path().join(name).to_str().unwrap());
+        o.read_only = true;
+        if let Some(r) = shared {
+            o.read_resources = Some(r.clone());
+            // A namespace per database: none reuses another's reader.
+            o.read_cache_namespace = Some(name.to_string());
+        }
+        let remote = open_remote_checkpoint(store.clone(), &prefix, o).unwrap();
+        let cf = remote.get_column_family("terms").unwrap();
+        let scope = ondadb::perf::enter();
+        assert_eq!(remote.get(&cf, b"term0000042").unwrap(), val);
+        let perf = scope.finish();
+        remote.close().unwrap();
+        assert!(
+            perf.table_open_requests > 0,
+            "{name}: the read opened no table"
+        );
+        (
+            perf.table_open_requests,
+            perf.table_open_bytes,
+            perf.table_open_overread_bytes,
+        )
+    };
+
+    let configured = DEFAULT_TABLE_OPEN_TAIL_BYTES as u64;
+    let shared = ReadResources::new(ReadResourceOptions::default());
+    let opens: Vec<_> = (0..4)
+        .map(|i| cold(&format!("seg{i}"), Some(&shared)))
+        .collect();
+    for (i, &(req, bytes, _)) in opens[..2].iter().enumerate() {
+        assert_eq!(
+            (req, bytes),
+            (1, configured),
+            "database {i}, before the family learned"
+        );
+    }
+    for (i, &(req, bytes, over)) in opens[2..].iter().enumerate() {
+        assert_eq!(req, 1, "database {}, learned", i + 2);
+        assert!(
+            bytes < configured && bytes >= 1 << 10,
+            "database {}, learned: read {bytes} bytes",
+            i + 2
+        );
+        assert!(
+            over * 2 <= bytes,
+            "database {}: overread {over} of {bytes}",
+            i + 2
+        );
+    }
+    assert_eq!(shared.stats().tail_hint_families, 1);
+    eprintln!(
+        "4000-key segment: unlearned {} bytes ({} overread), learned {} bytes ({} overread)",
+        opens[0].1, opens[0].2, opens[3].1, opens[3].2
+    );
+
+    // The control: databases with private caches learn nothing from one
+    // another.
+    for i in 0..3 {
+        let (_, bytes, _) = cold(&format!("own{i}"), None);
+        assert_eq!(bytes, configured, "private database {i}");
+    }
+}
+
+/// A family whose metadata is larger than the configured hint learns upward
+/// through the shared hint after one open: the next database opens in one
+/// request where the first needed two.
+#[test]
+fn shared_hint_grows_past_a_small_configured_hint() {
+    use ondadb::checkpoint::{open_remote_checkpoint, ObjectCheckpointOptions};
+    use ondadb::{ColumnFamilyConfig, Options, ReadResourceOptions, ReadResources, DB};
+    use std::time::Duration;
+
+    let src = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let prefix = bucket.path().join("seg").to_str().unwrap().to_string();
+    let store = Rec::new(true);
+    let db = DB::open(Options::new(src.path().to_str().unwrap())).unwrap();
+    let cf = db
+        .create_column_family("terms", ColumnFamilyConfig::default())
+        .unwrap();
+    for i in 0..4000u32 {
+        db.put(
+            &cf,
+            format!("term{i:07}").as_bytes(),
+            b"posting",
+            Duration::ZERO,
+        )
+        .unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.checkpoint_to_object_store(store.as_ref(), &prefix, &ObjectCheckpointOptions::default())
+        .unwrap();
+    db.close().unwrap();
+
+    let shared = ReadResources::new(ReadResourceOptions::default());
+    let cold = |name: &str| {
+        let mut o = Options::new(local.path().join(name).to_str().unwrap());
+        o.read_only = true;
+        o.table_open_tail_bytes = 128;
+        o.read_resources = Some(shared.clone());
+        o.read_cache_namespace = Some(name.to_string());
+        let remote = open_remote_checkpoint(store.clone(), &prefix, o).unwrap();
+        let cf = remote.get_column_family("terms").unwrap();
+        let scope = ondadb::perf::enter();
+        remote.get(&cf, b"term0000042").unwrap();
+        let perf = scope.finish();
+        remote.close().unwrap();
+        perf.table_open_requests
+    };
+    assert_eq!(
+        cold("a"),
+        2,
+        "unlearned: the metadata is larger than 128 bytes"
+    );
+    assert_eq!(cold("b"), 1, "learned in the next database");
+}

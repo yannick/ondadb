@@ -17,7 +17,10 @@
 //!   (a B+tree index: at most one per tree level);
 //! - **a learned hint** ([`TableOpenHint`]): per column family, the largest
 //!   metadata region of the last few opens, so the second table of a family
-//!   opens in one request even when the first needed two.
+//!   opens in one request even when the first needed two, and a family whose
+//!   metadata is small stops reading the whole configured hint. Read-only
+//!   databases leasing one [`ReadResources`](crate::read_resources::ReadResources)
+//!   share it by family name.
 //!
 //! A hint of 0 is the previous open exactly: a footer-only read, then one read
 //! per block. Nothing on disk changes, and every block is decoded by the same
@@ -35,8 +38,18 @@ pub const DEFAULT_TABLE_OPEN_TAIL_BYTES: usize = 16 << 10;
 /// larger than this is used as configured.
 pub const MAX_LEARNED_TAIL_BYTES: usize = 1 << 20;
 
+/// The least a learned hint asks for: below it a request costs the same round
+/// trip, and the slack absorbs a next table a little larger than any recent
+/// one.
+pub const MIN_LEARNED_TAIL_BYTES: usize = 1 << 10;
+
 /// How many recent opens a [`TableOpenHint`] remembers.
 const HINT_WINDOW: usize = 8;
+
+/// How many opens a [`TableOpenHint`] must have seen before it asks for less
+/// than the configured hint, so one small outlier does not shrink the next
+/// open's read. Asking for more takes one.
+const HINT_MIN_SHRINK: usize = 2;
 
 /// What one reader open cost (R6). Kept on the reader
 /// ([`Reader::open_stats`](crate::sst::Reader::open_stats)), added to the
@@ -85,8 +98,9 @@ impl TableOpenCounters {
 
 /// A column family's learned tail hint (R4): the metadata regions of its last
 /// [`HINT_WINDOW`] opens. Tables of one family share a writer configuration,
-/// so their regions are similar; the next open asks for the larger of the
-/// configured hint and 1.25 × the largest recent region.
+/// so their regions are similar; the next open asks for 1.25 × the largest
+/// recent region — more than the configured hint when the family's metadata
+/// is larger, less when it is smaller (see [`effective`](Self::effective)).
 ///
 /// Lock-free: a slot per recent open and a cursor. Two opens racing on the
 /// cursor may land in one slot, which loses one sample — a hint, not a fact.
@@ -107,12 +121,20 @@ impl TableOpenHint {
         self.recent[i].store(region, Ordering::Relaxed);
     }
 
-    /// The tail to ask for given the configured hint: `configured` itself when
-    /// it is 0 (the learned hint never turns the tail read on), else
-    /// `max(configured, min(ceil(1.25 × largest recent region), 1 MiB))`.
+    /// The tail to ask for given the configured hint: 0 when it is 0 (the
+    /// learned hint never turns the tail read on), and `configured` before any
+    /// open was recorded. Otherwise `learned = ceil(1.25 × largest recent region)`,
+    /// at least [`MIN_LEARNED_TAIL_BYTES`] and at most
+    /// `max(MAX_LEARNED_TAIL_BYTES, configured)` — an explicitly large hint is a
+    /// ceiling learning may grow to, never one it is held under. With fewer
+    /// than [`HINT_MIN_SHRINK`] recorded opens it is never below `configured`.
     pub fn effective(&self, configured: usize) -> usize {
         if configured == 0 {
             return 0;
+        }
+        let seen = self.next.load(Ordering::Relaxed);
+        if seen == 0 {
+            return configured;
         }
         let max = self
             .recent
@@ -121,8 +143,12 @@ impl TableOpenHint {
             .max()
             .unwrap_or(0);
         let learned = max.saturating_add(max.div_ceil(4));
-        let learned = learned.min(MAX_LEARNED_TAIL_BYTES as u64) as usize;
-        configured.max(learned)
+        let ceiling = MAX_LEARNED_TAIL_BYTES.max(configured) as u64;
+        let learned = learned.clamp(MIN_LEARNED_TAIL_BYTES as u64, ceiling) as usize;
+        if seen < HINT_MIN_SHRINK {
+            return learned.max(configured);
+        }
+        learned
     }
 }
 
@@ -197,15 +223,30 @@ mod tests {
         assert_eq!(h.effective(4096), 4096);
         h.record(10_000);
         assert_eq!(h.effective(0), 0, "hint 0 stays today's open");
-        assert_eq!(h.effective(4096), 12_500);
-        assert_eq!(h.effective(20_000), 20_000);
+        assert_eq!(h.effective(4096), 12_500, "one open grows the hint");
+        assert_eq!(h.effective(20_000), 20_000, "one open does not shrink it");
         h.record(100 << 20);
         assert_eq!(h.effective(4096), MAX_LEARNED_TAIL_BYTES);
-        assert_eq!(h.effective(4 << 20), 4 << 20, "a configured hint is kept");
-        // The window forgets: eight small opens push the large one out.
+        assert_eq!(
+            h.effective(4 << 20),
+            4 << 20,
+            "a configured hint above the cap is the cap"
+        );
+        // The window forgets: eight small opens push the large one out, and
+        // with two or more opens seen the hint goes below the configured one,
+        // down to the floor.
+        for _ in 0..HINT_WINDOW {
+            h.record(2000);
+        }
+        assert_eq!(h.effective(16 << 10), 2500);
+        assert_eq!(
+            h.effective(4 << 20),
+            2500,
+            "a large hint does not hold a small family up"
+        );
         for _ in 0..HINT_WINDOW {
             h.record(100);
         }
-        assert_eq!(h.effective(4096), 4096);
+        assert_eq!(h.effective(16 << 10), MIN_LEARNED_TAIL_BYTES);
     }
 }
