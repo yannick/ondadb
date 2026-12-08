@@ -103,6 +103,7 @@ pub mod storage;
 #[cfg(feature = "s3")]
 pub mod storage_s3;
 pub mod table_cache;
+pub mod table_open;
 pub mod tailing;
 pub mod tuning;
 pub mod txn;

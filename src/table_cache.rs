@@ -127,6 +127,12 @@ pub(crate) struct TableRef {
     /// ([`SstMeta::table_caps`](crate::manifest::SstMeta::table_caps)), checked
     /// against the footer when the reader opens.
     pub catalog_caps: Option<u64>,
+    /// The klog's size as the catalog records it ([`SstMeta::klog_size`](crate::manifest::SstMeta::klog_size)):
+    /// the open passes it to the backend instead of asking (R1).
+    pub klog_size: u64,
+    /// The owning family's table-open policy (tail hint, learned hint,
+    /// counters).
+    pub open: Arc<crate::table_open::TableOpenPolicy>,
 }
 
 /// Refuse a table whose footer capability word disagrees with the one its
@@ -353,7 +359,8 @@ impl TableCache {
 
         // `Reader::open` already yields an `Arc`.
         let limit = t.vlog_cache_limit.load(Ordering::SeqCst);
-        let reader = Reader::open_profiled(
+        let open = t.open.options_for(&*t.storage, t.klog_size);
+        let reader = Reader::open_with_options(
             &t.klog,
             Arc::clone(&t.storage),
             Arc::clone(&t.bc),
@@ -362,6 +369,7 @@ impl TableCache {
             limit,
             t.io_limiter.clone(),
             t.format,
+            &open,
         )?;
         check_catalog_caps(&reader, t.catalog_caps, t.file_id)?;
         self.core.opens.fetch_add(1, Ordering::Relaxed);

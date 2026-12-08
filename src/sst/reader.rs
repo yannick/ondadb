@@ -16,6 +16,7 @@ use crate::encoding::{read_u32, uvarint};
 use crate::error::{OndaError, Result};
 use crate::format::FormatProfile;
 use crate::storage::{ReadHandle, Storage};
+use crate::table_open::{TableOpenOptions, TableOpenStats};
 
 /// Reads a finished SSTable.  The footer, index and bloom filter are loaded on
 /// open; data blocks are read on demand through the block cache (or, under
@@ -78,6 +79,8 @@ pub struct Reader {
     /// Whether `fragments` was rebuilt at open from a list cut in byte order
     /// (see [`range_fragments_salvaged`](Self::range_fragments_salvaged)).
     fragments_salvaged: bool,
+    /// What this reader's open cost (R6), kept for the caller to read.
+    open_stats: TableOpenStats,
 
     /// Background-IO admission, or `None` when unlimited. Charged on the paths
     /// that actually issue device IO — a cache hit and an already-faulted mmap
@@ -364,6 +367,36 @@ impl Reader {
         limiter: Option<Arc<dyn crate::ioctrl::IoLimiter>>,
         profile: FormatProfile,
     ) -> Result<Arc<Reader>> {
+        Reader::open_with_options(
+            klog_path,
+            storage,
+            bc,
+            file_id,
+            cmp,
+            vlog_cache_limit,
+            limiter,
+            profile,
+            &TableOpenOptions::default(),
+        )
+    }
+
+    /// Like [`open_with_limiter`](Self::open_with_limiter), decoding the table
+    /// as format family `profile` and fetching its metadata as `open` says:
+    /// with a known size (no stat or `HEAD`) and a speculative tail read (see
+    /// [`crate::table_open`]). What the open cost is
+    /// [`open_stats`](Self::open_stats).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_options(
+        klog_path: &str,
+        storage: Arc<dyn Storage>,
+        bc: Arc<BlockCache>,
+        file_id: u64,
+        cmp: ComparatorRef,
+        vlog_cache_limit: usize,
+        limiter: Option<Arc<dyn crate::ioctrl::IoLimiter>>,
+        profile: FormatProfile,
+        open: &TableOpenOptions,
+    ) -> Result<Arc<Reader>> {
         let mut r = Reader {
             klog_path: klog_path.to_string(),
             vlog_path: vlog_path_for(klog_path),
@@ -390,6 +423,7 @@ impl Reader {
             aux_handle: None,
             fragments: Arc::from([]),
             fragments_salvaged: false,
+            open_stats: TableOpenStats::default(),
             vlog_verified: OnceLock::new(),
             vlog_cache_limit,
             pinned_klog: OnceLock::new(),
@@ -404,21 +438,44 @@ impl Reader {
             verified: Vec::new(),
         };
         r.bytewise = r.cmp.is_bytewise();
-        let f = r.storage.open_read(klog_path)?;
+        // R1: a size the catalog recorded is handed to the backend, which then
+        // asks for none; only a table opened without one costs a stat or HEAD.
+        let f = match open.size.filter(|&n| n > 0) {
+            Some(n) => r.storage.open_read_sized(klog_path, n)?,
+            None => r.storage.open_read(klog_path)?,
+        };
+        let stat = !f.knows_size();
         let size = f.size()?;
         r.klog_len = size;
-        // The last FOOTER_SIZE bytes hold either family's footer: epoch 1's is
-        // 96 bytes, 0.9's is 64 plus a 16-byte aux handle ahead of it.
-        let tail_len = size.min(FOOTER_SIZE as u64) as usize;
-        let mut tail = vec![0u8; tail_len];
-        f.read_exact_at(&mut tail, size - tail_len as u64)?;
-        let footer = match profile {
-            FormatProfile::Epoch1 => super::decode_footer(&tail, size)?,
-            #[cfg(feature = "legacy-onda")]
-            FormatProfile::Onda09 => crate::legacy_onda::sst::table_footer(&tail, size)?,
+        // The tail read relies on every open-time block lying in one range
+        // that ends at EOF, which epoch 1's writers (ondaDB's and wavesdb's)
+        // guarantee. A 0.9 table opens as it always has.
+        let tail_hint = match profile {
+            FormatProfile::Epoch1 => open.effective_tail(),
             #[cfg(feature = "waves08")]
-            FormatProfile::Waves08 => super::decode_waves08_footer(&tail, size)?,
+            FormatProfile::Waves08 => open.effective_tail(),
+            #[cfg(feature = "legacy-onda")]
+            FormatProfile::Onda09 => 0,
         };
+        // The last FOOTER_SIZE bytes hold either family's footer: epoch 1's is
+        // 96 bytes, 0.9's is 64 plus a 16-byte aux handle ahead of it. With a
+        // tail hint the first read is longer and ends at the same byte.
+        let mut io = MetaIo::start(&*f, size, tail_hint, stat)?;
+        let footer = match profile {
+            FormatProfile::Epoch1 => super::decode_footer(io.footer(), size)?,
+            #[cfg(feature = "legacy-onda")]
+            FormatProfile::Onda09 => crate::legacy_onda::sst::table_footer(io.footer(), size)?,
+            #[cfg(feature = "waves08")]
+            FormatProfile::Waves08 => super::decode_waves08_footer(io.footer(), size)?,
+        };
+        // R3/R5: every footer-named block the tail missed, in one request.
+        // In a B+tree table the nodes below the root lie between these
+        // blocks, so the range is not theirs alone.
+        let named: Vec<BlockHandle> = [footer.aux, footer.bloom, Some(footer.index)]
+            .into_iter()
+            .flatten()
+            .collect();
+        io.prefetch(&named, !footer.btree)?;
         r.num_entries = footer.num_entries;
         r.max_seq = footer.max_seq;
         r.has_restarts = footer.restarts;
@@ -435,7 +492,7 @@ impl Reader {
             // Decoded at open, not lazily: an aux block naming a section this
             // binary does not implement must fail the open, not surface later
             // as a silently missing range delete.
-            let (payload, _) = read_block_at(&*f, handle.offset, handle.length, profile)?;
+            let (payload, _) = io.block(handle, profile)?;
             let mut fragments = Vec::new();
             for (tag, section) in decode_aux_sections(&payload)? {
                 if tag == crate::sst::AUX_SECTION_RANGE {
@@ -503,7 +560,7 @@ impl Reader {
         }
 
         if let Some(bloom) = footer.bloom {
-            let (raw, _) = read_block_at(&*f, bloom.offset, bloom.length, profile)?;
+            let (raw, _) = io.block(bloom, profile)?;
             r.bloom = Some(match profile {
                 FormatProfile::Epoch1 => Bloom::decode(&raw)?,
                 #[cfg(feature = "legacy-onda")]
@@ -515,12 +572,25 @@ impl Reader {
         if footer.btree {
             // Hybrid klog: the index handle points at the B+tree root. Walk the
             // tree (root → ... → leaves) to rebuild the in-memory flat index.
-            r.load_btree(&*f, footer.index)?;
+            r.load_btree(&mut io, footer.index)?;
         } else {
-            let (idx_raw, _) =
-                read_block_at(&*f, footer.index.offset, footer.index.length, profile)?;
+            let (idx_raw, _) = io.block(footer.index, profile)?;
             r.decode_index(&idx_raw)?;
         }
+        // The buffer goes here; the reader keeps only what it decoded.
+        let stats = io.finish();
+        r.open_stats = stats;
+        if let Some(h) = &open.hint {
+            h.record(stats.metadata_region);
+        }
+        if let Some(c) = &open.counters {
+            c.add(&stats);
+        }
+        crate::perf::bump(|p| {
+            p.table_open_requests += stats.requests;
+            p.table_open_bytes += stats.bytes;
+            p.table_open_overread_bytes += stats.overread_bytes;
+        });
 
         // SAFETY (`mmap-reads`): the klog is an immutable, finished SSTable;
         // ondaDB never writes to it after `finish`, and compaction only *unlinks*
@@ -624,9 +694,9 @@ impl Reader {
     ///   are disjoint blocks of one file. A node reached by two paths is
     ///   walked, and charged, twice, so a lattice of shared children — few
     ///   nodes, exponentially many paths — runs out of file instead of time.
-    fn load_btree(&mut self, f: &dyn ReadHandle, root: BlockHandle) -> Result<()> {
+    fn load_btree(&mut self, io: &mut MetaIo<'_>, root: BlockHandle) -> Result<()> {
         let mut unclaimed = self.klog_len;
-        self.walk_btree_node(f, root, 0, &mut unclaimed)?;
+        self.walk_btree_node(io, root, 0, &mut unclaimed)?;
         self.max_key = self
             .index
             .last()
@@ -640,7 +710,7 @@ impl Reader {
     /// node walked before it.
     fn walk_btree_node(
         &mut self,
-        f: &dyn ReadHandle,
+        io: &mut MetaIo<'_>,
         h: BlockHandle,
         depth: usize,
         unclaimed: &mut u64,
@@ -656,7 +726,7 @@ impl Reader {
             ))
         })?;
         let is_root = depth == 0;
-        let (block, _) = read_block_at(f, h.offset, h.length, self.profile)?;
+        let (block, _) = io.block(h, self.profile)?;
         let mut p = &block[..];
         if p.is_empty() {
             return Err(corrupt());
@@ -727,8 +797,13 @@ impl Reader {
                 }
                 children.push(child);
             }
+            // R3: a writer lays a level out left to right, after the level
+            // below and before the one above, so the first group of a level
+            // the buffer misses is its lowest: one request for it covers the
+            // whole level, and every later group of it is already held.
+            io.prefetch(&children, false)?;
             for child in children {
-                self.walk_btree_node(f, child, depth + 1, unclaimed)?;
+                self.walk_btree_node(io, child, depth + 1, unclaimed)?;
             }
         }
         Ok(())
@@ -792,6 +867,12 @@ impl Reader {
             return None;
         }
         crate::range_tombstone::covering_seq_in(&self.cmp, &self.fragments, key, read_seq)
+    }
+
+    /// What this reader's open cost: requests (including a size request),
+    /// bytes, and bytes of the tail buffer no open-time block used.
+    pub fn open_stats(&self) -> TableOpenStats {
+        self.open_stats
     }
 
     /// This table's aux-block handle as `(offset, length)`: `Some((0, 0))`
@@ -1561,10 +1642,26 @@ impl Reader {
     }
 }
 
-/// Read and decode the framed block at `off`, returning the raw bytes **and the
-/// algorithm the frame was stored with** — a caller cannot otherwise tell a
-/// decompression from a raw copy, and `perf::bytes_decompressed` must count only
-/// the former.
+/// Decode the block frame `buf` (exactly one frame), returning the raw bytes
+/// **and the algorithm the frame was stored with** — a caller cannot otherwise
+/// tell a decompression from a raw copy, and `perf::bytes_decompressed` must
+/// count only the former. The frame's CRC is verified here, whichever read the
+/// bytes came from. The result is always a fresh allocation: nothing decoded
+/// borrows `buf`, which is what lets an open drop its tail buffer.
+fn decode_block_frame(buf: &[u8], profile: FormatProfile) -> Result<(Vec<u8>, Compression)> {
+    #[cfg(feature = "waves08")]
+    if profile == FormatProfile::Waves08 {
+        return crate::waves08::codec::read_block(buf);
+    }
+    let (alg, payload, raw_len, _total) = crate::block::block_payload_for(profile, buf, true)?;
+    let raw = crate::compress::decompress(alg, payload, raw_len)?;
+    if raw.len() != raw_len {
+        return Err(OndaError::Corruption("block: raw length mismatch".into()));
+    }
+    Ok((raw, alg))
+}
+
+/// Read and decode the framed block at `off` (see [`decode_block_frame`]).
 fn read_block_at(
     f: &dyn ReadHandle,
     off: u64,
@@ -1573,16 +1670,183 @@ fn read_block_at(
 ) -> Result<(Vec<u8>, Compression)> {
     let mut buf = vec![0u8; length as usize];
     f.read_exact_at(&mut buf, off)?;
-    #[cfg(feature = "waves08")]
-    if profile == FormatProfile::Waves08 {
-        return crate::waves08::codec::read_block(&buf);
+    decode_block_frame(&buf, profile)
+}
+
+/// The most a table open buffers of its file: the metadata region of any
+/// table a writer produces is far below it (a Bloom filter for millions of
+/// keys is a few MiB). A top-up that would grow the buffer past it is not
+/// made, and the blocks are read one by one instead, as with no tail at all.
+const MAX_OPEN_BUFFER: u64 = 64 << 20;
+
+/// Bytes between the open-time blocks a top-up tolerates. A writer puts them
+/// back to back; a range that is mostly something else (a layout no writer
+/// produces) is not worth one request, and is read block by block instead.
+const TOP_UP_SLACK: u64 = 4 << 10;
+
+/// The reads of one table open (`docs/requests/2026-12-08-table-open-in-one-read.md`).
+///
+/// Holds `buf`, the bytes `[buf_start, size)` of the klog: first the
+/// speculative tail, then grown downwards by top-ups. An open-time block whose
+/// whole frame lies inside it is decoded from it; any other is read on its
+/// own, as before. With no tail (`tail == false`) the buffer is the footer and
+/// nothing else is served from it, so the requests are today's, one for one.
+///
+/// Dropped at the end of the open: every decode copies out of it.
+struct MetaIo<'a> {
+    f: &'a dyn ReadHandle,
+    size: u64,
+    tail: bool,
+    buf: Vec<u8>,
+    buf_start: u64,
+    /// `[start, end)` of every frame served from `buf`, and the footer.
+    used: Vec<(u64, u64)>,
+    lowest: u64,
+    requests: u64,
+    bytes: u64,
+}
+
+impl<'a> MetaIo<'a> {
+    /// Issue the first read: `T = min(size, max(FOOTER_SIZE, tail_hint))`
+    /// bytes from the end. `stat` is whether learning `size` cost a request.
+    fn start(f: &'a dyn ReadHandle, size: u64, tail_hint: usize, stat: bool) -> Result<Self> {
+        let want = (tail_hint.max(FOOTER_SIZE) as u64).min(size);
+        let mut buf = vec![0u8; want as usize];
+        f.read_exact_at(&mut buf, size - want)?;
+        let footer = size.min(FOOTER_SIZE as u64);
+        Ok(MetaIo {
+            f,
+            size,
+            tail: tail_hint > 0,
+            buf,
+            buf_start: size - want,
+            used: vec![(size - footer, size)],
+            lowest: size - footer,
+            requests: u64::from(stat) + 1,
+            bytes: want,
+        })
     }
-    let (alg, payload, raw_len, _total) = crate::block::block_payload_for(profile, &buf, true)?;
-    let raw = crate::compress::decompress(alg, payload, raw_len)?;
-    if raw.len() != raw_len {
-        return Err(OndaError::Corruption("block: raw length mismatch".into()));
+
+    /// The last `min(size, FOOTER_SIZE)` bytes: either family's footer.
+    fn footer(&self) -> &[u8] {
+        let n = (self.size.min(FOOTER_SIZE as u64)) as usize;
+        &self.buf[self.buf.len() - n..]
     }
-    Ok((raw, alg))
+
+    /// Whether `h`'s frame lies wholly in the buffer.
+    fn holds(&self, h: BlockHandle) -> bool {
+        self.tail
+            && h.offset >= self.buf_start
+            && h.offset
+                .checked_add(h.length)
+                .is_some_and(|end| end <= self.size)
+    }
+
+    /// Grow the buffer down to `lo` in one request.
+    fn top_up(&mut self, lo: u64) -> Result<()> {
+        let len = self.buf_start - lo;
+        if len == 0 || self.size - lo > MAX_OPEN_BUFFER {
+            return Ok(());
+        }
+        let mut more = vec![0u8; len as usize];
+        self.f.read_exact_at(&mut more, lo)?;
+        self.requests += 1;
+        self.bytes += len;
+        more.extend_from_slice(&self.buf);
+        self.buf = more;
+        self.buf_start = lo;
+        Ok(())
+    }
+
+    /// R3/R5: fetch every block of `hs` the buffer does not hold in **one**
+    /// request, `[lowest missing offset, buffer start)`. With `contiguous`, only
+    /// when the blocks fill that range but for [`TOP_UP_SLACK`] bytes — the
+    /// footer's own blocks, which a writer puts back to back; a B+tree level
+    /// is a range of nodes the parent does not name all of, so it is bounded
+    /// by [`MAX_OPEN_BUFFER`] alone.
+    ///
+    /// Only an optimization: a block it does not cover is read on its own by
+    /// [`block`](Self::block), with the same decode and the same errors. A
+    /// handle that runs past the file is never "missing" here, so the request
+    /// stays inside the file and the bad handle fails where it fails today.
+    fn prefetch(&mut self, hs: &[BlockHandle], contiguous: bool) -> Result<()> {
+        if !self.tail {
+            return Ok(());
+        }
+        let mut missing: Vec<(u64, u64)> = hs
+            .iter()
+            .filter(|h| h.length > 0 && h.offset < self.buf_start)
+            .filter_map(|h| {
+                let end = h.offset.checked_add(h.length)?;
+                (end <= self.size).then_some((h.offset, end.min(self.buf_start)))
+            })
+            .collect();
+        let Some(lo) = missing.iter().map(|&(s, _)| s).min() else {
+            return Ok(());
+        };
+        if contiguous {
+            let covered = union_len(&mut missing);
+            if (self.buf_start - lo) - covered > TOP_UP_SLACK {
+                return Ok(());
+            }
+        }
+        self.top_up(lo)
+    }
+
+    /// Read and decode the open-time block `h`: from the buffer when it holds
+    /// the whole frame, else with a read of its own.
+    fn block(&mut self, h: BlockHandle, profile: FormatProfile) -> Result<(Vec<u8>, Compression)> {
+        self.lowest = self.lowest.min(h.offset);
+        if self.holds(h) {
+            let at = (h.offset - self.buf_start) as usize;
+            self.used.push((h.offset, h.offset + h.length));
+            return decode_block_frame(&self.buf[at..at + h.length as usize], profile);
+        }
+        self.requests += 1;
+        self.bytes += h.length;
+        read_block_at(self.f, h.offset, h.length, profile)
+    }
+
+    /// What the open cost. Consumes the reads, and with them the buffer.
+    fn finish(self) -> crate::table_open::TableOpenStats {
+        let buf_start = self.buf_start;
+        let mut used: Vec<(u64, u64)> = self
+            .used
+            .iter()
+            .filter_map(|&(s, e)| {
+                let s = s.max(buf_start);
+                (s < e).then_some((s, e))
+            })
+            .collect();
+        let used = union_len(&mut used);
+        crate::table_open::TableOpenStats {
+            requests: self.requests,
+            bytes: self.bytes,
+            overread_bytes: (self.buf.len() as u64).saturating_sub(used),
+            metadata_region: self.size - self.lowest.min(self.size),
+        }
+    }
+}
+
+/// Total length of the union of the half-open ranges in `r` (sorts `r`).
+fn union_len(r: &mut [(u64, u64)]) -> u64 {
+    r.sort_unstable();
+    let mut total = 0;
+    let mut cur: Option<(u64, u64)> = None;
+    for &(s, e) in r.iter() {
+        match cur {
+            Some((cs, ce)) if s <= ce => cur = Some((cs, ce.max(e))),
+            Some((cs, ce)) => {
+                total += ce - cs;
+                cur = Some((s, e));
+            }
+            None => cur = Some((s, e)),
+        }
+    }
+    if let Some((cs, ce)) = cur {
+        total += ce - cs;
+    }
+    total
 }
 
 #[cfg(test)]

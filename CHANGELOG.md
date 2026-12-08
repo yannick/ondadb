@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased
+
+### Opening a table in one read (object stores)
+
+yolosearch's request `docs/requests/2026-12-08-table-open-in-one-read.md`,
+filed identically against wavesdb. No format change: tables are byte-identical,
+and either engine opens the other's tables as before.
+
+- **No size request for a table the catalog describes (R1).**
+  `Storage::open_read_sized(path, len)` opens a handle with the catalog's
+  `klog_size`; the S3 backend answers `size()` from it, so a cold open sends no
+  `HEAD` (`S3Metrics::heads` now counts only unsized opens). The default
+  implementation is `open_read`: a local `fstat` stays, which keeps a truncated
+  local file a `Corruption` at its footer. `ReadHandle::knows_size` (default
+  `false`) says whether `size()` would cost a request. `CachedStorage` and the
+  remote-checkpoint storage forward both.
+- **A speculative tail read (R2, R3, R5).** A table on a backend that reports
+  `Storage::is_object_store()` (new, default `false`; `S3Storage` says `true`)
+  reads its last `min(size, max(96, hint))` bytes first and decodes every
+  open-time block inside them — footer, aux, Bloom, flat index or B+tree
+  nodes — with the same decode and CRC check as a block read on its own.
+  Whatever the tail missed is **one** further request, `[lowest missing offset,
+  tail start)`; a B+tree index costs at most one per level. With the hint at 0
+  the open is the old one, request for request. Local tables and the mmap path
+  are unchanged; a 0.9 table always opens the old way. The tail buffer is
+  dropped at the end of the open: every decoded structure is a copy.
+- **`Options::table_open_tail_bytes`** (default 16 KiB; `0` = off). Not
+  persisted, database-wide: unlike the request's R4 there is **no per-family
+  override**, which would need a new config TLV tag (a format and registry
+  change). Each column family instead **learns** a hint: the larger of the
+  configured one and 1.25 × the largest metadata region of its last eight opens,
+  capped at 1 MiB (a configured hint above that is kept). The learned hint never
+  turns the tail read on.
+- **Observability (R6).** `PerfContext` and `DbStats` gain `table_open_requests`
+  (size requests included), `table_open_bytes` and `table_open_overread_bytes`;
+  `Reader::open_stats()` reports the same per open, with the table's metadata
+  region. `Reader::open_with_options` and `ondadb::table_open` expose the
+  open to callers that build readers themselves. `DbStats` and `PerfContext`
+  literals need `..Default::default()`.
+- Measured: a cold point read of a table on S3 costs 2 range GETs and no HEAD,
+  against 4 GETs with `table_open_tail_bytes = 0` and 4 GETs plus a HEAD
+  before; a 3-level B+tree over 70 000 blocks opens in 2 requests instead of
+  279 (`docs/performance.md`).
+
 ## 0.23.1 — 2026-12-06
 
 ### Altering a live column family

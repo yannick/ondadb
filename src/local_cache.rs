@@ -468,20 +468,34 @@ impl ReadHandle for CachedHandle {
     fn size(&self) -> Result<u64> {
         self.inner.size()
     }
+
+    fn knows_size(&self) -> bool {
+        self.inner.knows_size()
+    }
+}
+
+impl CachedStorage {
+    fn wrap(&self, path: &str, inner: Arc<dyn ReadHandle>) -> Arc<dyn ReadHandle> {
+        if !cacheable(path) {
+            return inner;
+        }
+        Arc::new(CachedHandle {
+            inner,
+            cache: self.cache.clone(),
+            namespace: Arc::from(self.namespace.as_str()),
+            path: path.to_string(),
+        })
+    }
 }
 
 impl Storage for CachedStorage {
     fn open_read(&self, path: &str) -> Result<Arc<dyn ReadHandle>> {
         let inner = self.inner.open_read(path)?;
-        if !cacheable(path) {
-            return Ok(inner);
-        }
-        Ok(Arc::new(CachedHandle {
-            inner,
-            cache: self.cache.clone(),
-            namespace: Arc::from(self.namespace.as_str()),
-            path: path.to_string(),
-        }))
+        Ok(self.wrap(path, inner))
+    }
+    fn open_read_sized(&self, path: &str, len: u64) -> Result<Arc<dyn ReadHandle>> {
+        let inner = self.inner.open_read_sized(path, len)?;
+        Ok(self.wrap(path, inner))
     }
     fn create(&self, path: &str) -> Result<Box<dyn StorageWriter>> {
         self.inner.create(path)
@@ -515,6 +529,9 @@ impl Storage for CachedStorage {
     }
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
+    }
+    fn is_object_store(&self) -> bool {
+        self.inner.is_object_store()
     }
 }
 

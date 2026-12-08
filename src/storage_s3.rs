@@ -401,7 +401,8 @@ pub struct S3Metrics {
     pub range_get_bytes: AtomicU64,
     /// Number of single-shot object PUTs.
     pub puts: AtomicU64,
-    /// Number of HEAD requests (one per reader open, for the object size).
+    /// Number of HEAD requests: one per reader opened without a known size (a
+    /// table the catalog describes opens sized, with none).
     pub heads: AtomicU64,
     /// Number of LIST requests (object and prefix listings, one per page).
     pub lists: AtomicU64,
@@ -587,7 +588,8 @@ impl S3Storage {
 }
 
 /// A read handle over one S3 object: cheap to construct (no network), it range-
-/// GETs on demand and caches the object size after the first `size()` HEAD.
+/// GETs on demand. Its size is the one it was opened with
+/// ([`Storage::open_read_sized`]), or else the first `size()` HEAD's, cached.
 struct S3ReadHandle {
     inner: Arc<S3Inner>,
     key: String,
@@ -650,6 +652,10 @@ impl ReadHandle for S3ReadHandle {
         *self.size.lock() = Some(len);
         Ok(len)
     }
+
+    fn knows_size(&self) -> bool {
+        self.size.lock().is_some()
+    }
 }
 
 /// Buffers all writes in memory and PUTs the whole object on [`finish`], with a
@@ -687,6 +693,15 @@ impl Storage for S3Storage {
             inner: self.inner.clone(),
             key: object_key(path),
             size: Mutex::new(None),
+        }))
+    }
+
+    fn open_read_sized(&self, path: &str, len: u64) -> Result<Arc<dyn ReadHandle>> {
+        // The catalog's size: `size()` answers from it and never sends a HEAD.
+        Ok(Arc::new(S3ReadHandle {
+            inner: self.inner.clone(),
+            key: object_key(path),
+            size: Mutex::new(Some(len)),
         }))
     }
 
@@ -853,6 +868,10 @@ impl Storage for S3Storage {
 
     fn is_read_only(&self) -> bool {
         self.inner.cfg.read_only
+    }
+
+    fn is_object_store(&self) -> bool {
+        true
     }
 }
 

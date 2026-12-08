@@ -28,6 +28,13 @@ pub trait ReadHandle: Send + Sync {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()>;
     /// Total size of the object in bytes.
     fn size(&self) -> Result<u64>;
+    /// Whether [`size`](ReadHandle::size) answers without a request: the handle
+    /// was opened with the size ([`Storage::open_read_sized`]) or has already
+    /// asked once. Lets a table open count the size request it made (R6).
+    /// Defaults to `false`, which counts a stat for every local handle.
+    fn knows_size(&self) -> bool {
+        false
+    }
     /// The underlying local file, when this handle is backed by one — used only
     /// to mmap it. Object-store handles return `None`, which is exactly why a
     /// remote tier reports `supports_mmap() == false` and never reaches here.
@@ -121,6 +128,16 @@ pub trait Storage: Send + Sync + std::fmt::Debug {
     /// one handle serves all concurrent readers; the S3 backend returns a cheap
     /// handle that range-GETs on demand (no network call to open).
     fn open_read(&self, path: &str) -> Result<Arc<dyn ReadHandle>>;
+    /// Open `path` whose size the caller already knows (the catalog records
+    /// every table's `klog_size`), so a backend that would otherwise ask for it
+    /// — the S3 backend's `HEAD` — does not. The default ignores `len` and is
+    /// [`open_read`](Storage::open_read): a local `fstat` is free and exact, and
+    /// keeps a truncated local file a `Corruption` at its footer rather than a
+    /// short read.
+    fn open_read_sized(&self, path: &str, len: u64) -> Result<Arc<dyn ReadHandle>> {
+        let _ = len;
+        self.open_read(path)
+    }
     /// Create (truncating/overwriting) `path` for writing, returning a sink
     /// finalized by [`StorageWriter::finish`].
     fn create(&self, path: &str) -> Result<Box<dyn StorageWriter>>;
@@ -187,6 +204,15 @@ pub trait Storage: Send + Sync + std::fmt::Debug {
     fn is_read_only(&self) -> bool {
         false
     }
+
+    /// Whether this backend is an object store, where every read is a round
+    /// trip worth saving. A table on one opens with a speculative tail read
+    /// ([`Options::table_open_tail_bytes`](crate::Options::table_open_tail_bytes));
+    /// a local table keeps the footer-only open. Defaults to `false`; a custom
+    /// backend over a remote store opts in by returning `true`.
+    fn is_object_store(&self) -> bool {
+        false
+    }
 }
 
 /// A tier backed by a local filesystem. Open descriptors are bounded by the
@@ -229,6 +255,32 @@ impl ReadHandle for LocalReadHandle {
     #[cfg(feature = "mmap-reads")]
     fn as_file(&self) -> Option<&File> {
         Some(&self.0)
+    }
+}
+
+/// A handle over another whose size is known up front, so [`ReadHandle::size`]
+/// asks nothing. For backends that open by name and learn the size by request.
+pub(crate) struct SizedHandle {
+    pub inner: Arc<dyn ReadHandle>,
+    pub size: u64,
+}
+
+impl ReadHandle for SizedHandle {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        self.inner.read_exact_at(buf, offset)
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
+
+    fn knows_size(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "mmap-reads")]
+    fn as_file(&self) -> Option<&File> {
+        self.inner.as_file()
     }
 }
 
