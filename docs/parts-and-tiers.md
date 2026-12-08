@@ -424,10 +424,11 @@ that range speculatively:
 - whatever it missed is fetched in **one** more GET, `[lowest missing
   offset, start of the buffer)`; a B+tree index costs at most one more per
   level, all of a level's nodes in one range;
-- `hint` is `Options::table_open_tail_bytes` (default 16 KiB), raised per
-  column family to 1.25 × the largest metadata region of its last eight opens
-  (at most 1 MiB): the first table of a family costs at most two GETs, the
-  next ones one.
+- `hint` is `Options::table_open_tail_bytes` (default 16 KiB), replaced per
+  column family by 1.25 × the largest metadata region of its last sixteen
+  opens of the table's size class (the power of two its size falls in) — or
+  of the nearest class seen, scaled by size — at most 1 MiB: the first table
+  of a family costs at most two GETs, the next ones one.
 
 Measured on S3 (`tests/s3_tier.rs`, `cold_open_on_s3_is_one_get_and_no_head`):
 a cold point read of a part's table costs 2 range GETs (open + data block)
@@ -439,8 +440,9 @@ It applies only to backends that report `Storage::is_object_store()` —
 footer-only open, where a `pread` costs nothing worth saving. There is no
 per-family override of the option (it would need a new config TLV tag); the
 learned hint covers what one would: after two opens a family reads 1.25 × its
-largest recent metadata region (at least 1 KiB), less than the option when its
-metadata is small. Read-only databases leasing one `ReadResources` share the
+largest recent metadata region for the table's size class (at least 1 KiB),
+less than the option when its metadata is small, and a family whose tables
+come in several sizes reads each size's own region. Read-only databases leasing one `ReadResources` share the
 learned hint by family name (`ReadResourceStats::tail_hint_families`), so a
 process serving many small databases of one shape learns across them. `0` is the old open exactly, for
 measuring against. `PerfContext` and `DbStats` report `table_open_requests`
