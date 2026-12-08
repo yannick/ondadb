@@ -702,8 +702,11 @@ pub struct Options {
     /// 16 KiB). Every open-time block (footer, aux, Bloom filter, index) that
     /// lies in those bytes is decoded from them; whatever they missed is
     /// fetched in one more request (a B+tree index: at most one per level). Each
-    /// column family also learns a hint from its recent opens: 1.25 × the
-    /// largest metadata region of its last eight, between 1 KiB and 1 MiB (or
+    /// column family also learns a hint from its recent opens, by table size
+    /// class (the power of two a table's size falls in, because metadata grows
+    /// with the table): 1.25 × the largest metadata region of its last sixteen
+    /// opens of that class — or of the nearest class seen, scaled by size —
+    /// between 1 KiB and 1 MiB (or
     /// this value, when it is larger). One open is enough to read more than
     /// this value, so the second table of a family opens in one request even
     /// when the first needed two; two are needed to read less, so a family

@@ -451,9 +451,9 @@ impl Reader {
         // that ends at EOF, which epoch 1's writers (ondaDB's and wavesdb's)
         // guarantee. A 0.9 table opens as it always has.
         let tail_hint = match profile {
-            FormatProfile::Epoch1 => open.effective_tail(),
+            FormatProfile::Epoch1 => open.effective_tail(size),
             #[cfg(feature = "waves08")]
-            FormatProfile::Waves08 => open.effective_tail(),
+            FormatProfile::Waves08 => open.effective_tail(size),
             #[cfg(feature = "legacy-onda")]
             FormatProfile::Onda09 => 0,
         };
@@ -581,7 +581,7 @@ impl Reader {
         let stats = io.finish();
         r.open_stats = stats;
         if let Some(h) = &open.hint {
-            h.record(stats.metadata_region);
+            h.record(r.klog_len, stats.metadata_region);
         }
         if let Some(c) = &open.counters {
             c.add(&stats);
