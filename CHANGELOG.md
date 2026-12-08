@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Dependencies: rust-s3 0.39, lru 0.19
+
+No API or format change.
+
+- **rust-s3 0.35 → 0.39** (`s3` feature). This drops the end-of-life
+  rustls 0.21 / hyper 0.14 stack and with it RUSTSEC advisories against
+  rustls 0.21, rustls-webpki 0.101 and quick-xml 0.32 (now rustls 0.23,
+  reqwest 0.12, hyper 1). TLS is unchanged per target: native-tls on macOS,
+  rustls elsewhere. Transient errors from the new reqwest transport are still
+  retried.
+- **lru 0.12 → 0.19**, for RUSTSEC-2026-0253 and RUSTSEC-2026-0002.
+- The lockfile is refreshed to the latest semver-compatible releases.
+- Verified: the S3 tier tests pass against an S3-compatible server (RustFS).
+
 ## 0.23.3 — 2026-12-08
 
 ### Table opens: the learned hint is shared and may shrink
