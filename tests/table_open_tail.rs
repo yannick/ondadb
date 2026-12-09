@@ -1072,3 +1072,84 @@ fn shared_hint_grows_past_a_small_configured_hint() {
     );
     assert_eq!(cold("b"), 1, "learned in the next database");
 }
+
+/// One family, two table sizes — yolosearch's compacted and fresh segments
+/// (wavesdb's `TestTableOpenTail_SharedHintLearnsEachTableSize`). Opened
+/// alternately through one `ReadResources`, each size learns its own metadata
+/// region: once learned every open is one request, and a small table reads
+/// far less than a large one instead of the large one's region.
+#[test]
+fn shared_hint_learns_each_table_size() {
+    use ondadb::checkpoint::{open_remote_checkpoint, ObjectCheckpointOptions};
+    use ondadb::{ColumnFamilyConfig, Options, ReadResourceOptions, ReadResources, DB};
+    use std::time::Duration;
+
+    let bucket = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let store = Rec::new(true);
+    let segment = |name: &str, keys: u32| {
+        let src = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(src.path().to_str().unwrap())).unwrap();
+        let cf = db
+            .create_column_family("terms", ColumnFamilyConfig::default())
+            .unwrap();
+        let val = vec![b'p'; 48];
+        for i in 0..keys {
+            db.put(&cf, format!("term{i:07}").as_bytes(), &val, Duration::ZERO)
+                .unwrap();
+        }
+        db.flush_memtable(&cf).unwrap();
+        let prefix = bucket.path().join(name).to_str().unwrap().to_string();
+        db.checkpoint_to_object_store(store.as_ref(), &prefix, &ObjectCheckpointOptions::default())
+            .unwrap();
+        db.close().unwrap();
+        prefix
+    };
+    let small = segment("small", 4000);
+    let big = segment("big", 40000);
+
+    let shared = ReadResources::new(ReadResourceOptions::default());
+    let cold = |prefix: &str, name: &str| {
+        let mut o = Options::new(local.path().join(name).to_str().unwrap());
+        o.read_only = true;
+        o.read_resources = Some(shared.clone());
+        o.read_cache_namespace = Some(name.to_string());
+        let remote = open_remote_checkpoint(store.clone(), prefix, o).unwrap();
+        let cf = remote.get_column_family("terms").unwrap();
+        let scope = ondadb::perf::enter();
+        remote.get(&cf, b"term0000042").unwrap();
+        let perf = scope.finish();
+        remote.close().unwrap();
+        perf
+    };
+    let mut last = None;
+    for i in 0..4 {
+        let b = cold(&big, &format!("big{i}"));
+        let s = cold(&small, &format!("small{i}"));
+        last = Some((b, s));
+    }
+    let (b, s) = last.unwrap();
+    assert_eq!(
+        (b.table_open_requests, s.table_open_requests),
+        (1, 1),
+        "learned opens are one request each"
+    );
+    assert!(
+        s.table_open_bytes * 3 <= b.table_open_bytes,
+        "the small table read {} bytes, the big one {}: the small size did not learn its own region",
+        s.table_open_bytes,
+        b.table_open_bytes
+    );
+    for (name, p) in [("big", &b), ("small", &s)] {
+        assert!(
+            p.table_open_overread_bytes * 3 <= p.table_open_bytes,
+            "{name}: overread {} of {}",
+            p.table_open_overread_bytes,
+            p.table_open_bytes
+        );
+    }
+    eprintln!(
+        "learned: big table {} bytes ({} overread), small table {} bytes ({} overread)",
+        b.table_open_bytes, b.table_open_overread_bytes, s.table_open_bytes, s.table_open_overread_bytes
+    );
+}

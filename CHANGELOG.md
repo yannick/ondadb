@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The learned table-open hint no longer reads the largest table's metadata
+  for every table of a family.** 0.23.3 learned one hint per family, the
+  largest of its recent metadata regions; a family whose tables come in two
+  sizes — yolosearch's compacted (~42 MB) and fresh (~10 MB) postings tables
+  — then read ~690 KB to open every table, where the small ones need
+  ~200 KB. Measured by yolosearch on wavesdb 0.23.3 (the same design) over a
+  67-segment index on S3: table-open bytes rose from 38.2 MB (0.23.2) to
+  55.4 MB, over-read from 2.2 MB to 19.4 MB. `TableOpenHint` now keys what
+  it learned by table size class (the power of two the size falls in) and
+  remembers its last 16 opens: a table reads 1.25 × the largest recent
+  region of its own class, or, for a class not seen yet, the nearest class's
+  scaled by the ratio of the sizes (one more request when that falls short).
+  `TableOpenHint::record` and `effective` take the table size. Tests:
+  `table_open::tests::learned_hint_is_kept_per_size_class` (yolosearch's
+  measured regions), `tests/table_open_tail.rs`
+  (`shared_hint_learns_each_table_size`).
+
 ## 0.23.4 — 2026-12-08
 
 ### Dependencies: rust-s3 0.39, lru 0.19

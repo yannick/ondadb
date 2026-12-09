@@ -42,9 +42,10 @@
 //! databases of one shape — one per index segment — opens each family's table
 //! about once per database, so a hint per database never learns anything;
 //! one per family name does. Families of one name in different databases are
-//! assumed to be written alike; where they are not, the hint follows the
-//! largest recent metadata region among them, and a larger table costs one
-//! more request. At most [`MAX_SHARED_TAIL_HINTS`] names are kept; past that a
+//! assumed to be written alike, per table size class
+//! ([`TableOpenHint`](crate::table_open::TableOpenHint)); where they are not,
+//! the hint follows the largest recent metadata region of the class, and a
+//! larger table costs one more request. At most [`MAX_SHARED_TAIL_HINTS`] names are kept; past that a
 //! family learns on its own (wavesdb `ReadResources`, the same rule).
 //!
 //! [`Options::read_resources`]: crate::Options::read_resources

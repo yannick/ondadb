@@ -15,8 +15,8 @@
 //!   of them after the last data block, so the metadata region is one range
 //!   ending at EOF; what the buffer missed is fetched in **one** further range
 //!   (a B+tree index: at most one per tree level);
-//! - **a learned hint** ([`TableOpenHint`]): per column family, the largest
-//!   metadata region of the last few opens, so the second table of a family
+//! - **a learned hint** ([`TableOpenHint`]): per column family and table size
+//!   class, the largest metadata region of the last few opens, so the second table of a family
 //!   opens in one request even when the first needed two, and a family whose
 //!   metadata is small stops reading the whole configured hint. Read-only
 //!   databases leasing one [`ReadResources`](crate::read_resources::ReadResources)
@@ -27,8 +27,10 @@
 //! function with the same CRC check whether its bytes came from the buffer or
 //! from its own read.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 /// Default [`Options::table_open_tail_bytes`](crate::Options::table_open_tail_bytes):
 /// 16 KiB, applied to tables on an object-store tier only.
@@ -43,8 +45,9 @@ pub const MAX_LEARNED_TAIL_BYTES: usize = 1 << 20;
 /// one.
 pub const MIN_LEARNED_TAIL_BYTES: usize = 1 << 10;
 
-/// How many recent opens a [`TableOpenHint`] remembers.
-const HINT_WINDOW: usize = 8;
+/// How many recent opens a [`TableOpenHint`] remembers: twice the eight one
+/// size class needs, so two classes interleaved keep about eight each.
+const HINT_WINDOW: usize = 16;
 
 /// How many opens a [`TableOpenHint`] must have seen before it asks for less
 /// than the configured hint, so one small outlier does not shrink the next
@@ -96,18 +99,34 @@ impl TableOpenCounters {
     }
 }
 
-/// A column family's learned tail hint (R4): the metadata regions of its last
-/// [`HINT_WINDOW`] opens. Tables of one family share a writer configuration,
-/// so their regions are similar; the next open asks for 1.25 × the largest
-/// recent region — more than the configured hint when the family's metadata
-/// is larger, less when it is smaller (see [`effective`](Self::effective)).
+/// A column family's learned tail hint (R4): the table sizes and metadata
+/// regions of its last [`HINT_WINDOW`] opens.
 ///
-/// Lock-free: a slot per recent open and a cursor. Two opens racing on the
-/// cursor may land in one slot, which loses one sample — a hint, not a fact.
+/// A table's metadata grows with the table — its Bloom filter with its keys,
+/// its index with its blocks — so what was learned is keyed by **size class**
+/// (the power of two a table's size falls in): a family whose tables come in
+/// two sizes, as compacted and fresh segments do, learns each size's region
+/// instead of reading the larger one's for every table. The next open asks
+/// for 1.25 × the largest recent region of its own class or, for a class not
+/// seen yet, of the nearest class seen, scaled by the ratio of the sizes —
+/// more than the configured hint when the metadata is larger, less when it is
+/// smaller (see [`effective`](Self::effective)).
 #[derive(Debug, Default)]
 pub struct TableOpenHint {
-    recent: [AtomicU64; HINT_WINDOW],
-    next: AtomicUsize,
+    recent: Mutex<HintWindow>,
+}
+
+#[derive(Debug, Default)]
+struct HintWindow {
+    /// `(table size, metadata region)` of the recent opens.
+    seen: [(u64, u64); HINT_WINDOW],
+    next: usize,
+    len: usize,
+}
+
+/// The power-of-two class of a table size.
+fn size_class(size: u64) -> i32 {
+    (u64::BITS - size.leading_zeros()) as i32
 }
 
 impl TableOpenHint {
@@ -115,37 +134,67 @@ impl TableOpenHint {
         TableOpenHint::default()
     }
 
-    /// Remember one open's metadata region.
-    pub fn record(&self, region: u64) {
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % HINT_WINDOW;
-        self.recent[i].store(region, Ordering::Relaxed);
+    /// Remember one open: the table's size and its metadata region. A region
+    /// larger than the table is impossible and ignored.
+    pub fn record(&self, size: u64, region: u64) {
+        if region == 0 || region > size {
+            return;
+        }
+        let mut w = self.recent.lock();
+        let i = w.next;
+        w.seen[i] = (size, region);
+        w.next = (i + 1) % HINT_WINDOW;
+        w.len = (w.len + 1).min(HINT_WINDOW);
     }
 
-    /// The tail to ask for given the configured hint: 0 when it is 0 (the
-    /// learned hint never turns the tail read on), and `configured` before any
-    /// open was recorded. Otherwise `learned = ceil(1.25 × largest recent region)`,
+    /// The tail to ask for when opening a table of `size` bytes, given the
+    /// configured hint: 0 when it is 0 (the learned hint never turns the tail
+    /// read on), and `configured` before any open was recorded.
+    ///
+    /// Otherwise the estimate is the largest recent region of the table's
+    /// size class or, when none was seen, of the nearest class seen, each
+    /// scaled by `size / observed size`; the hint is `ceil(1.25 × estimate)`,
     /// at least [`MIN_LEARNED_TAIL_BYTES`] and at most
     /// `max(MAX_LEARNED_TAIL_BYTES, configured)` — an explicitly large hint is a
     /// ceiling learning may grow to, never one it is held under. With fewer
-    /// than [`HINT_MIN_SHRINK`] recorded opens it is never below `configured`.
-    pub fn effective(&self, configured: usize) -> usize {
+    /// than [`HINT_MIN_SHRINK`] opens behind the estimate it is never below
+    /// `configured`.
+    pub fn effective(&self, configured: usize, size: u64) -> usize {
         if configured == 0 {
             return 0;
         }
-        let seen = self.next.load(Ordering::Relaxed);
-        if seen == 0 {
-            return configured;
-        }
-        let max = self
-            .recent
-            .iter()
-            .map(|a| a.load(Ordering::Relaxed))
-            .max()
-            .unwrap_or(0);
-        let learned = max.saturating_add(max.div_ceil(4));
+        let want = size_class(size);
+        let (estimate, behind) = {
+            let w = self.recent.lock();
+            let seen = &w.seen[..w.len];
+            let Some(nearest) = seen
+                .iter()
+                .map(|&(s, _)| (size_class(s) - want).abs())
+                .min()
+            else {
+                return configured;
+            };
+            let mut estimate = 0f64;
+            let mut behind = 0usize;
+            for &(s, region) in seen {
+                let d = size_class(s) - want;
+                if d.abs() != nearest {
+                    continue;
+                }
+                behind += 1;
+                let e = if d == 0 {
+                    region as f64
+                } else {
+                    region as f64 * size as f64 / s as f64
+                };
+                estimate = estimate.max(e);
+            }
+            (estimate, behind)
+        };
+        let learned = (estimate * 1.25).ceil() as u64;
         let ceiling = MAX_LEARNED_TAIL_BYTES.max(configured) as u64;
         let learned = learned.clamp(MIN_LEARNED_TAIL_BYTES as u64, ceiling) as usize;
-        if seen < HINT_MIN_SHRINK {
+        if behind < HINT_MIN_SHRINK {
             return learned.max(configured);
         }
         learned
@@ -171,10 +220,10 @@ pub struct TableOpenOptions {
 }
 
 impl TableOpenOptions {
-    /// The tail this open asks for.
-    pub(crate) fn effective_tail(&self) -> usize {
+    /// The tail this open of a table of `size` bytes asks for.
+    pub(crate) fn effective_tail(&self, size: u64) -> usize {
         match &self.hint {
-            Some(h) => h.effective(self.tail_bytes),
+            Some(h) => h.effective(self.tail_bytes, size),
             None => self.tail_bytes,
         }
     }
@@ -216,37 +265,87 @@ impl TableOpenPolicy {
 mod tests {
     use super::*;
 
+    /// The arithmetic within one size class.
     #[test]
     fn learned_hint_is_bounded_and_never_turns_the_tail_on() {
+        const S: u64 = 200 << 20; // every table here is of one size class
         let h = TableOpenHint::new();
-        assert_eq!(h.effective(0), 0);
-        assert_eq!(h.effective(4096), 4096);
-        h.record(10_000);
-        assert_eq!(h.effective(0), 0, "hint 0 stays today's open");
-        assert_eq!(h.effective(4096), 12_500, "one open grows the hint");
-        assert_eq!(h.effective(20_000), 20_000, "one open does not shrink it");
-        h.record(100 << 20);
-        assert_eq!(h.effective(4096), MAX_LEARNED_TAIL_BYTES);
+        assert_eq!(h.effective(0, S), 0);
+        assert_eq!(h.effective(4096, S), 4096);
+        h.record(S, 10_000);
+        assert_eq!(h.effective(0, S), 0, "hint 0 stays today's open");
+        assert_eq!(h.effective(4096, S), 12_500, "one open grows the hint");
+        assert_eq!(h.effective(20_000, S), 20_000, "one open does not shrink it");
+        h.record(S, 100 << 20);
+        assert_eq!(h.effective(4096, S), MAX_LEARNED_TAIL_BYTES);
         assert_eq!(
-            h.effective(4 << 20),
+            h.effective(4 << 20, S),
             4 << 20,
             "a configured hint above the cap is the cap"
         );
-        // The window forgets: eight small opens push the large one out, and
-        // with two or more opens seen the hint goes below the configured one,
-        // down to the floor.
+        // The window forgets: a window of small opens pushes the large one
+        // out, and with two or more opens seen the hint goes below the
+        // configured one, down to the floor.
         for _ in 0..HINT_WINDOW {
-            h.record(2000);
+            h.record(S, 2000);
         }
-        assert_eq!(h.effective(16 << 10), 2500);
+        assert_eq!(h.effective(16 << 10, S), 2500);
         assert_eq!(
-            h.effective(4 << 20),
+            h.effective(4 << 20, S),
             2500,
             "a large hint does not hold a small family up"
         );
+        h.record(100, 200); // a region larger than its table is ignored
+        assert_eq!(h.effective(16 << 10, S), 2500);
         for _ in 0..HINT_WINDOW {
-            h.record(100);
+            h.record(S, 100);
         }
-        assert_eq!(h.effective(16 << 10), MIN_LEARNED_TAIL_BYTES);
+        assert_eq!(h.effective(16 << 10, S), MIN_LEARNED_TAIL_BYTES);
+    }
+
+    /// One family, two size classes — yolosearch's compacted (~42 MB) and
+    /// fresh (~10 MB) postings tables with the metadata regions it measured on
+    /// fineweb-200. Each class learns its own region; one hint per family read
+    /// the larger region (~690 KB) for every table.
+    #[test]
+    fn learned_hint_is_kept_per_size_class() {
+        const BIG: (u64, u64) = (42_000_000, 419_051 + 130_325);
+        const SMALL: (u64, u64) = (10_000_000, 165_114 + 35_109);
+        const CONFIGURED: usize = 16 << 10;
+        let ceil125 = |v: f64| (v * 1.25).ceil() as usize;
+        let h = TableOpenHint::new();
+        for _ in 0..6 {
+            h.record(BIG.0, BIG.1);
+            h.record(SMALL.0, SMALL.1);
+        }
+        assert_eq!(h.effective(CONFIGURED, BIG.0), ceil125(BIG.1 as f64));
+        assert_eq!(
+            h.effective(CONFIGURED, SMALL.0),
+            ceil125(SMALL.1 as f64),
+            "the small table reads its own class's region"
+        );
+
+        // A class not seen yet is estimated from the nearest, scaled by size.
+        let fresh = TableOpenHint::new();
+        fresh.record(BIG.0, BIG.1);
+        fresh.record(BIG.0, BIG.1);
+        assert_eq!(
+            fresh.effective(CONFIGURED, SMALL.0),
+            ceil125(BIG.1 as f64 * SMALL.0 as f64 / BIG.0 as f64)
+        );
+        // Scaled down past the configured hint only with two opens behind it.
+        let one = TableOpenHint::new();
+        one.record(BIG.0, 40_000);
+        assert_eq!(one.effective(CONFIGURED, 1_000_000), CONFIGURED);
+        // The nearest class wins over a farther one, whichever is larger.
+        let near = TableOpenHint::new();
+        near.record(1 << 30, 900_000);
+        near.record(1 << 30, 900_000);
+        near.record(SMALL.0, SMALL.1);
+        near.record(SMALL.0, SMALL.1);
+        assert_eq!(
+            near.effective(CONFIGURED, 6_000_000),
+            ceil125(SMALL.1 as f64 * 6_000_000.0 / SMALL.0 as f64)
+        );
     }
 }
