@@ -64,6 +64,7 @@ use crate::db::DB;
 use crate::encoding::{append_u32, read_u32};
 use crate::error::{OndaError, Result};
 use crate::format::upgrade_journal as uj;
+use crate::util::sync_dir;
 
 /// The marker file every upgrade directory carries from the moment it exists
 /// until the swap is `done`. Empty: only its presence means anything.
@@ -285,11 +286,6 @@ fn check_renamable(paths: &Paths) -> Result<()> {
 fn utf8(p: &Path) -> Result<&str> {
     p.to_str()
         .ok_or_else(|| OndaError::InvalidArgs(format!("{}: path is not UTF-8", p.display())))
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
 }
 
 /// Total bytes of every regular file under `dir` (symlinks not followed).
@@ -1084,7 +1080,7 @@ mod rebuild {
                 sync_dir(to)
             } else if md.is_file() {
                 std::fs::copy(from, to)?;
-                std::fs::File::open(to)?.sync_all()?;
+                crate::util::open_for_sync(to)?.sync_all()?;
                 Ok(())
             } else {
                 // A symlink or special file is recreated by nobody: leaving it

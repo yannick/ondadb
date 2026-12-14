@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Directory fsyncs no longer fail on Windows.** They opened the directory
+  with `File::open` and called `sync_all`, which Windows refuses on a
+  read-only handle (`FlushFileBuffers` needs write access, "Access is
+  denied"). `util::sync_dir` is now the one directory fsync — `upgrade.rs`'s
+  private copy and `LocalStorageWriter::finish`'s inline one go through it —
+  and is a no-op on non-unix platforms: NTFS journals directory metadata, and
+  Pebble, Badger and wavesdb make the same choice. Two by-path file fsyncs had
+  the same shape (a closed WAL segment's stripes, a format upgrade's carried
+  foreign files); they now open through `util::open_for_sync`, which opens
+  for writing on Windows. Unix is unchanged. This is the same fix as wavesdb's;
+  ondadb does not yet build for Windows (its positional reads use
+  `std::os::unix::fs::FileExt`), so it removes one obstacle rather than adding
+  Windows support. Tests: `util::tests`, including
+  `no_sync_on_a_read_only_open_outside_util`, which fails on any new fsync of a
+  `File::open` handle outside `util.rs`.
+
 ## 0.23.5 — 2026-12-09
 
 ### Fixed

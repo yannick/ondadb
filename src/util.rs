@@ -16,9 +16,54 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
         if parent.as_os_str().is_empty() {
             return Ok(());
         }
-        std::fs::File::open(parent)?.sync_all()?;
+        sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// Fsync a directory, making the entries created or renamed in it durable.
+///
+/// Every directory fsync in the crate goes through here, and every by-path
+/// file fsync through [`open_for_sync`]:
+/// `util::tests::no_sync_on_a_read_only_open_outside_util` keeps it that way,
+/// because `File::open(..)` followed by `sync_all`/`sync_data` fails on
+/// Windows.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// A no-op where a directory cannot be fsynced.
+///
+/// On Windows `File::open` opens a directory read-only, and `sync_all` on that
+/// handle (`FlushFileBuffers`) fails with "Access is denied", so the unix
+/// implementation fails every caller — opening a database dies creating its
+/// first column family. There is no supported way to flush one directory's
+/// entries there. NTFS journals directory metadata, so a crash leaves
+/// directories consistent, but it does not promise that a create or rename
+/// made just before a power cut is on disk: that is the weaker guarantee this
+/// platform gets. Pebble and Badger make the same choice.
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Open an existing file by path for an fsync (`sync_all` / `sync_data`), for
+/// a caller that no longer holds the handle it wrote through.
+///
+/// Unix fsyncs a read-only handle. Windows cannot (`FlushFileBuffers` needs
+/// write access), so there the file is opened for writing — without creating
+/// or truncating it.
+#[cfg(unix)]
+pub(crate) fn open_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// See the unix variant.
+#[cfg(not(unix))]
+pub(crate) fn open_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).open(path)
 }
 
 /// Fault injection for the catalog's durability calls.
@@ -385,4 +430,173 @@ pub(crate) fn fuzz_mutate(rng: &mut FuzzRng, seed: &[u8]) -> Vec<u8> {
         out.truncate(keep);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sync_dir` must succeed on a real directory on every platform: on unix
+    /// it fsyncs, elsewhere it is a no-op. A failure here is what made every
+    /// database open fail on Windows.
+    #[test]
+    fn sync_dir_succeeds_on_a_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        sync_dir(dir.path()).unwrap();
+        sync_parent_dir(&dir.path().join("f")).unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        sync_dir(&sub).unwrap();
+    }
+
+    /// On unix the error is returned rather than swallowed: a durability
+    /// failure has to reach the caller's fail-stop. Elsewhere `sync_dir` is a
+    /// no-op and checks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_reports_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sync_dir(&dir.path().join("does-not-exist")).is_err());
+    }
+
+    /// `open_for_sync` syncs an existing file by path on every platform
+    /// without changing it, and reports a missing one.
+    #[test]
+    fn open_for_sync_syncs_without_changing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        std::fs::write(&p, b"contents").unwrap();
+        let f = open_for_sync(&p).unwrap();
+        f.sync_all().unwrap();
+        f.sync_data().unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), b"contents");
+        assert!(open_for_sync(&dir.path().join("missing")).is_err());
+    }
+
+    /// The lines of `text` (1-based) where a handle from `File::open` — which
+    /// opens read-only — is fsynced: chained on the same line
+    /// (`File::open(d)?.sync_all()`), or bound by `let NAME =` or `Ok(NAME)`
+    /// and synced as `NAME.sync_all()` / `NAME.sync_data()` within the next
+    /// lines. A textual check of the shape that broke Windows, not a borrow
+    /// analysis; comments are ignored.
+    fn read_only_syncs(text: &str) -> Vec<usize> {
+        const WINDOW: usize = 12;
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect();
+        let is_sync = |s: &str| s.contains(".sync_all()") || s.contains(".sync_data()");
+        let ident_after = |s: &str, prefix: &str| -> Option<String> {
+            let at = s.find(prefix)? + prefix.len();
+            let name: String = s[at..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            (!name.is_empty()).then_some(name)
+        };
+        let mut hits = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            let Some(at) = line.find("File::open(") else {
+                continue;
+            };
+            if is_sync(&line[at..]) {
+                hits.push(n + 1);
+                continue;
+            }
+            let end = (n + WINDOW).min(lines.len());
+            let mut names = Vec::new();
+            if let Some(name) = ident_after(line, "let mut ").or_else(|| ident_after(line, "let "))
+            {
+                names.push(name);
+            }
+            for l in &lines[n..(n + 3).min(end)] {
+                if let Some(name) = ident_after(l, "Ok(") {
+                    names.push(name);
+                }
+            }
+            let synced = lines[n + 1..end].iter().any(|l| {
+                names.iter().any(|name| {
+                    is_sync(l)
+                        && (l.contains(&format!("{name}.sync_all()"))
+                            || l.contains(&format!("{name}.sync_data()")))
+                })
+            });
+            if synced {
+                hits.push(n + 1);
+            }
+        }
+        hits
+    }
+
+    /// No source file outside this module fsyncs a handle from `File::open`.
+    ///
+    /// That is how a directory is fsynced on unix, and it fails on Windows:
+    /// `File::open` opens read-only, and `FlushFileBuffers` on a read-only
+    /// handle returns "Access is denied" — for a directory and for a file. A
+    /// private copy of the unix helper in `upgrade.rs` and the closed-WAL
+    /// segment sync in `wal.rs` had that shape. Directories go through
+    /// [`sync_dir`], files synced by path through [`open_for_sync`]; files
+    /// written through their own handle (`File::create`, `OpenOptions` with
+    /// `write`/`append`) are not flagged.
+    #[test]
+    fn no_sync_on_a_read_only_open_outside_util() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("src/util.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for n in read_only_syncs(&text) {
+                    offenders.push(format!("{}:{n}", path.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "fsync of a handle from `File::open`, which fails on Windows; use \
+             `util::sync_dir` for a directory and `util::open_for_sync` for a \
+             file synced by path:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// The scan flags the shapes that broke Windows and leaves file syncs
+    /// through a writable handle alone.
+    #[test]
+    fn read_only_sync_scan_catches_the_old_helpers() {
+        // upgrade.rs's private `sync_dir` before this fix.
+        let old_upgrade = "fn sync_dir(dir: &Path) -> Result<()> {\n    \
+                           std::fs::File::open(dir)?.sync_all()?;\n    Ok(())\n}\n";
+        assert_eq!(read_only_syncs(old_upgrade), vec![2]);
+        // wal.rs's `sync_closed_segment` before this fix.
+        let old_wal = "    for k in 0..WAL_STRIPES {\n        \
+                       match File::open(stripe_path(base.as_ref(), k)) {\n            \
+                       Ok(file) => file.sync_data()?,\n            \
+                       Err(e) => return Err(e.into()),\n        }\n    }\n";
+        assert_eq!(read_only_syncs(old_wal), vec![2]);
+        // storage.rs's `LocalStorageWriter::finish` before this fix.
+        let old_storage = "            if let Ok(d) = File::open(&dir) {\n                \
+                           let _ = d.sync_all();\n            }\n";
+        assert_eq!(read_only_syncs(old_storage), vec![1]);
+        let bound = "let d = File::open(dir)?;\nd.sync_all()?;\n";
+        assert_eq!(read_only_syncs(bound), vec![1]);
+
+        let writes = "let mut f = File::create(p)?;\nf.write_all(b)?;\nf.sync_all()?;\n\
+                      let mut src = File::open(from)?;\nstd::io::copy(&mut src, &mut w)?;\n\
+                      w.sync_all()?;\nlet g = OpenOptions::new().append(true).open(p)?;\n\
+                      g.sync_data()?;\n";
+        assert!(read_only_syncs(writes).is_empty());
+        let fixed = "sync_dir(parent)?;\nopen_for_sync(to)?.sync_all()?;\n";
+        assert!(read_only_syncs(fixed).is_empty());
+    }
 }

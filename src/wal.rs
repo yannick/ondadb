@@ -1170,7 +1170,7 @@ pub fn remove_wal_files(base: impl AsRef<Path>) {
 /// maximum, or a flush made its records durable in a table and unlinked it.
 pub(crate) fn sync_closed_segment(base: impl AsRef<Path>) -> Result<()> {
     for k in 0..WAL_STRIPES {
-        match File::open(stripe_path(base.as_ref(), k)) {
+        match crate::util::open_for_sync(&stripe_path(base.as_ref(), k)) {
             Ok(file) => file.sync_data()?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),

@@ -306,9 +306,7 @@ impl StorageWriter for LocalStorageWriter {
         let this = *self;
         this.file.sync_all()?;
         if let Some(dir) = this.dir {
-            if let Ok(d) = File::open(&dir) {
-                let _ = d.sync_all();
-            }
+            let _ = crate::util::sync_dir(&dir);
         }
         Ok(())
     }
