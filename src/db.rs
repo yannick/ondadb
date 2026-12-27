@@ -4958,6 +4958,21 @@ fn parse_sst_file_id(name: &str) -> Option<u64> {
     stem.parse::<u64>().ok()
 }
 
+/// How long [`acquire_dir_lock`] keeps trying a lock someone holds before it
+/// reports [`Locked`](OndaError::Locked).
+///
+/// A held lock is not always a live holder. The lock belongs to the open file
+/// description, and a child process another thread is spawning shares every
+/// description of its parent from the fork until its exec closes them
+/// (`O_CLOEXEC` acts at the exec, not the fork). Closing a database and
+/// reopening it while some thread spawns a process could therefore find the
+/// just-released lock still held, for that instant: Linux CI failed
+/// `range_delete::unified_range_fragments_of_one_flush_follow_the_family_comparator`
+/// this way, beside the crash tests that spawn children. (macOS spawns
+/// without a window.) A real second holder keeps the lock past this and is
+/// reported as before, a quarter of a second later.
+const DIR_LOCK_PATIENCE: Duration = Duration::from_millis(250);
+
 /// Acquire the advisory lock on `<dir>/LOCK` (exclusive unless `read_only`).
 pub(crate) fn acquire_dir_lock(dir: &str, read_only: bool) -> Result<std::fs::File> {
     use std::fs::TryLockError;
@@ -4968,17 +4983,27 @@ pub(crate) fn acquire_dir_lock(dir: &str, read_only: bool) -> Result<std::fs::Fi
         .create(true)
         .truncate(false)
         .open(&path)?;
-    let res = if read_only {
-        f.try_lock_shared()
-    } else {
-        f.try_lock()
-    };
-    match res {
-        Ok(()) => Ok(f),
-        Err(TryLockError::WouldBlock) => Err(OndaError::Locked(format!(
-            "database at {dir} is locked by another process or handle"
-        ))),
-        Err(TryLockError::Error(e)) => Err(e.into()),
+    let deadline = std::time::Instant::now() + DIR_LOCK_PATIENCE;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let res = if read_only {
+            f.try_lock_shared()
+        } else {
+            f.try_lock()
+        };
+        match res {
+            Ok(()) => return Ok(f),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(OndaError::Locked(format!(
+                    "database at {dir} is locked by another process or handle"
+                )))
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
 }
 
@@ -5870,6 +5895,33 @@ mod catalog_txn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lock still held through a second descriptor of its open file
+    /// description — what a child mid-spawn holds until its exec — is waited
+    /// out; one held for good is reported as before.
+    #[test]
+    fn dir_lock_waits_out_a_transient_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let held = acquire_dir_lock(d, false).unwrap();
+        let twin = held.try_clone().unwrap();
+        drop(held); // the database closed; the twin still holds the lock
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(twin); // the child's exec closed it
+        });
+        let reacquired = acquire_dir_lock(d, false);
+        releaser.join().unwrap();
+        let reacquired = reacquired.expect("the lock is free once the twin is gone");
+
+        let started = std::time::Instant::now();
+        match acquire_dir_lock(d, false) {
+            Err(OndaError::Locked(_)) => {}
+            other => panic!("a live holder must be reported, got {other:?}"),
+        }
+        assert!(started.elapsed() >= DIR_LOCK_PATIENCE);
+        drop(reacquired);
+    }
 
     // ---- 0.3: periodic compaction -----------------------------------------
 

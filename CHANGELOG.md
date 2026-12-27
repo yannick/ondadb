@@ -15,6 +15,16 @@
   `sst::reader::tests::a_path_lost_after_the_pin_falls_back_to_it`; the
   compaction test passed 640 of 640 stressed runs, against 4 failures in 160
   before.
+- **Reopening a database right after `close` no longer fails with `Locked`
+  while another thread spawns a process.** The directory lock belongs to the
+  `LOCK` file's open description, and a child process shares it from the fork
+  until its exec closes it, so a reopen in that instant found the released
+  lock still held (Linux; macOS spawns without the window). Seen on CI in
+  `range_delete::unified_range_fragments_of_one_flush_follow_the_family_comparator`,
+  beside tests that spawn crash helpers. `DB::open` now retries a held lock
+  for up to 250 ms before reporting `Locked`, so a database another handle
+  really holds is reported that much later. Test:
+  `db::tests::dir_lock_waits_out_a_transient_holder`.
 
 ## 0.23.6 — 2026-12-14
 
