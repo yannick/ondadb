@@ -17,14 +17,16 @@
   before.
 - **Reopening a database right after `close` no longer fails with `Locked`
   while another thread spawns a process.** The directory lock belongs to the
-  `LOCK` file's open description, and a child process shares it from the fork
-  until its exec closes it, so a reopen in that instant found the released
-  lock still held (Linux; macOS spawns without the window). Seen on CI in
+  `LOCK` file's open description, which a child process shares from the fork
+  until its exec closes it; releasing the lock by closing our descriptor left
+  it with the child's copy for that instant, and a reopen then failed (Linux;
+  macOS spawns without the window). Seen on CI in
   `range_delete::unified_range_fragments_of_one_flush_follow_the_family_comparator`,
-  beside tests that spawn crash helpers. `DB::open` now retries a held lock
-  for up to 250 ms before reporting `Locked`, so a database another handle
-  really holds is reported that much later. Test:
-  `db::tests::dir_lock_waits_out_a_transient_holder`.
+  beside tests that spawn crash helpers. The lock is now released by an
+  explicit unlock, which frees every copy of the description, as wavesdb's
+  already was (`db::DirLock`; a format upgrade's clone handed to the
+  database it opens still keeps the lock until the last copy goes). Test:
+  `db::tests::dir_lock_release_reaches_every_copy_of_the_description`.
 
 ## 0.23.6 — 2026-12-14
 

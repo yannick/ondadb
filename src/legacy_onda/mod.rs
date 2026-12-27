@@ -185,7 +185,7 @@ pub fn open_read_only(opts: crate::Options) -> Result<crate::DB> {
 /// shared lock.
 pub(crate) fn open_read_only_locked(
     mut opts: crate::Options,
-    lock: Option<std::fs::File>,
+    lock: Option<crate::db::DirLock>,
 ) -> Result<crate::DB> {
     let dir = std::path::PathBuf::from(&opts.path);
     if !is_legacy_dir(&dir)? {

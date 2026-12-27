@@ -465,7 +465,7 @@ pub struct DbInner {
     /// Holds the OS advisory lock on `<dir>/LOCK` for the lifetime of the open
     /// database (exclusive for read-write, shared for read-only). Dropped — and
     /// thereby released — at the end of `close()`.
-    lock_file: Mutex<Option<std::fs::File>>,
+    lock_file: Mutex<Option<DirLock>>,
 
     /// What the open that produced this handle did to upgrade a 0.9 directory
     /// (plan C §1.3), for [`DB::last_format_upgrade`]. `None` for every open
@@ -2776,7 +2776,7 @@ fn build_db_inner(
     dir: String,
     manifest: &Manifest,
     requested_layout: WalLayout,
-    lock_file: std::fs::File,
+    lock_file: DirLock,
     resources: OpenResources,
     format: crate::format::FormatProfile,
 ) -> Result<(Arc<DbInner>, WorkerReceivers)> {
@@ -3509,7 +3509,7 @@ impl DB {
     pub(crate) fn open_with_format(
         opts: Options,
         format: crate::format::FormatProfile,
-        lock: Option<std::fs::File>,
+        lock: Option<DirLock>,
     ) -> Result<DB> {
         if format != crate::format::FormatProfile::Epoch1 && !opts.read_only {
             return Err(OndaError::InvalidArgs(
@@ -4958,23 +4958,39 @@ fn parse_sst_file_id(name: &str) -> Option<u64> {
     stem.parse::<u64>().ok()
 }
 
-/// How long [`acquire_dir_lock`] keeps trying a lock someone holds before it
-/// reports [`Locked`](OndaError::Locked).
+/// The advisory lock on a database directory's `LOCK` file, released when
+/// dropped.
 ///
-/// A held lock is not always a live holder. The lock belongs to the open file
-/// description, and a child process another thread is spawning shares every
-/// description of its parent from the fork until its exec closes them
-/// (`O_CLOEXEC` acts at the exec, not the fork). Closing a database and
-/// reopening it while some thread spawns a process could therefore find the
-/// just-released lock still held, for that instant: Linux CI failed
-/// `range_delete::unified_range_fragments_of_one_flush_follow_the_family_comparator`
-/// this way, beside the crash tests that spawn children. (macOS spawns
-/// without a window.) A real second holder keeps the lock past this and is
-/// reported as before, a quarter of a second later.
-const DIR_LOCK_PATIENCE: Duration = Duration::from_millis(250);
+/// Released by an explicit unlock, not by closing the descriptor. The lock
+/// belongs to the open file description, and a child process another thread
+/// is spawning shares every description of its parent from the fork until its
+/// exec closes them (`O_CLOEXEC` acts at the exec). Closing our descriptor
+/// leaves the lock with the child's copy for that instant, and a reopen right
+/// after `close` failed with `Locked` on Linux CI
+/// (`range_delete::unified_range_fragments_of_one_flush_follow_the_family_comparator`,
+/// beside tests that spawn crash helpers). An unlock releases it for every
+/// copy of the description at once. (wavesdb's `ReleaseDirLock` already did.)
+///
+/// Clones share the one lock and the last to go unlocks: a format upgrade
+/// hands a clone to the database it opens under its own lock, and that
+/// database closing must not release the upgrade's (invariant 10).
+#[derive(Debug, Clone)]
+pub(crate) struct DirLock(
+    // Held for its drop: the last clone to go unlocks.
+    #[allow(dead_code)] Arc<HeldLock>,
+);
+
+#[derive(Debug)]
+struct HeldLock(std::fs::File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// Acquire the advisory lock on `<dir>/LOCK` (exclusive unless `read_only`).
-pub(crate) fn acquire_dir_lock(dir: &str, read_only: bool) -> Result<std::fs::File> {
+pub(crate) fn acquire_dir_lock(dir: &str, read_only: bool) -> Result<DirLock> {
     use std::fs::TryLockError;
     let path = std::path::Path::new(dir).join("LOCK");
     let f = std::fs::OpenOptions::new()
@@ -4983,27 +4999,17 @@ pub(crate) fn acquire_dir_lock(dir: &str, read_only: bool) -> Result<std::fs::Fi
         .create(true)
         .truncate(false)
         .open(&path)?;
-    let deadline = std::time::Instant::now() + DIR_LOCK_PATIENCE;
-    let mut pause = Duration::from_millis(1);
-    loop {
-        let res = if read_only {
-            f.try_lock_shared()
-        } else {
-            f.try_lock()
-        };
-        match res {
-            Ok(()) => return Ok(f),
-            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(20));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(OndaError::Locked(format!(
-                    "database at {dir} is locked by another process or handle"
-                )))
-            }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
+    let res = if read_only {
+        f.try_lock_shared()
+    } else {
+        f.try_lock()
+    };
+    match res {
+        Ok(()) => Ok(DirLock(Arc::new(HeldLock(f)))),
+        Err(TryLockError::WouldBlock) => Err(OndaError::Locked(format!(
+            "database at {dir} is locked by another process or handle"
+        ))),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
@@ -5896,31 +5902,29 @@ mod catalog_txn_tests {
 mod tests {
     use super::*;
 
-    /// A lock still held through a second descriptor of its open file
-    /// description — what a child mid-spawn holds until its exec — is waited
-    /// out; one held for good is reported as before.
+    /// Dropping the lock releases it even while another descriptor of the
+    /// same open file description lives on — what a child mid-spawn holds
+    /// until its exec — and a clone keeps it until the last copy goes.
     #[test]
-    fn dir_lock_waits_out_a_transient_holder() {
+    fn dir_lock_release_reaches_every_copy_of_the_description() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_str().unwrap();
         let held = acquire_dir_lock(d, false).unwrap();
-        let twin = held.try_clone().unwrap();
-        drop(held); // the database closed; the twin still holds the lock
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
-            drop(twin); // the child's exec closed it
-        });
-        let reacquired = acquire_dir_lock(d, false);
-        releaser.join().unwrap();
-        let reacquired = reacquired.expect("the lock is free once the twin is gone");
+        // The child's copy: a second descriptor on the same description.
+        let child = held.0 .0.try_clone().unwrap();
+        drop(held);
+        let reopened = acquire_dir_lock(d, false)
+            .expect("the released lock is free though the child's descriptor lives");
+        drop(child);
 
-        let started = std::time::Instant::now();
+        let clone = reopened.clone();
+        drop(reopened);
         match acquire_dir_lock(d, false) {
             Err(OndaError::Locked(_)) => {}
-            other => panic!("a live holder must be reported, got {other:?}"),
+            other => panic!("a clone still holds the lock, got {other:?}"),
         }
-        assert!(started.elapsed() >= DIR_LOCK_PATIENCE);
-        drop(reacquired);
+        drop(clone);
+        acquire_dir_lock(d, false).expect("free once the last clone is gone");
     }
 
     // ---- 0.3: periodic compaction -----------------------------------------
