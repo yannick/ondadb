@@ -293,6 +293,7 @@ vintage produces it; an assigned kind this binary does not implement is
 | Delete-only excise (1.2) | `excise.rs` | Retires a whole table by catalog edit without reading it |
 | Prepared transactions (3.2) | `prepared.rs`, `txn.rs`, `db.rs` | Unified layout only. A prepare may hold range deletes (`CAP_PREPARED_RANGE_DELETES`): spans are reserved in `prepared.rs` (`CfSpans`), probed through `Txn::reservation_hit`, installed by `unified.rs` (`insert_at`) at first sequence + ordinal |
 | Pessimistic locking (3.3) | `txn_lock.rs`, `txn.rs`, `db.rs` | Opt-in per transaction (`DB::begin_pessimistic`); point locks only, wait-die, and a snapshot refresh on grant that costs `Snapshot` its read-skew guarantee |
+| Group commit (issue #62) | `group_commit.rs` (`CommitQueue`, `Entry`), `txn.rs` (`commit_grouped`, `run_commit_group`, `write_and_install`, `check_group_conflicts`), `unified.rs` and `column_family.rs` (`begin_group`, `GroupWrite`/`CfGroupWrite`), `wal.rs` (`append_frames`; every append to stripe 0) | Allocating point commits group when two or more other committers are inside (otherwise the single-commit path, unchanged); range-delete and managed commits never group. One leader runs a group in one `commit_mu` critical section with one WAL write; see the Known-cost paragraph below and `docs/concurrency-and-safety.md` § Group commit. Tests: `tests/group_commit.rs` (`SIGKILL` crash tests, mid-install crash and unwind via `DB::arm_group_install_fault_for_tests`), `txn::tests::a_group_refuses_conflicts_with_its_own_earlier_members_alone`; bench: `tests/commit_scaling_bench.rs` |
 | Managed sequence mode | `managed.rs`, `txn.rs` (`commit_at`, `commit_assigned`), `snapshot.rs` (`snapshot_at`), `manifest_edit.rs` (`SetManagedState`) | The caller assigns every commit sequence; see the section below. Tests: `tests/managed_mode.rs`, `tests/epoch1_managed_corpus.rs` |
 | Prefix-delta blocks (2.1) | `sst/mod.rs` (`encode_entry_delta`) | |
 | Value-file dictionaries and groups (0.24, row V2) | `value_file.rs` (header, dictionary frame, codec 7, group header, `VlogDictionary` trainer), `sst/writer.rs` (`write_separated`, `adopt_dictionary`, `add_to_group`, the header rewrite in `finish`), `sst/reader.rs` (`read_grouped_into`, `vlog_dictionary`), `sst/mod.rs` (`check_vlog_header`, `decode_entry_in` and the other `*_in` decoders), `column_family.rs` (`value_file_opts`) | Shared with `waves08::blob`, never behind the `waves08` feature. The `.vlog` is sealed (group closed, header rewritten, fsynced) before the klog footer exists. One trainer per flush or compaction job; every table carries its own dictionary copy. Values are copied by compaction, never their pointers. An entry decoder of a table whose footer has bit 14 must be the `*_in(.., grouped = true)` form: the plain ones refuse `0x08`. Tests: `tests/vlog_extras.rs` (every error-table row), `tests/epoch1_vlog_corpus.rs` over `tests/fixtures/epoch1-vlog/` (wavesdb vendors it) |
@@ -382,12 +383,48 @@ Tests: `tests/composition.rs` (`pinned_generation_replay_*`,
 `a_commit_decision_below_the_floor_installs_nothing`,
 `a_checkpoint_appends_at_its_floor`).
 
-**Known cost, measured:** rule 5 is free for a single writer but costs **~3×
+**Known cost, measured:** rule 5 is free for a single writer but cost **~3×
 write throughput at 8 concurrent writers** (`bench-results/3.2/2026-08-30/`),
 because `commit_mu` is held across the whole apply and the three low isolation
 levels never took it before. Do not "fix" this by moving the reservation check
 outside the lock — that is the TOCTOU the rule exists to close. Shrinking the
 critical section is RV-M3's job.
+
+**Group commit (issue #62) amortizes the lock instead of shrinking it.** An
+allocating point commit that finds two or more other committers inside
+queues for a leader, which runs a whole group of commits inside one
+`commit_mu` critical section — every check of every commit still under the
+lock, in the same order — with one WAL write for the group; with fewer, it
+takes the single-commit path as before (`group_commit.rs`,
+`Txn::commit_grouped`, `run_commit_group`; `docs/concurrency-and-safety.md`
+§ Group commit). Four rules bind later changes: a new commit-time check goes
+into `run_commit_group` as well as `commit_assigned`, in the same position; a
+validating check that reads the store must also look at the writes of the
+commits ahead of it in the group (`Txn::check_group_conflicts` does this for
+`peek_seq`), because none of the group is installed while it is validated;
+every non-`Full` WAL append goes to stripe 0 (one stream in commit order),
+so any failed frame write poisons the database and every write path
+re-checks poison after taking `commit_mu`; and a group whose install unwinds
+is not published and poisons the database.
+Single-op `DB::put`, 100 B values, `SyncMode::Interval`, medians of 5 runs
+interleaved with 0.23.7 (`tests/commit_scaling_bench.rs`, release,
+`unsafe-fastpath`, on a RAM disk because sibling sessions saturated the SSD;
+ops/s, before → after; `bench-results/group-commit/2026-12-27/`):
+
+| layout, WAL buffer | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| per-CF, off | 320k → 313k | 225k → 226k | 196k → 263k | 189k → **380k** (2.01×) |
+| unified, off | 293k → 298k | 218k → 218k | 181k → 254k | 183k → **372k** (2.03×) |
+| per-CF, 256 KiB | 1347k → 1356k | 1000k → 1049k | 545k → 550k | 342k → **596k** (1.74×) |
+| unified, 256 KiB | 1123k → 1153k | 894k → 916k | 466k → 525k | 362k → **595k** (1.64×) |
+
+No configuration is more than 2.3 % below 0.23.7 at any thread count. Two
+designs were built and rejected on measurement: a parallel install phase
+(owners inserting their own records inside the leader's section: 30-50 %
+slower at 4-8 writers) and grouping from the second writer (two writers
+never form a group; ~30-45 % slower than the plain lock handoff they now
+use). Genuinely conflicting writers still validate serially — that is
+RV-M3's.
 
 **Managed sequence mode is implemented** (`Options::managed_mode`,
 `CAP_MANAGED_MODE`, `managed.rs`) and is no longer a non-goal: the caller

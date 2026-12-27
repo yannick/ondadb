@@ -611,6 +611,53 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// Start writing a **group** of committed point batches — one per commit
+    /// the commit leader admitted, in sequence order: take a writer slot,
+    /// encode one frame per batch (byte for byte the frame
+    /// [`apply_with_ranges`](Self::apply_with_ranges) would write for it
+    /// alone, invariant 3) and write them all in one write.
+    ///
+    /// The returned [`GroupWrite`] holds the writer slot, so every frame and
+    /// every record of the group lands in one generation and its memtable
+    /// (invariant 9). The records go into [`GroupWrite::mem`] — the leader's
+    /// and, in the install phase, each owner's — strictly after this returned
+    /// `Ok`: a failed write installs nothing. [`GroupWrite::finish`] releases
+    /// the slot once every insert is done.
+    ///
+    /// Range deletes never come here: a commit holding one takes the
+    /// single-commit path.
+    pub(crate) fn begin_group(
+        self: &Arc<Self>,
+        batches: &[Vec<(u64, wal::RecordRef<'_>)>],
+    ) -> Result<GroupWrite> {
+        self.enter_writer();
+        let (wal, mem) = {
+            let s = self.state.read();
+            (s.wal.clone(), s.mem.clone())
+        };
+        let write = GroupWrite {
+            store: self.clone(),
+            mem,
+            done: false,
+        };
+        let Some(w) = &wal else {
+            return Err(crate::error::OndaError::ReadOnly("wal unavailable".into()));
+        };
+        let frame_bytes: usize = batches
+            .iter()
+            .flatten()
+            .map(|(_, r)| 40 + r.key.len() + r.value.len())
+            .sum();
+        let mut frames = Vec::with_capacity(frame_bytes);
+        for batch in batches {
+            with_prefixed(batch.iter(), |recs| {
+                wal::encode_point_batch_into(&mut frames, wal::ENVELOPE_SCHEMA_UNIFIED, recs)
+            });
+        }
+        w.append_frames(frames)?;
+        Ok(write)
+    }
+
     /// Apply an already-durable batch to the **memtable only**, each record at
     /// `start +` the ordinal its `seq` field carries (3.2).
     ///
@@ -1343,6 +1390,68 @@ pub(crate) fn split_ranges_by_cf(
         }
     }
     groups
+}
+
+/// A group write in progress ([`UnifiedStore::begin_group`]): holds the
+/// writer slot and names the memtable the group's records go into.
+pub(crate) struct GroupWrite {
+    store: Arc<UnifiedStore>,
+    mem: Arc<Memtable>,
+    done: bool,
+}
+
+impl GroupWrite {
+    /// Insert every record of the group (the batches `begin_group` wrote)
+    /// with one memtable batch insert, which takes each shard lock once for
+    /// the whole group rather than once per commit.
+    pub(crate) fn install_all(&self, batches: &[Vec<(u64, wal::RecordRef<'_>)>]) {
+        with_prefixed(batches.iter().flatten(), |recs| self.mem.put_batch(recs));
+    }
+
+    /// Every record is in: release the writer slot, then rotate if the
+    /// memtable is full — not the group's error if that fails, as for a
+    /// single commit (the commits are durable in the segment they went to,
+    /// and a failed rotation has fail-stopped the database).
+    pub(crate) fn finish(mut self) {
+        self.done = true;
+        self.store.exit_writer();
+        if self.mem.approx_size() >= self.store.write_buffer_size as i64 {
+            let _ = self.store.rotate(false);
+        }
+    }
+}
+
+impl Drop for GroupWrite {
+    fn drop(&mut self) {
+        // A failed write, or a panic: the slot still has to go back.
+        if !self.done {
+            self.store.exit_writer();
+        }
+    }
+}
+
+/// Call `f` with `batch`'s records, their keys behind the family-id prefix
+/// (one scratch buffer for all of them).
+fn with_prefixed<'r, 'a: 'r, R>(
+    batch: impl Iterator<Item = &'r (u64, wal::RecordRef<'a>)> + Clone,
+    f: impl FnOnce(&[wal::RecordRef<'_>]) -> R,
+) -> R {
+    let mut scratch = Vec::with_capacity(batch.clone().map(|(_, r)| 8 + r.key.len()).sum());
+    for (id, r) in batch.clone() {
+        scratch.extend_from_slice(&id.to_be_bytes());
+        scratch.extend_from_slice(r.key);
+    }
+    let mut recs = Vec::new();
+    let mut at = 0usize;
+    for (_, r) in batch {
+        let end = at + 8 + r.key.len();
+        recs.push(wal::RecordRef {
+            key: &scratch[at..end],
+            ..*r
+        });
+        at = end;
+    }
+    f(&recs)
 }
 
 #[cfg(test)]

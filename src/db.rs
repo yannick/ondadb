@@ -338,6 +338,13 @@ pub struct DbInner {
     /// conversion and on `commit`'s early-return paths; never the reverse.
     pub(crate) txn_locks: crate::txn_lock::LockTable,
     pub(crate) commit_mu: Mutex<()>,
+    /// The leader/follower queue in front of `commit_mu` (issue #62): an
+    /// allocating point commit that finds two or more other committers inside
+    /// enqueues here, and one leader runs a group of queued commits inside a
+    /// single `commit_mu` critical section (`txn.rs`, `run_commit_group`).
+    /// Its mutex is a leaf: nothing is acquired under it, and it is never
+    /// taken with `commit_mu` held.
+    pub(crate) commit_queue: crate::group_commit::CommitQueue<crate::txn::GroupJob>,
     /// Committed-span index (1.2), or `None` when the build never needs one.
     ///
     /// Its lock sits immediately **after** `commit_mu` and **before**
@@ -2942,6 +2949,7 @@ fn build_db_inner(
         txn_ids: AtomicU64::new(1),
         txn_locks: crate::txn_lock::LockTable::new(),
         commit_mu: Mutex::new(()),
+        commit_queue: Default::default(),
         span_index: span_index.clone(),
         prepared: Mutex::new(crate::prepared::PreparedRegistry::new(
             opts.max_prepared_bytes,
@@ -4512,6 +4520,11 @@ impl DB {
         };
 
         let guard = db.commit_mu.lock();
+        // Fail-stop, checked again under the lock: the database can be
+        // poisoned while this waits (a commit group ahead tore its WAL append
+        // or unwound mid-install), and a decision appended behind a torn frame
+        // is lost at replay.
+        db.poison.check()?;
         // The registry lock is held across the decision fsync, deliberately. A
         // resolve-then-write order would leave a failed decision with the
         // reservation already gone — a same-process retry would then find the
@@ -4616,6 +4629,8 @@ impl DB {
             ));
         };
         let guard = db.commit_mu.lock();
+        // Fail-stop, checked again under the lock (see `commit_prepared`).
+        db.poison.check()?;
         let mut reg = db.prepared.lock();
         if reg.get(id).is_none() {
             let retry = reg.is_retiring(id);
@@ -4685,6 +4700,34 @@ impl DB {
     #[doc(hidden)]
     pub fn visible_seq_for_tests(&self) -> u64 {
         self.inner.visible_seq()
+    }
+
+    /// Make the next group-commit install of a commit writing `key` unwind
+    /// (`park == false`) or sleep forever (`park == true`), to test a failure
+    /// and a crash in the middle of a group's install phase. One shot; debug
+    /// builds only.
+    /// Make the next WAL frame write for `cf`'s commits land only `bytes`
+    /// bytes and then fail — a write a full disk cut short, leaving a torn
+    /// frame at the tail. One shot; debug builds only.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn arm_wal_torn_write_for_tests(&self, cf: &Arc<ColumnFamily>, bytes: usize) {
+        let wal = match &self.inner.unified {
+            Some(unified) => unified.wal_handle().0,
+            None => cf.current_wal(),
+        };
+        wal.expect("a writable database has a WAL").arm_torn_write(bytes);
+    }
+
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn arm_group_install_fault_for_tests(&self, key: &[u8], park: bool) {
+        use crate::txn::install_fault::{arm, Fault};
+        arm(
+            self.inner.instance_id,
+            key,
+            if park { Fault::Park } else { Fault::Unwind },
+        );
     }
 
     /// Transactions parked on the 3.3 point lock for `key` in `cf`.
@@ -4785,6 +4828,7 @@ impl DB {
             .clone()
             .ok_or_else(|| OndaError::InvalidArgs("unified layout only".into()))?;
         let guard = db.commit_mu.lock();
+        db.poison.check()?;
         let reg = db.prepared.lock();
         let entry = reg.get(id).ok_or(OndaError::NotFound)?;
         let n = entry.writes.len() as u64;

@@ -2038,6 +2038,24 @@ impl Txn {
         step: u64,
     ) -> CommitApplication {
         let mut hooks = Vec::new();
+        let groups = self.group_records(prepared, start, step);
+        let error = if let Some(unified) = &self.db.unified {
+            Self::apply_unified_groups(unified, groups, &mut hooks)
+        } else {
+            Self::apply_per_cf_groups(groups, &mut hooks)
+        };
+        CommitApplication { hooks, error }
+    }
+
+    /// The commit's records by family, record `slot` at sequence
+    /// `start + slot * step`, with the commit-hook ops of every family that
+    /// has a hook.
+    fn group_records(
+        &self,
+        prepared: &PreparedCommit,
+        start: u64,
+        step: u64,
+    ) -> HashMap<usize, CfGroup<'_>> {
         let mut groups: HashMap<usize, CfGroup<'_>> = HashMap::with_capacity(1);
         for (slot, &index) in prepared.order.iter().enumerate() {
             let seq = start + slot as u64 * step;
@@ -2083,12 +2101,7 @@ impl Txn {
                 kind: write.kind,
             });
         }
-        let error = if let Some(unified) = &self.db.unified {
-            Self::apply_unified_groups(unified, groups, &mut hooks)
-        } else {
-            Self::apply_per_cf_groups(groups, &mut hooks)
-        };
-        CommitApplication { hooks, error }
+        groups
     }
 
     fn apply_unified_groups(
@@ -2300,6 +2313,13 @@ impl Txn {
                 // external order assigned it to this (empty) transaction.
                 let db = self.db.clone();
                 let guard = db.commit_mu.lock();
+                // Fail-stop again under the lock (see below): even an empty
+                // commit consumes its sequence.
+                if let Err(error) = db.poison.check() {
+                    drop(guard);
+                    self.release();
+                    return Err(error);
+                }
                 if let Err(error) = db.check_admission(seq, self.read_seq) {
                     drop(guard);
                     self.release();
@@ -2346,6 +2366,26 @@ impl Txn {
                 return Err(error);
             }
         }
+        // An allocating commit of point writes may be grouped (issue #62):
+        // with two or more other committers inside it queues, and a leader
+        // runs it with the others under one `commit_mu` critical section and
+        // one WAL write. With fewer it goes on here, as before — grouping
+        // buys nothing there (`group_commit` module docs) — holding its place
+        // among the committers inside (`_entry`) to the end. A managed commit
+        // never groups: its admission is an external order the queue would
+        // add nothing to. Nor does a range delete, whose blocking span
+        // reservation must be taken before `commit_mu` and whose overlap
+        // rules are this path's.
+        let queue_db = self.db.clone();
+        let _entry = if managed.is_none() && !has_range {
+            let entry = queue_db.commit_queue.enter();
+            if entry.grouped {
+                return self.commit_grouped(prepared);
+            }
+            Some(entry)
+        } else {
+            None
+        };
         let db = self.db.clone();
 
         // The span index is inert until CAP_RANGE_DELETES is enabled, so a
@@ -2378,6 +2418,17 @@ impl Txn {
         // `docs/plans/phase-3-transactions/plan.md` for the latency contract
         // this makes worse, deliberately.
         let _guard = db.commit_mu.lock();
+        // Fail-stop, checked again now that the lock is held: the database
+        // can be poisoned while a commit waits here — a group ahead of it
+        // tore its WAL append, or unwound mid-install leaving its block
+        // unpublished — and a commit that went on would append behind the
+        // torn frame (lost at replay) or install above the gap, and return
+        // `Ok`. Every write path re-checks after taking `commit_mu`.
+        if let Err(error) = db.poison.check() {
+            drop(_guard);
+            self.release();
+            return Err(error);
+        }
         // Managed admission (`commit_mu` is the admission lock): checked
         // first, so a sequence that is not next in line is refused before any
         // conflict check can read as a verdict on the transaction.
@@ -2503,6 +2554,154 @@ impl Txn {
         self.savepoints.clear();
         put_buf(std::mem::take(&mut self.buf));
         self.release();
+        Ok(())
+    }
+
+    /// Whether this commit validates its writes (and, at `Serializable`, its
+    /// reads) against what committed after its read sequence.
+    fn validates_writes(&self) -> bool {
+        matches!(
+            self.isolation,
+            IsolationLevel::Snapshot | IsolationLevel::Serializable
+        )
+    }
+
+    /// A transaction with nothing in it, standing in for one whose contents
+    /// are travelling through the group-commit queue. It holds no pin, no
+    /// lock and no buffer, so dropping it releases nothing.
+    fn hollow(db: Arc<DbInner>) -> Txn {
+        Txn {
+            db,
+            isolation: IsolationLevel::ReadCommitted,
+            read_seq: 0,
+            fixed: false,
+            snapshot_held: false,
+            buf: Vec::new(),
+            writes: Vec::new(),
+            write_index: None,
+            write_index_min: WRITE_INDEX_MIN,
+            range_writes: Vec::new(),
+            read_set: HashSet::new(),
+            read_log: Vec::new(),
+            read_cfs: HashMap::new(),
+            savepoints: Vec::new(),
+            state: TxnState::Finished,
+            txn_id: 0,
+            pessimistic: false,
+            committed_at: None,
+        }
+    }
+
+    /// Commit through the group-commit queue (issue #62).
+    ///
+    /// The transaction is moved into the queue whole and comes back run: the
+    /// leader that runs it applies exactly the checks
+    /// [`commit_assigned`](Self::commit_assigned) applies, in the same order,
+    /// under `commit_mu` (see [`run_commit_group`]). What only the owning
+    /// thread can do — its read-your-own-writes floor, which is thread-local,
+    /// its commit hooks, the release of its pins and locks — happens here,
+    /// after the leader has published, as the single-commit path does it
+    /// after `commit_mu`.
+    fn commit_grouped(&mut self, prepared: PreparedCommit) -> Result<()> {
+        let db = self.db.clone();
+        let weight = self.buf.len();
+        let txn = Box::new(std::mem::replace(self, Txn::hollow(db.clone())));
+        let job = GroupJob {
+            txn,
+            prepared,
+            outcome: None,
+        };
+        let Some(job) = db.commit_queue.submit(job, weight, &mut run_commit_group) else {
+            // The transaction was dropped by the leader's unwind, which
+            // released its snapshot pin and its locks.
+            return Err(OndaError::Unknown(
+                "the group-commit leader running this commit panicked; its outcome is unknown"
+                    .into(),
+            ));
+        };
+        let GroupJob { txn, outcome, .. } = job;
+        *self = *txn;
+        let outcome = outcome.expect("a group leader finishes every job it returns");
+        let commit_seq = match outcome.result {
+            Ok(seq) => seq,
+            Err(error) => {
+                self.release();
+                return Err(error);
+            }
+        };
+        self.db.note_thread_commit(commit_seq);
+        self.committed_at = Some(commit_seq);
+        for (cf, ops) in &outcome.hooks {
+            cf.run_commit_hook(commit_seq, ops);
+        }
+        self.clear_writes();
+        self.read_set.clear();
+        self.read_log.clear();
+        self.read_cfs.clear();
+        self.savepoints.clear();
+        put_buf(std::mem::take(&mut self.buf));
+        self.release();
+        Ok(())
+    }
+
+    /// Record this grouped commit's writes in the span index, at sequences
+    /// from `first`: after its records are installed and inside `commit_mu`,
+    /// as the single-commit path does. A point commit never waits for
+    /// span-index room: a full index costs it its markers, and the overflow
+    /// watermark keeps range writers conservative.
+    fn insert_group_markers(&self, prepared: &PreparedCommit, first: u64) {
+        let Some(index) = self.db.span_index() else {
+            return;
+        };
+        let n = prepared.order.len();
+        match self.db.reserve_span_markers(n, false, None) {
+            Ok(Some(mut reservation)) => {
+                self.insert_span_markers(prepared, first, 1, &mut reservation)
+            }
+            _ => index.note_overflow(first + n as u64 - 1),
+        }
+    }
+
+    /// Refuse a validating commit that conflicts with a commit **earlier in
+    /// its own group**.
+    ///
+    /// The leader validates the whole group before it installs any of it, so
+    /// `peek_seq` cannot see an earlier member's writes yet. Every such write
+    /// is newer than this transaction's read sequence — it takes a sequence
+    /// above everything visible — so it is exactly the conflict `peek_seq`
+    /// would have reported had the two commits run one after the other:
+    /// a write to a key this transaction writes, or, at `Serializable`, one
+    /// it read. `written` holds the `(family id, key)` of every write the
+    /// group has accepted so far. Point writes only: a commit with a range
+    /// delete never joins a group, so no span changes inside one.
+    fn check_group_conflicts(
+        &self,
+        prepared: &PreparedCommit,
+        written: &HashSet<(u64, &[u8])>,
+    ) -> Result<()> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        for &index in &prepared.order {
+            let write = &self.writes[index];
+            let key = buf_slice(&self.buf, write.key);
+            if written.contains(&(write.cf.id(), key)) {
+                return Err(OndaError::Conflict(format!(
+                    "write-write conflict on key {:?}",
+                    key.to_vec()
+                )));
+            }
+        }
+        if self.isolation == IsolationLevel::Serializable {
+            for (id, key) in &self.read_set {
+                let Some(cf) = self.read_cfs.get(id) else {
+                    continue;
+                };
+                if written.contains(&(cf.id(), key.as_slice())) {
+                    return Err(OndaError::Conflict("read-set changed".into()));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2657,6 +2856,8 @@ impl Txn {
         let bytes = crate::db::prepared_bytes(self.buf.len(), prepared.order.len());
 
         let _guard = self.db.commit_mu.lock();
+        // Fail-stop, checked again under the lock (see `commit_assigned`).
+        self.db.poison.check()?;
         // A drop or clear marks its family retiring under this lock, in the
         // critical section that found no prepare naming it; this is the other
         // half. From here to the registration the answer cannot change.
@@ -2970,6 +3171,325 @@ impl Drop for Txn {
         // immediately on a zero-capacity buffer, so nothing is recycled.
         put_buf(std::mem::take(&mut self.buf));
         self.release();
+    }
+}
+
+/// One commit in the group-commit queue (`DbInner::commit_queue`): the
+/// transaction itself, moved out of its owner's handle for the trip, and what
+/// the leader made of it.
+pub(crate) struct GroupJob {
+    /// Boxed: the job moves through the queue, the group and back, and a
+    /// leader moving a whole `Txn` per hop measured ~10 % of its time.
+    txn: Box<Txn>,
+    prepared: PreparedCommit,
+    outcome: Option<GroupOutcome>,
+}
+
+struct GroupOutcome {
+    /// The commit's last sequence, or why it did not commit.
+    result: Result<u64>,
+    /// Commit-hook ops by family, for the owner to run after the commit.
+    hooks: Vec<(Arc<ColumnFamily>, Vec<CommitOp>)>,
+}
+
+/// Run one group of commits: what a group-commit leader does, on whichever
+/// thread leads (`group_commit::CommitQueue`).
+///
+/// Everything happens inside **one** `commit_mu` critical section, and each
+/// commit meets the single-commit path's rules there:
+///
+/// 1. **Checks, per commit, in arrival order and in `commit_assigned`'s
+///    order**: the prepared-transaction reservation probe (phase rule 5,
+///    still under `commit_mu`, so no `prepare` can register between a check
+///    and the apply), write and read validation, the span-index conflicts,
+///    and then [`Txn::check_group_conflicts`] against the commits of the
+///    group accepted before it — the conflicts `peek_seq` cannot see yet
+///    because nothing of the group is installed. A commit that fails fails
+///    alone; the others go on.
+/// 2. **Sequences**: one block for the accepted commits, each taking the next
+///    run of it in arrival order, so commit order is sequence order.
+/// 3. **Write**: one frame per commit, all frames in one WAL write, holding
+///    the writer slot (unified) or one writer count per family.
+/// 4. **Install**: every commit's records, then its span markers, into the
+///    memtable the write holds — only after the write succeeded.
+/// 5. **Publish** the whole block — also when the write failed (the gap-free
+///    cursor, invariant 5, must never stall on a range, and a failed write
+///    installed nothing). If the install unwinds part-way, the block is
+///    **not** published, so no reader sees a partly installed group, and the
+///    database is poisoned: the frames are durable and the next open replays
+///    them whole.
+///
+/// A checkpoint cut (`cut_for_snapshot`) takes `commit_mu` too, so it sees a
+/// whole group or none of it: its copy is still a prefix of commit order.
+fn run_commit_group(jobs: &mut [GroupJob]) {
+    let n = jobs.len();
+    let db = jobs[0].txn.db.clone();
+    let guard = db.commit_mu.lock();
+
+    // 1. Checks.
+    let mut verdicts: Vec<Result<()>> = Vec::with_capacity(n);
+    {
+        let poisoned = db.poison.check().err();
+        let any_validates = jobs.iter().any(|job| job.txn.validates_writes());
+        let mut written: HashSet<(u64, &[u8])> = HashSet::new();
+        for job in jobs.iter() {
+            let (txn, prepared) = (&job.txn, &job.prepared);
+            let validates = txn.validates_writes();
+            let verdict = match &poisoned {
+                // Fail-stop: a durability failure (possibly this leader's own
+                // previous group) landed after these commits checked it.
+                Some(error) => Err(error.duplicate()),
+                None => txn
+                    .check_reservations(prepared)
+                    .and_then(|()| txn.validate_commit(prepared, validates))
+                    .and_then(|()| {
+                        if validates {
+                            txn.validate_span_conflicts(prepared)?;
+                            txn.check_group_conflicts(prepared, &written)?;
+                        }
+                        Ok(())
+                    }),
+            };
+            if verdict.is_ok() && any_validates {
+                for &index in &prepared.order {
+                    let write = &txn.writes[index];
+                    written.insert((write.cf.id(), buf_slice(&txn.buf, write.key)));
+                }
+            }
+            verdicts.push(verdict);
+        }
+    }
+    let total: u64 = jobs
+        .iter()
+        .zip(&verdicts)
+        .filter(|(_, v)| v.is_ok())
+        .map(|(job, _)| job.prepared.order.len() as u64)
+        .sum();
+    let mut firsts = vec![0u64; n];
+    let mut hooks: Vec<Vec<(Arc<ColumnFamily>, Vec<CommitOp>)>> = Vec::new();
+    let mut tracked = false;
+    if total > 0 {
+        // 2. Sequences.
+        let start = db.reserve_seq(total);
+        tracked = db.caps() & crate::format::CAP_RANGE_DELETES != 0;
+        let mut next = start;
+        for (i, job) in jobs.iter().enumerate() {
+            if verdicts[i].is_ok() {
+                firsts[i] = next;
+                next += job.prepared.order.len() as u64;
+            }
+        }
+
+        // 3 and 4. Write, install, markers. Until the block is published, an
+        // unwind must not leave a database that looks healthy around a
+        // partly installed group.
+        struct Abort<'a>(&'a DbInner, bool);
+        impl Drop for Abort<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.poison.set(
+                        "a commit group unwound while its records were being installed; its \
+                         frames are in the WAL, and the next open replays them"
+                            .into(),
+                    );
+                }
+            }
+        }
+        let mut abort = Abort(&db, true);
+        hooks = write_and_install(&db, jobs, &firsts, &mut verdicts, tracked);
+
+        // 5. Publish.
+        db.publish_range(start, start + total);
+        abort.1 = false;
+    }
+    drop(guard);
+    if tracked {
+        db.prune_span_markers();
+    }
+    for (i, (job, verdict)) in jobs.iter_mut().zip(verdicts).enumerate() {
+        job.outcome = Some(match verdict {
+            Err(error) => GroupOutcome {
+                result: Err(error),
+                hooks: Vec::new(),
+            },
+            Ok(()) => GroupOutcome {
+                result: Ok(firsts[i] + job.prepared.order.len() as u64 - 1),
+                hooks: hooks.get_mut(i).map(std::mem::take).unwrap_or_default(),
+            },
+        });
+    }
+}
+
+/// Steps 3 and 4 of [`run_commit_group`], under `commit_mu`: encode and write
+/// every accepted commit's frame, insert every record with one memtable batch
+/// insert per write, then each commit's span markers. A commit whose write
+/// failed gets the failure as its verdict and installs nothing. Returns each
+/// commit's hook ops.
+///
+/// Each commit's records are grouped once, for its frame and its insert alike.
+fn write_and_install(
+    db: &DbInner,
+    jobs: &[GroupJob],
+    firsts: &[u64],
+    verdicts: &mut [Result<()>],
+    tracked: bool,
+) -> Vec<Vec<(Arc<ColumnFamily>, Vec<CommitOp>)>> {
+    let n = jobs.len();
+    let mut hooks: Vec<Vec<(Arc<ColumnFamily>, Vec<CommitOp>)>> = (0..n).map(|_| Vec::new()).collect();
+    let mut installed = vec![false; n];
+    if let Some(unified) = &db.unified {
+        let mut owners = Vec::with_capacity(n);
+        let mut batches = Vec::with_capacity(n);
+        for i in 0..n {
+            if verdicts[i].is_err() {
+                continue;
+            }
+            let job = &jobs[i];
+            let mut items = Vec::with_capacity(job.prepared.order.len());
+            for (_, (cf, records, _, ops, has_hook)) in
+                job.txn.group_records(&job.prepared, firsts[i], 1)
+            {
+                let id = cf.id();
+                items.extend(records.into_iter().map(|record| (id, record)));
+                if has_hook {
+                    hooks[i].push((cf, ops));
+                }
+            }
+            owners.push(i);
+            batches.push(items);
+        }
+        match unified.begin_group(&batches) {
+            Ok(write) => {
+                write.install_all(&batches);
+                fire_install_faults(jobs, &owners);
+                for &i in &owners {
+                    installed[i] = true;
+                }
+                insert_markers(jobs, firsts, &installed, tracked);
+                write.finish();
+            }
+            Err(error) => {
+                for &i in &owners {
+                    verdicts[i] = Err(error.duplicate());
+                }
+            }
+        }
+        return hooks;
+    }
+    // Per-family layout: every commit is single-family (checked before it
+    // was queued); each family gets its commits' frames in one write, in
+    // sequence order, and a family that fails fails only its own commits.
+    type FamilyRun<'a> = (Arc<ColumnFamily>, Vec<usize>, Vec<Vec<RecordRef<'a>>>);
+    let mut families: Vec<FamilyRun<'_>> = Vec::with_capacity(1);
+    for i in 0..n {
+        if verdicts[i].is_err() {
+            continue;
+        }
+        let job = &jobs[i];
+        for (_, (cf, records, _, ops, has_hook)) in job.txn.group_records(&job.prepared, firsts[i], 1)
+        {
+            if has_hook {
+                hooks[i].push((cf.clone(), ops));
+            }
+            match families.iter_mut().find(|(c, ..)| Arc::ptr_eq(c, &cf)) {
+                Some((_, owners, batches)) => {
+                    owners.push(i);
+                    batches.push(records);
+                }
+                None => families.push((cf, vec![i], vec![records])),
+            }
+        }
+    }
+    let mut writes = Vec::with_capacity(families.len());
+    for (cf, owners, batches) in &families {
+        match cf.begin_group(batches) {
+            Ok(write) => {
+                write.install_all(batches);
+                fire_install_faults(jobs, owners);
+                for &i in owners {
+                    installed[i] = true;
+                }
+                writes.push(write);
+            }
+            Err(error) => {
+                for &i in owners {
+                    verdicts[i] = Err(error.duplicate());
+                }
+            }
+        }
+    }
+    insert_markers(jobs, firsts, &installed, tracked);
+    for write in writes {
+        write.finish();
+    }
+    hooks
+}
+
+fn insert_markers(jobs: &[GroupJob], firsts: &[u64], installed: &[bool], tracked: bool) {
+    if !tracked {
+        return;
+    }
+    for i in (0..jobs.len()).filter(|&i| installed[i]) {
+        jobs[i].txn.insert_group_markers(&jobs[i].prepared, firsts[i]);
+    }
+}
+
+/// The test-only fault point of the install phase: after a write's records
+/// are in its memtable, before the group is published (debug builds only).
+fn fire_install_faults(jobs: &[GroupJob], owners: &[usize]) {
+    #[cfg(debug_assertions)]
+    for &i in owners {
+        install_fault::fire(&jobs[i].txn, &jobs[i].prepared);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (jobs, owners);
+}
+
+/// Test-only fault injection inside the install phase (debug builds only):
+/// make the install of a commit writing a given key unwind, or park until
+/// released, to test a failure mid-install and a crash mid-install.
+#[cfg(debug_assertions)]
+pub(crate) mod install_fault {
+    use super::{buf_slice, PreparedCommit, Txn};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Fault {
+        /// Unwind (panic) in the install.
+        Unwind,
+        /// Sleep forever in the install (a crash test kills the process).
+        Park,
+    }
+
+    static ARMED: parking_lot::Mutex<Option<(u64, Vec<u8>, Fault)>> = parking_lot::Mutex::new(None);
+
+    /// Arm `fault` for the next install, in database `instance`, of a commit
+    /// writing `key`. One shot.
+    pub(crate) fn arm(instance: u64, key: &[u8], fault: Fault) {
+        *ARMED.lock() = Some((instance, key.to_vec(), fault));
+    }
+
+    pub(super) fn fire(txn: &Txn, prepared: &PreparedCommit) {
+        let fault = {
+            let mut armed = ARMED.lock();
+            let hit = armed.as_ref().is_some_and(|(instance, key, _)| {
+                *instance == txn.db.instance_id
+                    && prepared
+                        .order
+                        .iter()
+                        .any(|&i| buf_slice(&txn.buf, txn.writes[i].key) == key.as_slice())
+            });
+            if !hit {
+                return;
+            }
+            armed.take().map(|(_, _, fault)| fault)
+        };
+        match fault {
+            Some(Fault::Unwind) => panic!("injected group-commit install failure"),
+            Some(Fault::Park) => loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            },
+            None => {}
+        }
     }
 }
 
@@ -3495,5 +4015,174 @@ mod tests {
         assert_eq!(mem.ranges().len(), 101);
         t.rollback().unwrap();
         db.close().unwrap();
+    }
+
+    fn group_job(txn: Txn) -> GroupJob {
+        let prepared = txn.prepare_commit();
+        GroupJob {
+            txn: Box::new(txn),
+            prepared,
+            outcome: None,
+        }
+    }
+
+    fn outcome(job: &GroupJob) -> &Result<u64> {
+        &job.outcome.as_ref().expect("the leader finished the job").result
+    }
+
+    /// One group, run by hand: a later validating member that writes (or, at
+    /// `Serializable`, read) a key an earlier member wrote is refused — the
+    /// earlier write is not installed yet when the group is validated, so
+    /// `peek_seq` cannot report it — and the refused members fail alone:
+    /// the others commit at consecutive sequences, and only their records
+    /// are published.
+    #[test]
+    fn a_group_refuses_conflicts_with_its_own_earlier_members_alone() {
+        for unified in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = Options::new(dir.path().to_str().unwrap());
+            opts.unified_memtable = unified;
+            let db = DB::open(opts).unwrap();
+            let cf = db
+                .create_column_family("c", ColumnFamilyConfig::default())
+                .unwrap();
+            db.put(&cf, b"k", b"0", Duration::ZERO).unwrap();
+            let before = db.inner.visible_seq();
+
+            // All four begin before any of them commits.
+            let mut first = db.begin_with_isolation(IsolationLevel::ReadCommitted);
+            first.put(&cf, b"k", b"first", Duration::ZERO).unwrap();
+            let mut writer = db.begin_with_isolation(IsolationLevel::Snapshot);
+            writer.put(&cf, b"k", b"lost", Duration::ZERO).unwrap();
+            let mut reader = db.begin_with_isolation(IsolationLevel::Serializable);
+            assert_eq!(reader.get(&cf, b"k").unwrap(), b"0");
+            reader.put(&cf, b"elsewhere", b"skewed", Duration::ZERO).unwrap();
+            let mut bystander = db.begin_with_isolation(IsolationLevel::Snapshot);
+            bystander.put(&cf, b"z", b"z", Duration::ZERO).unwrap();
+            bystander.put(&cf, b"y", b"y", Duration::ZERO).unwrap();
+
+            let mut jobs: Vec<GroupJob> = [first, writer, reader, bystander]
+                .into_iter()
+                .map(group_job)
+                .collect();
+            run_commit_group(&mut jobs);
+
+            assert_eq!(*outcome(&jobs[0]).as_ref().unwrap(), before + 1);
+            assert!(matches!(outcome(&jobs[1]), Err(OndaError::Conflict(_))));
+            assert!(matches!(outcome(&jobs[2]), Err(OndaError::Conflict(_))));
+            // Two records, the next two sequences: the refused members took
+            // none.
+            assert_eq!(*outcome(&jobs[3]).as_ref().unwrap(), before + 3);
+            assert_eq!(db.inner.visible_seq(), before + 3, "unified={unified}");
+            assert_eq!(db.get(&cf, b"k").unwrap(), b"first");
+            assert_eq!(db.get(&cf, b"z").unwrap(), b"z");
+            assert!(db.get(&cf, b"elsewhere").is_err());
+            drop(jobs);
+            db.close().unwrap();
+        }
+    }
+
+    /// Run `op` on another thread while this one holds `commit_mu`, and poison
+    /// the database once `op` has had ample time to block on the lock — the
+    /// state a commit is in when the group ahead of it tears its WAL append or
+    /// unwinds mid-install. Returns what `op` returned. (If `op` had not reached
+    /// the lock yet, its first poison check refuses it anyway: the test can
+    /// only pass spuriously, never fail spuriously.)
+    fn poisoned_while_waiting_for_commit_mu(
+        db: &DB,
+        op: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<()> {
+        let guard = db.inner.commit_mu.lock();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(op);
+            std::thread::sleep(Duration::from_millis(200));
+            db.inner
+                .poison
+                .set("simulated failure of the commit group ahead".into());
+            drop(guard);
+            handle.join().unwrap()
+        })
+    }
+
+    fn assert_poisoned(what: &str, result: Result<()>) {
+        assert!(
+            matches!(result, Err(OndaError::Poisoned(_))),
+            "{what}: a write that waited on commit_mu while the database was poisoned must \
+             be refused, got {result:?}"
+        );
+    }
+
+    /// Every write path re-checks the fail-stop flag after it takes `commit_mu`:
+    /// the database can be poisoned while a writer waits for the lock (a group
+    /// ahead of it tore its WAL append, or unwound mid-install with its block
+    /// unpublished), and a writer that went on would append behind the torn
+    /// frame, or install above the unpublished block, and return `Ok`.
+    #[test]
+    fn every_write_path_rechecks_poison_under_commit_mu() {
+        let open = |unified: bool, managed: bool, caps: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = Options::new(dir.path().to_str().unwrap());
+            opts.unified_memtable = unified;
+            opts.managed_mode = managed;
+            let db = DB::open(opts).unwrap();
+            if caps != 0 {
+                db.enable_format_capabilities(caps).unwrap();
+            }
+            let cf = db
+                .create_column_family("c", ColumnFamilyConfig::default())
+                .unwrap();
+            (dir, db, cf)
+        };
+        for unified in [false, true] {
+            let layout = if unified { "unified" } else { "per-cf" };
+
+            let (_dir, db, cf) = open(unified, false, 0);
+            let result = poisoned_while_waiting_for_commit_mu(&db, || {
+                db.put(&cf, b"k", b"v", Duration::ZERO)
+            });
+            assert_poisoned(&format!("{layout} put"), result);
+            assert!(db.get(&cf, b"k").is_err(), "{layout} put installed nothing");
+
+            let (_dir, db, cf) = open(unified, false, crate::format::CAP_RANGE_DELETES);
+            let result = poisoned_while_waiting_for_commit_mu(&db, || {
+                db.delete_range(&cf, b"a", b"z")
+            });
+            assert_poisoned(&format!("{layout} delete_range"), result);
+        }
+
+        // Prepared transactions (unified layout only).
+        let id = [9u8; 16];
+        let (_dir, db, cf) = open(true, false, crate::format::CAP_TXN_DECISIONS);
+        let mut t = db.begin();
+        t.put(&cf, b"p", b"v", Duration::ZERO).unwrap();
+        let result = poisoned_while_waiting_for_commit_mu(&db, move || t.prepare(&id).map(|_| ()));
+        assert_poisoned("prepare", result);
+
+        for commit in [true, false] {
+            let (_dir, db, cf) = open(true, false, crate::format::CAP_TXN_DECISIONS);
+            let mut t = db.begin();
+            t.put(&cf, b"p", b"v", Duration::ZERO).unwrap();
+            t.prepare(&id).unwrap();
+            let result = poisoned_while_waiting_for_commit_mu(&db, || {
+                if commit {
+                    db.commit_prepared(&id)
+                } else {
+                    db.abort_prepared(&id)
+                }
+            });
+            assert_poisoned(if commit { "commit_prepared" } else { "abort_prepared" }, result);
+        }
+
+        // Managed commits, with records and empty (which consumes its sequence).
+        for empty in [false, true] {
+            let (_dir, db, cf) = open(true, true, 0);
+            let mut t = db.begin_with_isolation(IsolationLevel::Snapshot);
+            if !empty {
+                t.put(&cf, b"m", b"v", Duration::ZERO).unwrap();
+            }
+            let result = poisoned_while_waiting_for_commit_mu(&db, move || t.commit_at(5));
+            assert_poisoned(if empty { "empty commit_at" } else { "commit_at" }, result);
+            assert_eq!(db.inner.visible_seq(), 0, "a refused managed commit consumes nothing");
+        }
     }
 }

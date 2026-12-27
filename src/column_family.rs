@@ -1609,6 +1609,14 @@ impl ColumnFamily {
     /// delay is deliberately small and per-commit — it shapes the ingest rate
     /// rather than stopping it, leaving the hard ceiling to do the stopping.
     fn pace_for_compaction_debt(&self) {
+        self.pace_commits(1);
+    }
+
+    /// [`pace_for_compaction_debt`](Self::pace_for_compaction_debt) for
+    /// `commits` commits at once: a group-commit leader paces its group as
+    /// much as its commits would each have paced themselves, so grouping does
+    /// not weaken the backpressure.
+    fn pace_commits(&self, commits: usize) {
         let soft = self.live_tuning.soft_pending_compaction_bytes();
         if soft == 0 || self.ctx.closing.load(Ordering::Relaxed) {
             return;
@@ -1627,7 +1635,7 @@ impl ColumnFamily {
             0.1
         };
         const MAX_DELAY_US: f64 = 1000.0;
-        let delay_us = (frac * MAX_DELAY_US) as u64;
+        let delay_us = (frac * MAX_DELAY_US) as u64 * commits as u64;
         if delay_us > 0 {
             std::thread::sleep(std::time::Duration::from_micros(delay_us));
         }
@@ -1718,6 +1726,78 @@ impl ColumnFamily {
             let _ = self.rotate_memtable(false);
         }
         Ok(())
+    }
+
+    /// The WAL this family's commits append to now (per-family layout).
+    #[cfg(debug_assertions)]
+    pub(crate) fn current_wal(&self) -> Option<Arc<Wal>> {
+        self.state.read().wal.clone()
+    }
+
+    /// Start writing a **group** of committed point batches to this family —
+    /// the commits of one leader's group that write here, in sequence order.
+    ///
+    /// The per-family form of `UnifiedStore::begin_group`: one frame per
+    /// batch, in the form [`apply_commit_with_ranges`](Self::apply_commit_with_ranges)
+    /// would choose for it alone (invariant 3), the frames in one write, and
+    /// the returned [`CfGroupWrite`] holding one `active_writers` count until
+    /// [`CfGroupWrite::finish`] (invariant 9). The records go into
+    /// [`CfGroupWrite::mem`] only after this returned `Ok`. Write pacing
+    /// sleeps once per commit of the group, as each commit slept for itself
+    /// before, so grouping does not weaken the backpressure.
+    pub(crate) fn begin_group(
+        self: &Arc<Self>,
+        batches: &[Vec<wal::RecordRef<'_>>],
+    ) -> Result<CfGroupWrite> {
+        self.ctx.poison.check()?;
+        self.pace_commits(batches.len());
+        let threshold = self.opts.l0_queue_stall_threshold as usize;
+        {
+            let mut g = self.rot.lock();
+            loop {
+                // Same gate as `apply_commit_with_ranges`.
+                let stalled = g.rotating
+                    || ((self.state.read().imm.len() >= threshold
+                        || self.over_hard_compaction_limit())
+                        && !self.ctx.closing.load(Ordering::Relaxed)
+                        && !g.retiring);
+                if stalled {
+                    self.cond.wait(&mut g);
+                } else {
+                    break;
+                }
+            }
+            g.active_writers += 1;
+        }
+        let (wal, mem) = {
+            let s = self.state.read();
+            (s.wal.clone(), s.mem.clone())
+        };
+        let write = CfGroupWrite {
+            cf: self.clone(),
+            mem,
+            done: false,
+        };
+        let Some(w) = &wal else {
+            return Err(OndaError::ReadOnly("wal unavailable".into()));
+        };
+        let frame_bytes: usize = batches
+            .iter()
+            .flatten()
+            .map(|r| 32 + r.key.len() + r.value.len())
+            .sum();
+        let mut frames = Vec::with_capacity(frame_bytes);
+        for batch in batches {
+            wal::encode_point_batch_into(&mut frames, wal::ENVELOPE_SCHEMA_PER_CF, batch);
+        }
+        w.append_frames(frames)?;
+        Ok(write)
+    }
+
+    fn exit_group_writer(&self) {
+        let mut g = self.rot.lock();
+        g.active_writers -= 1;
+        self.cond.notify_all();
     }
 
     /// Seal the active memtable and enqueue it for flush.  `force` rotates even a
@@ -4506,6 +4586,49 @@ fn key_is_below_upper(cmp: &ComparatorRef, key: &[u8], upper: Bound<&[u8]>) -> b
         Bound::Unbounded => true,
         Bound::Included(limit) => cmp.compare(key, limit).is_le(),
         Bound::Excluded(limit) => cmp.compare(key, limit).is_lt(),
+    }
+}
+
+/// A group write in progress on one family ([`ColumnFamily::begin_group`]):
+/// holds an `active_writers` count and names the memtable the group's records
+/// go into.
+pub(crate) struct CfGroupWrite {
+    cf: Arc<ColumnFamily>,
+    mem: Arc<Memtable>,
+    done: bool,
+}
+
+impl CfGroupWrite {
+    /// Insert every record of the group (the batches `begin_group` wrote)
+    /// with one memtable batch insert, which takes each shard lock once for
+    /// the whole group rather than once per commit.
+    pub(crate) fn install_all(&self, batches: &[Vec<wal::RecordRef<'_>>]) {
+        if let [batch] = batches {
+            self.mem.put_batch(batch);
+        } else {
+            let all: Vec<wal::RecordRef<'_>> = batches.iter().flatten().copied().collect();
+            self.mem.put_batch(&all);
+        }
+    }
+
+    /// Every record is in: release the writer count, then rotate if the
+    /// memtable is full (not the group's error if that fails; see
+    /// `apply_commit_with_ranges`).
+    pub(crate) fn finish(mut self) {
+        self.done = true;
+        self.cf.exit_group_writer();
+        if self.mem.approx_size() >= self.cf.opts.write_buffer_size as i64 {
+            let _ = self.cf.rotate_memtable(false);
+        }
+    }
+}
+
+impl Drop for CfGroupWrite {
+    fn drop(&mut self) {
+        // A failed write, or a panic: the count still has to go back.
+        if !self.done {
+            self.cf.exit_group_writer();
+        }
     }
 }
 

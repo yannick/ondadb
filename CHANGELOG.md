@@ -168,6 +168,68 @@ dictionaries, § Value-file groups; rationale in
   slice of a cached value (or tripping an assertion on a cached group). A
   cached value of the wrong length is `Corruption`, not a `debug_assert`.
 
+Group commit for contended writers (#62), engine-internal (no format change):
+
+### Changed
+
+- **Contended commits are grouped: one `commit_mu` critical section and one
+  WAL write for many commits (#62).** Every commit has applied under
+  `commit_mu` since 3.2 (phase rule 5), WAL `write` included, so concurrent
+  single-op `DB::put`s convoyed on it and aggregate throughput *fell* as
+  writers were added (marekvs measured 139k ops/s at 1 thread, 54-65k at 8,
+  under `SyncMode::Interval`). Now an allocating commit of point writes that
+  finds two or more other committers inside queues, and one leader runs
+  every queued commit inside one critical section: the same checks in the
+  same order per commit (reservation probe, validation, span conflicts), one
+  sequence block, one frame per commit with all frames in one write, one
+  memtable batch insert, one publish. A commit that fails its checks fails
+  alone. A validating commit is also checked against the writes of the
+  commits ahead of it in its group, which are not installed yet when it is
+  validated (`Txn::check_group_conflicts`). With fewer contenders a commit
+  takes the single-commit path unchanged — two writers never form a group,
+  and the plain lock handoff serves them better. Range-delete and managed
+  (`commit_at`) commits never group. Both layouts, every sync mode (under
+  `Full` a group shares one fsync).
+  - **Every non-`Full` WAL append now goes to stripe 0**, one stream in
+    commit order, so a process crash under a WAL buffer loses a suffix of
+    the commits rather than an arbitrary subset. The other stripe files are
+    still created and replayed, for directories written before; nothing on
+    disk changes format.
+  - **Any failed or partial WAL frame write now poisons the database** —
+    a single commit's, a group's, a prepare's or a decision's, in every
+    sync mode (before, only a buffered flush or an fsync did): with every
+    append in one stream, a commit acknowledged behind a torn frame would be
+    lost at the next open. A group whose install unwinds poisons too, and is
+    not published (its frames replay whole at the next open).
+  - **Every write path re-checks poison after taking `commit_mu`** — the
+    single-commit path, `Txn::prepare`, `commit_prepared`, `abort_prepared`,
+    an empty managed commit — not only before: a writer that waited on the
+    lock while the commit ahead of it failed would otherwise append behind
+    its torn frame, or install above its unpublished block, and return `Ok`.
+    Tests: `txn::tests::every_write_path_rechecks_poison_under_commit_mu`,
+    `tests/group_commit.rs` `a_torn_wal_append_fail_stops_the_database`
+    (`DB::arm_wal_torn_write_for_tests`, debug builds).
+  - Measured with `tests/commit_scaling_bench.rs` (ignored; N threads ×
+    single-op `DB::put`, 100 B values, `SyncMode::Interval`), medians of 5
+    runs interleaved with 0.23.7 on a RAM disk (table in AGENTS.md § Known
+    cost, data in `bench-results/group-commit/2026-12-27/`): 8 writers commit
+    2.0× as fast with the WAL buffer off (~186k → ~376k) and 1.64-1.74× with
+    a 256 KiB buffer; no thread count in any configuration is more than 2.3 %
+    below 0.23.7.
+  - A parallel install phase (each owner inserting its own records inside
+    the leader's section) was built and measured 30-50 % slower at 4-8
+    writers, and is not in. The invariant-by-invariant argument is in
+    `docs/concurrency-and-safety.md` § Group commit.
+  - Tests: `tests/group_commit.rs` — concurrency with 2 and 8 writers across
+    layouts, sync modes and buffer settings with exact `visible_seq`
+    accounting; a reserved key failing only its own commits; `Snapshot`
+    increments losing no update; `SIGKILL` crash tests mid-stream and with a
+    leader parked mid-install; an install that unwinds
+    (`DB::arm_group_install_fault_for_tests`, debug builds) —
+    `txn::tests::a_group_refuses_conflicts_with_its_own_earlier_members_alone`
+    and `group_commit::tests`. `tests/surrealkv_suite.rs`'s
+    `zero_length_wal_replays_as_empty` now pins the single stream.
+
 ## 0.23.7 — 2026-12-27
 
 ### Fixed
