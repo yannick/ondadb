@@ -1263,13 +1263,13 @@ mod rebuild {
         built: &Built,
         legacy: &DB,
         verify_opts: Options,
-        up_lock: &std::fs::File,
+        up_lock: &crate::db::DirLock,
         mode: FormatUpgradeVerify,
     ) -> Result<()> {
         let vdb = DB::open_with_format(
             verify_opts,
             crate::format::FormatProfile::Epoch1,
-            Some(up_lock.try_clone()?),
+            Some(up_lock.clone()),
         )?;
         let got = vdb.inner.visible_seq();
         if got < built.manifest.global_seq {
@@ -1462,7 +1462,7 @@ fn run_upgrade(
     rebuild::preflight_catalog(opts, &catalog, check_layout)?;
     let src_opts = rebuild::source_options(opts, &catalog)?;
     let legacy =
-        crate::legacy_onda::open_read_only_locked(src_opts.clone(), Some(src_lock.try_clone()?))?;
+        crate::legacy_onda::open_read_only_locked(src_opts.clone(), Some(src_lock.clone()))?;
     let prepared = legacy.list_prepared();
     if !prepared.is_empty() {
         return Err(OndaError::FormatUpgradeUnsupported(format!(
@@ -1498,7 +1498,7 @@ fn run_upgrade(
     let backup_name = format!("{}{nonce}", paths.backup_prefix());
     let up = paths.parent.join(&up_name);
     std::fs::create_dir(&up)?;
-    let built = (|| -> Result<(rebuild::Built, std::fs::File, u64)> {
+    let built = (|| -> Result<(rebuild::Built, crate::db::DirLock, u64)> {
         std::fs::File::create(up.join(MARKER))?.sync_all()?;
         // Held until the swap is done: with the source's lock, it is what a
         // concurrent opener's crash recovery would have to take.

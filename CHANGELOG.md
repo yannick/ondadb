@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A read racing a compaction no longer fails with `NotFound`.** A reader
+  whose table a compaction retires gets its files pinned before they are
+  unlinked, but a read that had already looked for the pin, found none and
+  was descheduled before opening the path reached it after the unlink, and
+  failed — about one run in fifty of
+  `compaction::tests::point_reads_during_multi_span_compaction` under load,
+  on every release with retirement pinning. The reader now looks at the pin
+  again when the path open fails (`Reader::pinned_or_open`). Tests:
+  `sst::reader::tests::a_path_lost_after_the_pin_falls_back_to_it`; the
+  compaction test passed 640 of 640 stressed runs, against 4 failures in 160
+  before.
+- **Reopening a database right after `close` no longer fails with `Locked`
+  while another thread spawns a process.** The directory lock belongs to the
+  `LOCK` file's open description, which a child process shares from the fork
+  until its exec closes it; releasing the lock by closing our descriptor left
+  it with the child's copy for that instant, and a reopen then failed (Linux;
+  macOS spawns without the window). Seen on CI in
+  `range_delete::unified_range_fragments_of_one_flush_follow_the_family_comparator`,
+  beside tests that spawn crash helpers. The lock is now released by an
+  explicit unlock, which frees every copy of the description, as wavesdb's
+  already was (`db::DirLock`; a format upgrade's clone handed to the
+  database it opens still keeps the lock until the last copy goes). Test:
+  `db::tests::dir_lock_release_reaches_every_copy_of_the_description`.
+
 ## 0.23.6 — 2026-12-14
 
 ### Fixed
