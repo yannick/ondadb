@@ -113,6 +113,26 @@ fn detach_crash_helper() {
     };
     let (phase, catalog) = scenario.split_once(':').unwrap();
     let db = DB::open(Options::new(&path)).unwrap();
+    match phase {
+        // Materialize the parts and die without detaching: the next open
+        // recovers a sequence the catalog on disk does not record.
+        "prime" => {
+            if catalog == "edits" {
+                db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
+            }
+            let cf = db.create_column_family("default", parts_cfg()).unwrap();
+            materialize(&db, &cf);
+            std::process::exit(0);
+        }
+        // A second life: detach the part that holds the newest sequence,
+        // and die right after the commit.
+        "reopen_detach" => {
+            let cf = db.get_column_family("default").unwrap();
+            let _ = db.detach_part_observed(&cf, "img", &DieAt(DetachPhase::Committed));
+            panic!("the detach passed its commit without dying");
+        }
+        _ => {}
+    }
     if catalog == "edits" {
         db.enable_format_capabilities(CAP_MANIFEST_EDITS).unwrap();
     }
@@ -294,6 +314,40 @@ fn check_row(row: &Row, edits: bool) {
     let cf = db.get_column_family("default").unwrap();
     assert_img(&db, &cf);
     db.close().unwrap();
+}
+
+/// Kill, reopen, detach, kill, reopen (review of #76). The first open after
+/// a crash recovers `global_seq` from the tables — higher than the snapshot
+/// and log on disk record — and a detach of the part holding the newest
+/// sequence must still make that sequence durable in its record: otherwise
+/// the next recovery opens below the part, hands its sequences out again,
+/// and refuses its re-attach as foreign lineage.
+#[test]
+fn a_detach_after_a_crash_reopen_keeps_the_part_sequences() {
+    let _forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    for edits in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        crash_at(&path, "prime", edits);
+        crash_at(&path, "reopen_detach", edits);
+
+        let db = DB::open(Options::new(&path)).unwrap();
+        let cf = db.get_column_family("default").unwrap();
+        assert!(!img_listed(&db, &cf), "the detach committed");
+        let part_top = 11; // `img/big`, the last of materialize()'s 11 writes
+        let visible = db.visible_seq_for_tests();
+        assert!(
+            visible >= part_top,
+            "edits={edits}: reopened at {visible}, below the detached part's {part_top}"
+        );
+        // New writes land above the part, and it attaches back.
+        db.put(&cf, b"log/new", b"NEW", Duration::ZERO).unwrap();
+        assert!(db.visible_seq_for_tests() > part_top);
+        db.attach_part(&cf, detached_dir(&path)).unwrap();
+        assert_img(&db, &cf);
+        assert_eq!(db.get(&cf, b"log/new").unwrap(), b"NEW");
+        db.close().unwrap();
+    }
 }
 
 #[test]

@@ -662,13 +662,18 @@ impl DB {
         // failed fsync says nothing about the bytes), and then the directory
         // is the only copy. A failure here fail-stops the database.
         //
-        // The record also keeps the part's sequences in the catalog
-        // (`SetGlobalSeq`, when they are above what it holds): recovery
-        // reconciles the sequence from the tables the catalog names, and
-        // after this record those no longer include the part. A crash right
-        // after it would otherwise reopen below the part's sequences, hand
-        // them out again, and an attach of the part would meet keys written
-        // at its own sequences.
+        // The record also keeps the part's sequences in the catalog, always
+        // (`SetGlobalSeq`): recovery reconciles the sequence from the tables
+        // the catalog names, and after this record those no longer include
+        // the part. A crash right after it would otherwise reopen below the
+        // part's sequences, hand them out again, and an attach of the part
+        // would meet keys written at its own sequences. Never skipped when
+        // the part's top is at or below `catalog_global_seq`: after a crash
+        // that mark is the *reconciled* value, which the files on disk do not
+        // hold until something records it — skipping there is exactly the
+        // reopen-detach-crash that lost the sequences (review of #76). The
+        // value is at least the mark, which is at least what a replay holds,
+        // so the op never fails its no-decrease precondition.
         let part_top = handles.iter().map(|h| h.meta.top_seq()).max().unwrap_or(0);
         self.inner.catalog_txn_for_built(
             cf,
@@ -677,9 +682,9 @@ impl DB {
                     cf: cf.name().to_string(),
                     ids: ids.clone(),
                 }];
-                if part_top > self.inner.catalog_global_seq() {
-                    ops.push(crate::manifest_edit::Op::SetGlobalSeq(part_top));
-                }
+                ops.push(crate::manifest_edit::Op::SetGlobalSeq(
+                    part_top.max(self.inner.catalog_global_seq()),
+                ));
                 crate::manifest_edit::VersionEdit::new(ops)
             },
             |p| {
@@ -1283,7 +1288,9 @@ impl DB {
     /// it cannot be linked; the slice is a default-tier database either way.
     ///
     /// Refused with [`Exists`](OndaError::Exists) if `dir` already holds a
-    /// `MANIFEST`, and with [`InvalidArgs`](OndaError::InvalidArgs) for a
+    /// `MANIFEST` without the marker (a completed freeze or any database); a
+    /// `MANIFEST` beside the marker is a freeze that died before its last
+    /// step, and the retry replaces it. Refused with [`InvalidArgs`](OndaError::InvalidArgs) for a
     /// name that is not a partition name or a part on a shared tier.
     pub fn freeze_part(
         &self,
@@ -1322,16 +1329,25 @@ impl DB {
             )));
         }
         let dir = dir.as_ref();
+        let marker = dir.join(FREEZE_INCOMPLETE_MARKER);
         if manifest_path(dir).exists() {
-            return Err(OndaError::Exists(format!(
-                "{} already holds a MANIFEST; freeze into a fresh directory",
-                dir.display()
-            )));
+            if !marker.exists() {
+                return Err(OndaError::Exists(format!(
+                    "{} already holds a MANIFEST; freeze into a fresh directory",
+                    dir.display()
+                )));
+            }
+            // A freeze that died between its MANIFEST and the marker's
+            // removal: the marker says the directory is still an unfinished
+            // freeze, which no open has used (open refuses it), so its
+            // MANIFEST is this operation's own stale output. Retrying redoes
+            // the whole freeze, and the new MANIFEST replaces it.
+            std::fs::remove_file(manifest_path(dir))?;
+            crate::util::sync_dir(dir)?;
         }
         // Step 1: the marker, durable before the first file is carried.
         std::fs::create_dir_all(dir)?;
         crate::util::sync_parent_dir(dir)?;
-        let marker = dir.join(FREEZE_INCOMPLETE_MARKER);
         std::fs::File::create(&marker)?;
         crate::util::sync_dir(dir)?;
         let cf_dir = dir.join(crate::format::cf_dir_name(cf.name()));

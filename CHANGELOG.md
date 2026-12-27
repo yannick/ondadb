@@ -24,10 +24,12 @@ entries below cite).
   remove the part. A marked directory is debris that the next detach clears
   and `attach_part` refuses; an empty one counts as absent; a complete one is
   never overwritten (`Exists`). Deletions are paused for the whole detach. The
-  edit also carries a `SetGlobalSeq` when the part's sequences are above what
-  the catalog holds: with the edit log on, a crash right after the detach
+  edit also always carries a `SetGlobalSeq` of at least the part's highest
+  sequence: with the edit log on, a crash right after the detach
   otherwise recovered a sequence below the part's, handed those sequences out
-  again, and refused the part's re-attach as foreign lineage. Every row of the
+  again, and refused the part's re-attach as foreign lineage. That includes a
+  detach in the first life after a crash, whose recovered sequence the files
+  on disk did not yet record. Every row of the
   crash matrix is a test that kills a child process at that boundary
   (`tests/detach_crash.rs`, both catalog modes; hook:
   `DB::detach_part_observed` / `DetachPhaseObserver`).
@@ -41,8 +43,9 @@ entries below cite).
 - **A crashed or failed `freeze_part` no longer opens as an empty database.**
   The freeze writes `.freeze-incomplete` first and removes it after the
   `MANIFEST`; `DB::open` refuses a directory holding it (`InvalidArgs`),
-  read-only or not. A retry into the same directory completes it; a
-  directory that already holds a `MANIFEST` is refused (`Exists`). A part on
+  read-only or not. A retry into the same directory completes it, also after
+  a crash between the `MANIFEST` and the marker's removal; a directory
+  holding a `MANIFEST` and no marker is refused (`Exists`). A part on
   a non-shared tier is now frozen by copying through its tier's backend
   instead of failing to hard-link.
 - **Checkpoints and backups no longer copy the instance nonce** (spec § Q.3).

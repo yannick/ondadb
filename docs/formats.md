@@ -1413,8 +1413,7 @@ No catalog, digest or descriptor file. A detach creates the directory and the
 marker (both fsynced, and the parents), links each file in ascending id (a hard
 link, or an exclusively created, fsynced copy), fsyncs the directory, removes
 the marker and fsyncs again, and only then appends the one `RemoveTables`
-record (with a `SetGlobalSeq` when the part's sequences are above what the
-catalog holds); the originals are retired through the deletion path after it.
+record (with a `SetGlobalSeq` of at least the part's highest sequence); the originals are retired through the deletion path after it.
 A directory with the marker is debris (cleared by the next detach, refused by
 attach); an empty one counts as absent; any other existing one is refused with
 `Exists`. No open, sweep, checkpoint or backup walks into `detached/`. Attach

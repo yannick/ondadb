@@ -1939,3 +1939,37 @@ fn export_fields_come_from_the_bytes() {
     assert_eq!(again.digest, part.digest);
     db.close().unwrap();
 }
+
+/// A freeze that died after its MANIFEST and before removing the marker
+/// (review of #76): the open refuses the directory as an unfinished freeze,
+/// so the retry must accept it and replace the stale MANIFEST rather than
+/// refuse it as `Exists`.
+#[test]
+fn a_freeze_that_died_after_its_manifest_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let out = tempfile::tempdir().unwrap();
+    let frozen = out.path().join("frozen");
+    // The crash state: every file and the MANIFEST in place, marker still
+    // down (step 3 done, step 4 not).
+    db.freeze_part(&cf, "log", &frozen).unwrap();
+    std::fs::write(frozen.join(ondadb::FREEZE_INCOMPLETE_MARKER), b"").unwrap();
+    assert!(matches!(
+        DB::open(Options::new(frozen.to_str().unwrap())),
+        Err(OndaError::InvalidArgs(_))
+    ));
+
+    db.freeze_part(&cf, "img", &frozen).unwrap();
+    assert!(!frozen.join(ondadb::FREEZE_INCOMPLETE_MARKER).exists());
+    db.close().unwrap();
+    let db = DB::open(Options::new(frozen.to_str().unwrap())).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(db.get(&cf, b"img/000").unwrap(), b"IMG");
+    assert!(
+        db.get(&cf, b"log/000").is_err(),
+        "the stale MANIFEST was replaced, not kept"
+    );
+    db.close().unwrap();
+}

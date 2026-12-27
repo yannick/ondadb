@@ -232,8 +232,9 @@ word); then the marker comes up. `DB::open` refuses a directory holding the
 marker (`InvalidArgs`), read-only or not: without it, a freeze that crashed or
 failed part-way has no `MANIFEST` and would open as an **empty** database,
 whose new tables would take ids over the leftover links into the source's live
-files. Retrying the freeze into the same directory completes it; a directory
-that already holds a `MANIFEST` is refused with `Exists`.
+files. Retrying the freeze into the same directory completes it, even one that died
+after its `MANIFEST` and before removing the marker; a directory that holds a
+`MANIFEST` and no marker is refused with `Exists`.
 
 Limitation: detach uses local filesystem links and therefore operates on parts
 resident on the **default tier**. Freeze copies a part on a non-shared tier

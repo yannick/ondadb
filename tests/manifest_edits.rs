@@ -1468,10 +1468,9 @@ fn compaction_writes_one_edit_with_removes_and_adds() {
 }
 
 /// Detach's commit point moved from the manifest rewrite to the edit fsync;
-/// what it writes is one record: a `RemoveTables`, and (0.24) a `SetGlobalSeq`
-/// when the part holds sequences above what the catalog records — it does
-/// here, the part being the newest data — so that a crash after the record
-/// cannot reopen below them.
+/// what it writes is one record: a `RemoveTables`, and (0.24) always a
+/// `SetGlobalSeq` of at least the part's highest sequence, so that a crash
+/// after the record cannot reopen below them.
 #[test]
 fn detach_writes_one_remove_tables_edit() {
     let dir = tempfile::tempdir().unwrap();

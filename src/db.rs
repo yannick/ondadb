@@ -74,6 +74,12 @@ struct EditLogState {
     /// snapshot written since, raised by every `SetGlobalSeq` appended. A
     /// `SetGlobalSeq` below it would fail its replay precondition, so this is
     /// what one is built against ([`DbInner::catalog_global_seq`]).
+    ///
+    /// A **lower bound for the precondition only, never a record of what is
+    /// durable**: seeded at open from the *reconciled* recovery value, it can
+    /// sit above what the snapshot and log on disk hold until a snapshot is
+    /// written. Nothing may skip recording a sequence because it is at or
+    /// below this.
     catalog_global_seq: u64,
 }
 
@@ -1613,8 +1619,10 @@ impl DbInner {
         self.enable_mu.lock()
     }
 
-    /// The catalog's sequence high-water mark as a replay would hold it, for
-    /// an edit that must record a sequence: call it from a
+    /// A value a `SetGlobalSeq` may carry without failing its replay
+    /// precondition (at least what a replay holds; possibly more, see
+    /// `EditLogState::catalog_global_seq`), for an edit that must record a
+    /// sequence — record `max(wanted, this)`, never skip: call it from a
     /// [`catalog_txn_built`](Self::catalog_txn_built) builder, under
     /// `manifest_mu`, where no snapshot or append can move it before the
     /// append.
