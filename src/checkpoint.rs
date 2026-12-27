@@ -154,6 +154,12 @@ pub struct ObjectCheckpointOptions {
     pub receipts: bool,
     /// Concurrent uploads (0 = the default, 4).
     pub upload_concurrency: usize,
+    /// Refuse, with [`OndaError::Busy`], while a prepared transaction is
+    /// undecided; see
+    /// [`CheckpointOptions::refuse_undecided_prepares`](crate::CheckpointOptions::refuse_undecided_prepares).
+    /// By default the checkpoint proceeds and reports them in
+    /// [`ObjectCheckpoint::omitted_prepares`].
+    pub refuse_undecided_prepares: bool,
 }
 
 /// The exact bytes published at one key ([`ObjectCheckpoint::receipts`]).
@@ -191,6 +197,9 @@ pub struct ObjectCheckpoint {
     /// One receipt per object, MANIFEST first, when
     /// [`receipts`](ObjectCheckpointOptions::receipts) was requested.
     pub receipts: Vec<ObjectReceipt>,
+    /// The prepared transactions undecided at the cut, which the checkpoint
+    /// does not hold (yoloDB 0.24, decision D-Q1), sorted by id.
+    pub omitted_prepares: Vec<[u8; 16]>,
 }
 
 /// Object key of `cf`'s table `id` with extension `ext` under `prefix`. Keeps
@@ -426,7 +435,7 @@ impl DB {
             ));
         }
         let _pause = self.inner.pause_deletions();
-        let mut plan = self.plan_snapshot()?;
+        let mut plan = self.plan_snapshot(opts.refuse_undecided_prepares)?;
         #[cfg(debug_assertions)]
         for cf in &plan.cfs {
             crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::SnapshotBeforeCopy);
@@ -521,6 +530,7 @@ impl DB {
             next_file_id: plan.manifest.next_file_id,
             tables,
             receipts,
+            omitted_prepares: plan.omitted_prepares,
         })
     }
 }
@@ -584,7 +594,9 @@ pub fn restore_from_object_store(
     let staged = dir.join(".restore-MANIFEST");
     let result = (|| -> Result<()> {
         let mut manifest = fetch_checkpoint_manifest(store, prefix, &staged)?;
-        let mut rewrite = false;
+        // A checkpoint written before 0.24 carried its source's instance
+        // nonce; the restored database must mint its own (spec § Q.3).
+        let mut rewrite = manifest.instance_nonce.take().is_some();
         for cfm in &mut manifest.cfs {
             let cf_dir = dir.join(crate::format::cf_dir_name(&cfm.name));
             std::fs::create_dir_all(&cf_dir)?;

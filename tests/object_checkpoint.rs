@@ -740,3 +740,132 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+// ---- yoloDB 0.24, row Q --------------------------------------------------
+
+/// The MANIFEST object of an object-store checkpoint (spec § Q.3): no table
+/// placement, an edit-log cursor of exactly (1, 0, 1), no instance nonce —
+/// and the same holds for a local checkpoint and a backup.
+#[test]
+fn every_copy_drops_the_instance_nonce_and_placement() {
+    use ondadb::manifest::{manifest_path, Manifest};
+    let src = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let prefix = prefix_of(&bucket);
+    let store = TestStore::new();
+    let shared_opts = |path: &std::path::Path| {
+        let mut o = Options::new(path.to_str().unwrap());
+        o.tiers = vec![TierDef::new("cas", shared.path().to_str().unwrap()).shared()];
+        o
+    };
+
+    // A shared tier mints the nonce at open, and a part published there
+    // carries an object stem named by it.
+    let db = DB::open(shared_opts(src.path())).unwrap();
+    let cf = db
+        .create_column_family(
+            "default",
+            ColumnFamilyConfig {
+                partition_rules: vec![ondadb::PartitionRule {
+                    prefix: b"k".to_vec(),
+                    name: "k".into(),
+                }],
+                l1_file_count_trigger: 1,
+                ..ColumnFamilyConfig::default()
+            },
+        )
+        .unwrap();
+    for i in 0..20u32 {
+        db.put(&cf, format!("k{i:03}").as_bytes(), &big(i), Duration::ZERO)
+            .unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.move_part_to_tier(&cf, "k", "cas").unwrap();
+    let source_nonce = ondadb::manifest_edit::recover_catalog(src.path().to_str().unwrap())
+        .unwrap()
+        .instance_nonce
+        .expect("a shared tier mints the nonce");
+
+    db.checkpoint(out.path().join("ckpt")).unwrap();
+    db.backup(out.path().join("backup")).unwrap();
+    db.checkpoint_to_object_store(store.as_ref(), &prefix, &ObjectCheckpointOptions::default())
+        .unwrap();
+    db.close().unwrap();
+
+    let object_manifest = out.path().join("object-MANIFEST");
+    std::fs::copy(format!("{prefix}/MANIFEST"), &object_manifest).unwrap();
+    let copies = [
+        Manifest::load(manifest_path(out.path().join("ckpt"))).unwrap(),
+        Manifest::load(manifest_path(out.path().join("backup"))).unwrap(),
+        Manifest::load(&object_manifest).unwrap(),
+    ];
+    for m in &copies {
+        assert_eq!(m.instance_nonce, None, "a copy never carries its source's nonce");
+        assert_eq!((m.generation, m.applied_through, m.next_edit_id), (1, 0, 1));
+        assert!(m
+            .cfs
+            .iter()
+            .flat_map(|c| &c.sstables)
+            .all(|t| t.tier.is_none() && t.object.is_none()));
+    }
+
+    // A restored copy opened against the same shared tier mints its own
+    // nonce, so its publications cannot land on its source's object stems.
+    let restored = out.path().join("restored");
+    restore_from_object_store(store.as_ref(), &prefix, &restored).unwrap();
+    for copy in [restored.clone(), out.path().join("ckpt"), out.path().join("backup")] {
+        let db = DB::open(shared_opts(&copy)).unwrap();
+        let cf = db.get_column_family("default").unwrap();
+        assert_eq!(db.get(&cf, b"k000").unwrap(), big(0));
+        db.close().unwrap();
+        let nonce = ondadb::manifest_edit::recover_catalog(copy.to_str().unwrap())
+            .unwrap()
+            .instance_nonce
+            .expect("the copy minted a nonce of its own");
+        assert_ne!(nonce, source_nonce, "{copy:?}");
+    }
+}
+
+/// D-Q1 for an object-store checkpoint: it proceeds past an undecided
+/// prepare and reports it, or refuses when asked to, with no MANIFEST
+/// written.
+#[test]
+fn object_checkpoint_reports_or_refuses_undecided_prepares() {
+    let src = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let prefix = prefix_of(&bucket);
+    let store = TestStore::new();
+    let mut o = Options::new(src.path().to_str().unwrap());
+    o.unified_memtable = true;
+    let db = DB::open(o).unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_TXN_DECISIONS)
+        .unwrap();
+    let cf = db
+        .create_column_family("default", ColumnFamilyConfig::default())
+        .unwrap();
+    db.put(&cf, b"k", b"v", Duration::ZERO).unwrap();
+    let mut t = db.begin();
+    t.put(&cf, b"p", b"v", Duration::ZERO).unwrap();
+    t.prepare(&[7u8; 16]).unwrap();
+
+    let refused = db.checkpoint_to_object_store(
+        store.as_ref(),
+        &prefix,
+        &ObjectCheckpointOptions {
+            refuse_undecided_prepares: true,
+            ..ObjectCheckpointOptions::default()
+        },
+    );
+    assert!(matches!(refused, Err(OndaError::Busy(_))), "{refused:?}");
+    assert!(!std::path::Path::new(&format!("{prefix}/MANIFEST")).exists());
+
+    let ck = db
+        .checkpoint_to_object_store(store.as_ref(), &prefix, &ObjectCheckpointOptions::default())
+        .unwrap();
+    assert_eq!(ck.omitted_prepares, vec![[7u8; 16]]);
+    db.abort_prepared(&[7u8; 16]).unwrap();
+    db.close().unwrap();
+}

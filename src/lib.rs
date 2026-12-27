@@ -134,11 +134,12 @@ pub use entity::{EntityColumn, EntityColumnLike, EntityColumnRef};
 pub use error::{OndaError, Result};
 pub use ingest::Ingestion;
 pub use iterator::Iterator;
-pub use maintenance::{CfStats, DbStats};
+pub use maintenance::{CfStats, CheckpointOptions, CheckpointReport, DbStats};
 pub use tuning::ColumnFamilyTuning;
 pub use parts::{
-    DetachedPart, MovePhase, MovePhaseEvent, MovePhaseObserver, PartManifest, PartTable,
-    PartitionInfo,
+    DetachPhase, DetachPhaseEvent, DetachPhaseObserver, DetachedPart, MovePhase, MovePhaseEvent,
+    MovePhaseObserver, PartManifest, PartTable, PartitionInfo, DETACH_INCOMPLETE_MARKER,
+    FREEZE_INCOMPLETE_MARKER, PART_DIGEST_PREAMBLE,
 };
 pub use local_cache::LocalCacheStats;
 pub use perf::PerfContext;

@@ -1002,3 +1002,64 @@ impl<T: std::fmt::Debug> UnwrapErrAt<T> for ondadb::Result<T> {
         }
     }
 }
+
+/// D-Q1 (yoloDB 0.24): a copy proceeds past undecided prepares and reports
+/// their ids, which is what lets a coordinator re-drive them against a
+/// restored copy; refusing instead is an opt-in. A prepare decided before the
+/// copy is not reported, and the report is exactly the set at the cut.
+#[test]
+fn prep_checkpoint_reports_or_refuses_undecided_prepares() {
+    use ondadb::{CheckpointOptions, OndaError};
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let db = open_unified(dir.path().to_str().unwrap());
+    let a = cf(&db, "a");
+    db.put(&a, b"committed", b"v", Duration::ZERO).unwrap();
+
+    // Nothing undecided: an empty report, and the refusal has nothing to
+    // refuse.
+    let strict = CheckpointOptions {
+        refuse_undecided_prepares: true,
+    };
+    let report = db.checkpoint_with(out.path().join("quiet"), &strict).unwrap();
+    assert!(report.omitted_prepares.is_empty());
+
+    for (n, key) in [(3u8, b"p3".as_slice()), (1, b"p1"), (2, b"p2")] {
+        let mut t = db.begin();
+        t.put(&a, key, b"v", Duration::ZERO).unwrap();
+        t.prepare(&id(n)).unwrap();
+    }
+    db.abort_prepared(&id(2)).unwrap();
+
+    let report = db
+        .checkpoint_with(out.path().join("ckpt"), &CheckpointOptions::default())
+        .unwrap();
+    assert_eq!(report.omitted_prepares, vec![id(1), id(3)], "sorted, undecided only");
+    let report = db
+        .backup_with(out.path().join("backup"), &CheckpointOptions::default())
+        .unwrap();
+    assert_eq!(report.omitted_prepares, vec![id(1), id(3)]);
+
+    for (what, r) in [
+        ("checkpoint", db.checkpoint_with(out.path().join("refused"), &strict)),
+        ("backup", db.backup_with(out.path().join("refused-b"), &strict)),
+    ] {
+        assert!(matches!(r, Err(OndaError::Busy(_))), "{what}: {r:?}");
+    }
+    assert!(!out.path().join("refused").join("MANIFEST").exists());
+
+    // The coordinator re-drives the omitted prepares against the copy: they
+    // are not there, so a commit is an ordinary write.
+    let restored = DB::open(unified_opts(out.path().join("ckpt").to_str().unwrap())).unwrap();
+    assert!(restored.list_prepared().is_empty());
+    let ra = restored.get_column_family("a").unwrap();
+    assert_eq!(restored.get(&ra, b"committed").unwrap(), b"v");
+    assert!(restored.get(&ra, b"p1").is_err());
+    restored.close().unwrap();
+
+    db.commit_prepared(&id(1)).unwrap();
+    db.abort_prepared(&id(3)).unwrap();
+    let report = db.checkpoint_with(out.path().join("after"), &strict).unwrap();
+    assert!(report.omitted_prepares.is_empty());
+    db.close().unwrap();
+}

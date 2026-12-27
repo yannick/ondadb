@@ -1525,6 +1525,40 @@ pub(crate) fn compression_for_key(
         .map(|r| r.compression)
 }
 
+/// Check a partition name against the yoloDB rule (0.24, spec § P.2): UTF-8
+/// (a `&str` already is), 1 to 255 bytes, no `/`, `\` or NUL, and neither
+/// `.` nor `..`.
+///
+/// The name becomes a path component — a detach links a part into
+/// `<cf-dir>/detached/<partition>` — so a name that is not one component
+/// would place the part somewhere else: `../x` detached outside the family
+/// directory before 0.24. Applied to every rule as it is added, to every name
+/// a derived scheme returns (a bad one refuses the compaction that would have
+/// stamped it), and to the argument of every part operation.
+pub fn validate_partition_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a partition name may not be empty (the default partition has no name and is never a part)".into());
+    }
+    if name.len() > MAX_PARTITION_NAME_BYTES {
+        return Err(format!(
+            "partition name is {} bytes; at most {MAX_PARTITION_NAME_BYTES} are allowed",
+            name.len()
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err(format!("partition name {name:?} is reserved (it names a directory)"));
+    }
+    if let Some(c) = name.chars().find(|c| matches!(c, '/' | '\\' | '\0')) {
+        return Err(format!(
+            "partition name {name:?} contains {c:?}; a partition name is one path component"
+        ));
+    }
+    Ok(())
+}
+
+/// The longest partition name [`validate_partition_name`] accepts, in bytes.
+pub const MAX_PARTITION_NAME_BYTES: usize = 255;
+
 /// One prefix → partition-name rule (see
 /// [`ColumnFamilyConfig::partition_rules`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1776,10 +1810,73 @@ pub(crate) enum PartitionResolver {
 impl PartitionResolver {
     /// The partition name for `user_key`, or `None` for the implicit default
     /// partition (rules only — a derived scheme names every key).
-    pub(crate) fn name_of(&self, user_key: &[u8]) -> Option<String> {
+    ///
+    /// A derived name is checked against [`validate_partition_name`]: the
+    /// scheme is consumer code, and a name it returns becomes a stamp and then
+    /// a path component, so a bad one refuses the compaction (or attach) that
+    /// would have recorded it. Rule names were checked when the rule was added
+    /// (a rule from before 0.24 keeps working: its parts are refused by name
+    /// only at the part operations).
+    pub(crate) fn name_of(&self, user_key: &[u8]) -> crate::error::Result<Option<String>> {
         match self {
-            PartitionResolver::Rules(rules) => partition_of(rules, user_key).map(str::to_string),
-            PartitionResolver::Derived(f) => Some(f.name(user_key)),
+            PartitionResolver::Rules(rules) => Ok(partition_of(rules, user_key).map(str::to_string)),
+            PartitionResolver::Derived(f) => {
+                let name = f.name(user_key);
+                validate_partition_name(&name).map_err(|why| {
+                    crate::error::OndaError::InvalidArgs(format!(
+                        "derived partition scheme {:?} named a partition the format refuses: {why}",
+                        f.scheme_name()
+                    ))
+                })?;
+                Ok(Some(name))
+            }
+        }
+    }
+
+    /// The partition a table spanning `min..=max` lies wholly inside, or
+    /// `None` when the span reaches outside one partition (0.24, spec § P.7).
+    ///
+    /// Both ends must name the same partition **and** no boundary may fall
+    /// between them: under rules a longer prefix nested inside the matched one
+    /// can claim keys in the middle (`a/` → `x`, `a/b/` → `y`: `a/a..a/z`
+    /// resolves to `x` at both ends and still holds `a/b/…`). Keys that share
+    /// the matched prefix `P` are one contiguous run, as compaction's cuts
+    /// already assume; a nested rule prefix `Q` claims keys inside the span
+    /// exactly when `min < Q <= max` (min does not extend `Q`, or its longest
+    /// match would be `Q`). A derived scheme's boundary bytes are equal at
+    /// both ends only when every key between shares them (its contract).
+    pub(crate) fn confined_name(
+        &self,
+        min: &[u8],
+        max: &[u8],
+        cmp: &crate::comparator::ComparatorRef,
+    ) -> crate::error::Result<Option<String>> {
+        let Some(name) = self.name_of(min)? else {
+            return Ok(None);
+        };
+        if self.name_of(max)?.as_deref() != Some(name.as_str()) {
+            return Ok(None);
+        }
+        match self {
+            PartitionResolver::Rules(rules) => {
+                let (Some(p_min), Some(p_max)) = (self.boundary(min), self.boundary(max)) else {
+                    return Ok(None);
+                };
+                if p_min != p_max {
+                    return Ok(None);
+                }
+                let nested_inside = rules.iter().any(|r| {
+                    r.name != name
+                        && r.prefix.len() > p_min.len()
+                        && r.prefix.starts_with(p_min)
+                        && cmp.compare(&r.prefix, min).is_gt()
+                        && cmp.compare(&r.prefix, max).is_le()
+                });
+                Ok((!nested_inside).then_some(name))
+            }
+            PartitionResolver::Derived(_) => {
+                Ok((self.boundary(min) == self.boundary(max)).then_some(name))
+            }
         }
     }
 
@@ -1921,8 +2018,21 @@ impl ColumnFamilyConfig {
     /// partition prefixes (two rules with the same `prefix`). Nested prefixes
     /// are legal — longest-prefix-wins resolves them deterministically — so
     /// only an exact collision (which would make resolution order-dependent) is
-    /// an error.
+    /// an error. Every partition rule's name must also pass
+    /// [`validate_partition_name`] (0.24).
     pub fn validate(&self) -> Result<(), String> {
+        for rule in &self.partition_rules {
+            validate_partition_name(&rule.name)?;
+        }
+        self.validate_existing()
+    }
+
+    /// [`validate`](Self::validate) without the partition-name rule, for a
+    /// config that already exists: a family created before 0.24 may hold a
+    /// rule whose name the rule now refuses, and altering an unrelated option
+    /// of it, or adding another rule, must not fail on that. Its parts are
+    /// still refused by name at every part operation.
+    pub(crate) fn validate_existing(&self) -> Result<(), String> {
         for (i, a) in self.partition_rules.iter().enumerate() {
             for b in &self.partition_rules[i + 1..] {
                 if a.prefix == b.prefix {

@@ -1654,7 +1654,10 @@ impl<'a> CompactionOutputBuilder<'a> {
     }
 
     fn write(&mut self, key: &[u8], value: &[u8], seq: u64, ttl: i64, kind: u64) -> Result<()> {
-        let partition = self.partitioner.as_ref().and_then(|p| p.name_of(key));
+        let partition = match &self.partitioner {
+            Some(p) => p.name_of(key)?,
+            None => None,
+        };
         let (cut, _boundary_changed) = self.output_boundary_change(key, &partition);
         let size_cut = self.pending_cut
             && self.current.is_some()
