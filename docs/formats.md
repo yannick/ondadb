@@ -1366,8 +1366,11 @@ section: `edit_bytes > max(4 MiB, snapshot_bytes)` or `edit_count > 4096`.
 
 None of these structures has a capability bit, edit op or manifest section of
 its own: their catalog bytes are epoch 1's. What 0.24 fixes are the names,
-the digest and the orders below (yoloDB `spec/proposals/0.24-parts-checkpoints-values.md`
-§ P.4–P.9 and § Q.2–Q.7; the constants are in `docs/format-registry.md`).
+the digest and the orders below (normative in yoloDB `spec/epoch1.md` § Parts, tiers and partitions (0.24)
+and § Object-store checkpoints (0.24), and `spec/semantics.md` § Partitions
+and parts and § Copies; rationale in
+`spec/proposals/0.24-parts-checkpoints-values.md`; the constants are in
+`docs/format-registry.md`).
 
 ### Part digest (`parts.rs::part_digest`)
 

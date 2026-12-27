@@ -742,8 +742,8 @@ impl DB {
     /// `<id>.vlog` beside it, and a directory without one is refused; before
     /// anything is copied, a table of wavesdb's native body profile is refused
     /// ([`UnsupportedFormat`](OndaError::UnsupportedFormat)), and so is one
-    /// using a capability this database has not enabled
-    /// ([`InvalidArgs`](OndaError::InvalidArgs)). A bottom-placed table is
+    /// using a capability this database has not enabled (also
+    /// `UnsupportedFormat`; enable it first). A bottom-placed table is
     /// stamped with its partition only when it lies wholly inside one, and
     /// every attached table's periodic age starts now (decision D-P3, under
     /// [`CAP_PERIODIC_AGE`](crate::format::CAP_PERIODIC_AGE)).
@@ -806,7 +806,9 @@ impl DB {
                 )));
             }
             if caps & !db_caps != 0 {
-                return Err(OndaError::InvalidArgs(format!(
+                // `UnsupportedFormat` (epoch1.md § Attach, step 3): the word does
+                // not admit the table, as a reader open of it would refuse.
+                return Err(OndaError::UnsupportedFormat(format!(
                     "{}: the table uses format capabilities {:#x} this database has not enabled \
                      (DB::enable_format_capabilities)",
                     klog.display(),

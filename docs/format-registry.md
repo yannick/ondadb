@@ -127,11 +127,11 @@ wavesdb table of base entries can still point into shared blob files.
 | 10 | wavesdb native bodies | read-only (step 2c) | `CapWaves08Bodies` (step 2b; native profile since 2d) |
 | 11 | unified WAL replay floor | `CAP_WAL_FLOOR` | `CapWALFloor` |
 | 12 | range deletes in a prepare frame | `CAP_PREPARED_RANGE_DELETES` | `CapPreparedRangeDeletes` |
-| 13 | dictionaries in per-table value files | *proposed (0.24)* `CAP_VLOG_DICTIONARIES` | *proposed (0.24)* |
-| 14 | compression groups in per-table value files | *proposed (0.24)* `CAP_VLOG_GROUPS_PER_TABLE` | *proposed (0.24)* |
+| 13 | dictionaries in per-table value files | `CAP_VLOG_DICTIONARIES` (assigned 0.24, to implement) | assigned 0.24, to implement |
+| 14 | compression groups in per-table value files | `CAP_VLOG_GROUPS_PER_TABLE` (assigned 0.24, to implement) | assigned 0.24, to implement |
 
-**Bits 13 and 14** are *proposed (0.24, row V2)* in the canonical registry
-and not implemented here: a catalog or footer word naming either is still
+**Bits 13 and 14** are *assigned (0.24, row V2)* in the canonical registry
+(bytes in `spec/epoch1.md` § vlog layout) and not yet implemented here: a catalog or footer word naming either is still
 `UnsupportedFormat` in this binary. Both are common profile only, each a
 database bit and a table bit; bit 13 lets a per-table `.vlog` hold one
 dictionary frame (header flag `0x1`) and codec-7 frames, bit 14 group frames
@@ -284,7 +284,7 @@ admits the number under `CapManagedMode` without ever writing it.
 | `0x01` | tombstone | shared |
 | `0x02` | has TTL | shared (also a modifier) |
 | `0x04` | value in the vlog | shared (also a modifier) |
-| `0x08` | wavesdb `FlagVlogGrouped` | **reserved to wavesdb**; ondaDB rejects it. *Proposed (0.24, row V2): shared as `VLOG_GROUPED` in common-profile tables under bit 14, where the value suffix becomes `vlog_off u64 \| in_group_off uvarint`* |
+| `0x08` | wavesdb `FlagVlogGrouped` | **reserved to wavesdb**; ondaDB rejects it. *Assigned (0.24, row V2): shared as `VLOG_GROUPED` in common-profile tables under bit 14, where the value suffix becomes `vlog_off u64 \| in_group_off uvarint`* |
 | `0x10` | single-delete | shared |
 | `0x20`–`0x80` | unassigned — do not assign; use kinds | — |
 
@@ -306,7 +306,7 @@ Stored per block frame and per vlog frame.
 | **4** | ***burned*** — LZ4-fast in ondaDB 0.9, zstd in wavesdb | never written; `UnsupportedFormat` |
 | 5 | raw deflate | written and read |
 | 6 | raw LZ4 block (`lz4_flex`) | written and read (ondaDB `Lz4` and `Lz4Fast`) |
-| 7 | zstd with a per-file dictionary | value frames only, in a value file whose header sets flag `0x1` (step 2b, wavesdb). *Proposed (0.24, row V2): also in per-table `.vlog` value and group frames under bit 13. Never in a klog block frame, and never a configured codec (`Corruption`)* |
+| 7 | zstd with a per-file dictionary | value frames only, in a value file whose header sets flag `0x1` (step 2b, wavesdb). *Assigned (0.24, row V2): also in per-table `.vlog` value and group frames under bit 13. Never in a klog block frame, and never a configured codec (`Corruption`)* |
 | 8 | brotli | reserved (plan C row S) |
 
 Ids 2 and 4 are permanently unassigned: each meant a different codec in each
@@ -408,9 +408,9 @@ minimal uvarint; booleans one byte `0`/`1`; codec values are codec ids.
 | 33 | `bloom_auto_allocate` (plan C P7, wavesdb `BloomAutoAllocate`) | bool; mutually exclusive with tag 27 (`validate`) |
 | 34 | `tombstone_density_trigger` | f64 bits (u64 LE), finite and ≥ 0 |
 | 35 | `tombstone_density_min_entries` | uvarint |
-| 36 | `vlog_dictionary_bytes` | *proposed (0.24, row V2)*: uvarint ≤ 64 MiB. Non-zero turns per-table dictionaries on and takes bit 13 |
-| 37 | `vlog_dictionary_train_bytes` | *proposed (0.24, row V2)*: uvarint, the sample budget. 0 means the writer's default |
-| 38 | `vlog_group_bytes` | *proposed (0.24, row V2)*: uvarint ≤ 64 MiB, the raw group target. Non-zero turns per-table grouping on and takes bit 14 |
+| 36 | `vlog_dictionary_bytes` | *assigned (0.24, row V2)*: uvarint ≤ 64 MiB. Non-zero turns per-table dictionaries on and takes bit 13 |
+| 37 | `vlog_dictionary_train_bytes` | *assigned (0.24, row V2)*: uvarint, the sample budget. 0 means the writer's default |
+| 38 | `vlog_group_bytes` | *assigned (0.24, row V2)*: uvarint ≤ 64 MiB, the raw group target. Non-zero turns per-table grouping on and takes bit 14 |
 
 Tag 13 is the one exception to "defaults elided": its default moved from the
 empty list to `[None, LZ4, Zstd]` (plan C P10), so a blob written before the
@@ -475,8 +475,9 @@ own next free code, and a reader never maps codes across schemas.
 
 ## Parts and object-store checkpoints (0.24)
 
-*Proposed (0.24, rows P and Q)* in the canonical registry
-(`spec/proposals/0.24-parts-checkpoints-values.md` § P.4–P.9, § Q.2), and
+*Assigned (0.24, rows P and Q)* in the canonical registry; the rules are in
+`spec/epoch1.md` § Parts, tiers and partitions and § Object-store checkpoints
+(rationale: `spec/proposals/0.24-parts-checkpoints-values.md`), and
 **implemented by ondaDB 0.24** (`docs/formats.md` § Parts and object-store
 checkpoints). The two rows add no capability bit, edit op or manifest section;
 their catalog bytes are already epoch 1. What they fix are the constants and

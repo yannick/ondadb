@@ -197,7 +197,7 @@ Attach rules (0.24, yoloDB spec § P.7): a directory holding
 leading zero) are tables, each with its `<id>.vlog` beside it, and a directory
 with none is refused; before anything is copied, a table of wavesdb's native
 body profile is refused (`UnsupportedFormat`), and so is a table using a
-format capability the target has not enabled (`InvalidArgs`; enable it with
+format capability the target has not enabled (`UnsupportedFormat`; enable it with
 `enable_format_capabilities` first). A table placed at the bottom is stamped
 with its partition only when it lies **wholly** inside one under the target's
 scheme — both ends in it and no boundary between them; otherwise it is

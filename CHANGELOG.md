@@ -3,8 +3,11 @@
 ## Unreleased
 
 yoloDB 0.24 rows P (parts) and Q (object-store checkpoints), ondaDB side
-(yolodb-format `spec/proposals/0.24-parts-checkpoints-values.md`, decisions
-D-P1–D-P4 and D-Q1).
+(yolodb-format `spec/epoch1.md` § Parts, tiers and partitions (0.24) and
+§ Object-store checkpoints (0.24), `spec/semantics.md` § Partitions and parts
+and § Copies; rationale and decisions D-P1–D-P4, D-Q1 in
+`spec/proposals/0.24-parts-checkpoints-values.md`, whose § numbers the
+entries below cite).
 
 ### Fixed
 
@@ -70,7 +73,7 @@ D-P1–D-P4 and D-Q1).
   `.detach-incomplete` is refused; before anything is copied, a table of
   wavesdb's native body profile is refused as `UnsupportedFormat`, and a table
   using a format capability the target has not enabled is refused as
-  `InvalidArgs` (it used to be catalogued under a word that did not declare
+  `UnsupportedFormat` (it used to be catalogued under a word that did not declare
   it; enable the capability first).
 - **`attach_part` stamps `last_compaction_time` with the attach time**
   (decision D-P3, under `CAP_PERIODIC_AGE`): the copy is data this database
@@ -92,7 +95,6 @@ D-P1–D-P4 and D-Q1).
   `ObjectCheckpointOptions` gained a field each.
 - D-P4 is ondaDB's existing behaviour: a family whose derived partition scheme
   is not registered opens, and compaction and part operations refuse.
-
 
 ## 0.23.7 — 2026-12-27
 

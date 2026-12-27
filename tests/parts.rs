@@ -1804,7 +1804,7 @@ fn attach_refuses_other_profiles_and_unadmitted_capabilities_before_copying() {
     let before = files_in_cf();
     let err = db.attach_part(&cf, &detached.dir).unwrap_err();
     assert!(
-        matches!(&err, OndaError::InvalidArgs(m) if m.contains("capabilities")),
+        matches!(&err, OndaError::UnsupportedFormat(m) if m.contains("capabilities")),
         "{err:?}"
     );
     assert_eq!(files_in_cf(), before, "nothing was copied");
