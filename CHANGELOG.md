@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A read racing a compaction no longer fails with `NotFound`.** A reader
+  whose table a compaction retires gets its files pinned before they are
+  unlinked, but a read that had already looked for the pin, found none and
+  was descheduled before opening the path reached it after the unlink, and
+  failed — about one run in fifty of
+  `compaction::tests::point_reads_during_multi_span_compaction` under load,
+  on every release with retirement pinning. The reader now looks at the pin
+  again when the path open fails (`Reader::pinned_or_open`). Tests:
+  `sst::reader::tests::a_path_lost_after_the_pin_falls_back_to_it`; the
+  compaction test passed 640 of 640 stressed runs, against 4 failures in 160
+  before.
+
 ## 0.23.6 — 2026-12-14
 
 ### Fixed

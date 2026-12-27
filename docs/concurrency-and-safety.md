@@ -1470,6 +1470,14 @@ lifetime of that holder, and every table still in the catalog stays under the
 `max_open_sstables` descriptor bound. Pinned by
 `tests/engine_regressions.rs::open_iterator_survives_*`.
 
+A read looks at the pin, and only without one opens the path, so the pin can
+land between the two: the retiring thread pins and unlinks while the read is
+descheduled, and the read's open then fails with `NotFound` beside a pinned
+descriptor (0.23.6 and earlier, about one run in fifty of
+`compaction::tests::point_reads_during_multi_span_compaction` under load).
+`Reader::pinned_or_open` therefore looks at the pin again when the path open
+fails: a failure caused by the unlink comes after it, so after the pin.
+
 CRC-once bitmap: `Reader::verified` (one bit per data block, AtomicU64 words).
 First reader of a block verifies its CRC (`block_payload`), sets the bit with
 `AcqRel`; later readers use `block_payload_preverified`. Immutability of the

@@ -1607,17 +1607,38 @@ impl Reader {
     /// The klog descriptor: the pinned one if [`pin_files`](Self::pin_files)
     /// ran, otherwise the shared file cache's by path.
     fn klog_file(&self) -> Result<Arc<dyn crate::storage::ReadHandle>> {
-        match self.pinned_klog.get() {
-            Some(h) => Ok(h.clone()),
-            None => self.storage.open_read(&self.klog_path),
-        }
+        Self::pinned_or_open(&self.pinned_klog, || self.storage.open_read(&self.klog_path))
     }
 
     /// The vlog descriptor; see [`klog_file`](Self::klog_file).
     fn vlog_file(&self) -> Result<Arc<dyn crate::storage::ReadHandle>> {
-        match self.pinned_vlog.get() {
-            Some(h) => Ok(h.clone()),
-            None => self.storage.open_read(&self.vlog_path),
+        Self::pinned_or_open(&self.pinned_vlog, || self.storage.open_read(&self.vlog_path))
+    }
+
+    /// The pinned descriptor, or one opened by path.
+    ///
+    /// The pin is looked at again when the path open fails. Pinning and the
+    /// unlink it protects against run on the retiring thread, `pin_files`
+    /// first; a read that found no pin and was then descheduled before its
+    /// open reaches the path after the unlink, and failed with `NotFound` while
+    /// the pinned descriptor it should have used already existed (the
+    /// intermittent `point_reads_during_multi_span_compaction` failure, about
+    /// one run in fifty under load). An open that fails because the file is
+    /// gone happens after the unlink, so after the pin: the second look finds
+    /// it. Any other failure with no pin is the read's own error.
+    fn pinned_or_open(
+        pin: &OnceLock<Arc<dyn crate::storage::ReadHandle>>,
+        open: impl FnOnce() -> Result<Arc<dyn crate::storage::ReadHandle>>,
+    ) -> Result<Arc<dyn crate::storage::ReadHandle>> {
+        if let Some(h) = pin.get() {
+            return Ok(h.clone());
+        }
+        match open() {
+            Ok(h) => Ok(h),
+            Err(e) => match pin.get() {
+                Some(h) => Ok(h.clone()),
+                None => Err(e),
+            },
         }
     }
 
@@ -1860,6 +1881,32 @@ mod tests {
 
     fn local() -> Arc<dyn Storage> {
         LocalStorage::new(Arc::new(FileCache::new(4)), cfg!(feature = "mmap-reads"))
+    }
+
+    /// A read that found no pin, then lost its path to a retirement that
+    /// pinned first, uses the pin; with no pin the open's error stands.
+    #[test]
+    fn a_path_lost_after_the_pin_falls_back_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vlog");
+        std::fs::write(&path, b"bytes").unwrap();
+        let storage = local();
+        let pinned = storage.open_read(path.to_str().unwrap()).unwrap();
+        let gone = || -> Result<Arc<dyn crate::storage::ReadHandle>> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+        };
+
+        let pin = OnceLock::new();
+        let got = Reader::pinned_or_open(&pin, || {
+            // The retiring thread runs between the first look and the open.
+            let _ = pin.set(pinned.clone());
+            gone()
+        })
+        .expect("the pin set during the open serves the read");
+        assert!(Arc::ptr_eq(&got, &pinned));
+
+        let empty = OnceLock::new();
+        assert!(Reader::pinned_or_open(&empty, gone).is_err());
     }
 
     fn small_reader(dir: &std::path::Path, n: usize) -> Arc<Reader> {
