@@ -921,3 +921,59 @@ fn a_pointer_at_the_wrong_kind_of_frame_never_hits_the_other_cache() {
     let e = get(&r, b"key/000007").expect_err("a value read of a group frame");
     assert_eq!(e.kind(), "corruption", "{e}");
 }
+
+/// Attach admits a table only if the database's word holds its footer word
+/// (spec § Attach, step 3): a part whose `.vlog` uses groups or a dictionary
+/// is refused as `UnsupportedFormat` by a database without the bit, before
+/// anything is copied, and attaches once the bit is enabled.
+#[test]
+fn attach_refuses_a_part_using_a_bit_the_database_lacks() {
+    for (name, bit) in [
+        ("groups", CAP_VLOG_GROUPS_PER_TABLE),
+        ("dict", CAP_VLOG_DICTIONARIES),
+    ] {
+        let part = tempfile::tempdir().unwrap();
+        let data = entries(80);
+        let vlog = if bit == CAP_VLOG_GROUPS_PER_TABLE {
+            grouped(4096)
+        } else {
+            ValueFileOptions {
+                group_bytes: 0,
+                dictionary: Some(trained(4096)),
+            }
+        };
+        let klog = write(
+            part.path(),
+            "1",
+            wopts(Layout::Base, Compression::Zstd, vlog),
+            &data,
+        );
+        assert_eq!(footer_caps(&klog) & CAPS_VLOG_EXTRAS, bit, "{name}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        let cf = db
+            .create_column_family("docs", ColumnFamilyConfig::default())
+            .unwrap();
+        assert_eq!(db.format_capabilities() & CAPS_VLOG_EXTRAS, 0);
+        let e = db.attach_part(&cf, part.path()).unwrap_err();
+        assert_eq!(e.kind(), "unsupported_format", "{name}: {e}");
+        assert!(
+            all_klogs(dir.path()).is_empty(),
+            "{name}: nothing was copied"
+        );
+
+        // Same lineage: the part's sequences (1..=80) are below the
+        // database's visible sequence.
+        for i in 0..100u32 {
+            db.put(&cf, format!("other/{i}").as_bytes(), b"x", Duration::ZERO)
+                .unwrap();
+        }
+        db.enable_format_capabilities(bit).unwrap();
+        db.attach_part(&cf, part.path()).unwrap();
+        for (k, v) in &data {
+            assert_eq!(&db.get(&cf, k).unwrap(), v, "{name}");
+        }
+        db.close().unwrap();
+    }
+}
