@@ -156,6 +156,17 @@ dictionaries, § Value-file groups; rationale in
   id) that libzstd accepts; a dictionary it rejects is `Corruption` where the
   wavesdb reader used to panic in `DDict::create`.
 - The value-frame codec byte is resolved only after the frame's CRC passed.
+- `compress::decompress` bounds every codec's output by the claimed raw length:
+  deflate reads at most one byte past it, and a snappy stream whose declared
+  length differs is refused before decoding. Both used to expand a valid-CRC
+  frame without limit (deflate) or allocate whatever the stream declared
+  (snappy), and group frames feed up to 64 MiB into them. Overrun is
+  `Corruption`. Test: `tests/decompression_bound.rs`, under a peak-allocation
+  tracking allocator.
+- Decoded groups are cached under their own `BlockDomain::VlogGroup`, so a
+  pointer naming the wrong kind of frame misses rather than being served a
+  slice of a cached value (or tripping an assertion on a cached group). A
+  cached value of the wrong length is `Corruption`, not a `debug_assert`.
 
 ## 0.23.7 — 2026-12-27
 

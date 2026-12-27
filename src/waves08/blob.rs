@@ -244,9 +244,9 @@ impl Blobs {
         // members pays one decompression, not one per value.
         let admit = ctx.bc.admits_current_thread();
         let cached = if admit {
-            ctx.bc.get(id, off, BlockDomain::Vlog)
+            ctx.bc.get(id, off, BlockDomain::VlogGroup)
         } else {
-            ctx.bc.peek(id, off, BlockDomain::Vlog)
+            ctx.bc.peek(id, off, BlockDomain::VlogGroup)
         };
         let group: Arc<[u8]> = match cached {
             Some(g) => {
@@ -281,7 +281,7 @@ impl Blobs {
                 });
                 let g: Arc<[u8]> = Arc::from(raw.into_boxed_slice());
                 if admit && ctx.bc.enabled() {
-                    ctx.bc.put(id, off, BlockDomain::Vlog, g.clone());
+                    ctx.bc.put(id, off, BlockDomain::VlogGroup, g.clone());
                 }
                 g
             }

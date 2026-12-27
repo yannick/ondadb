@@ -48,19 +48,54 @@ pub fn compress_fast(alg: Compression, src: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decompress `src` whose original (uncompressed) length is `raw_len`.
+///
+/// The output is **bounded by `raw_len`** for every codec: `raw_len` is the
+/// caller's checked claim (a klog entry, a frame header), while `src` is
+/// bytes on disk whose CRC proves only that they were written, not that the
+/// writer was honest — a valid-CRC frame can still declare, or expand to,
+/// far more than it claims. A stream that would decode past `raw_len` is
+/// `Corruption`, and no codec allocates more than `raw_len` (+1 for flate's
+/// overrun probe) to find that out.
 pub fn decompress(alg: Compression, src: &[u8], raw_len: usize) -> Result<Vec<u8>> {
     Ok(match alg {
         Compression::None => src.to_vec(),
-        Compression::Snappy => snap::raw::Decoder::new()
-            .decompress_vec(src)
-            .map_err(|e| OndaError::Corruption(format!("snappy decompress: {e}")))?,
+        Compression::Snappy => {
+            // Snappy declares its length up front and would allocate it:
+            // check the declaration before decoding anything.
+            let declared = snap::raw::decompress_len(src)
+                .map_err(|e| OndaError::Corruption(format!("snappy decompress: {e}")))?;
+            if declared != raw_len {
+                return Err(OndaError::Corruption(format!(
+                    "snappy frame declares {declared} bytes, not {raw_len}"
+                )));
+            }
+            snap::raw::Decoder::new()
+                .decompress_vec(src)
+                .map_err(|e| OndaError::Corruption(format!("snappy decompress: {e}")))?
+        }
         Compression::Lz4 | Compression::Lz4Fast => lz4_flex::decompress(src, raw_len)
             .map_err(|e| OndaError::Corruption(format!("lz4 decompress: {e}")))?,
         Compression::Zstd => zstd::bulk::decompress(src, raw_len)
             .map_err(|e| OndaError::Corruption(format!("zstd decompress: {e}")))?,
+        // lz4 and zstd write into a buffer of exactly `raw_len` and fail when
+        // the stream needs more.
         Compression::Flate => {
-            let mut out = Vec::with_capacity(raw_len);
-            flate2::read::DeflateDecoder::new(src).read_to_end(&mut out)?;
+            // A streaming decoder expands without limit: read at most one
+            // byte past `raw_len`, which tells "longer than it claims" from
+            // "exactly `raw_len`".
+            let mut out = Vec::new();
+            out.try_reserve_exact(raw_len).map_err(|_| {
+                OndaError::Memory(format!("cannot allocate {raw_len} bytes for a deflate frame"))
+            })?;
+            flate2::read::DeflateDecoder::new(src)
+                .take(raw_len as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| OndaError::Corruption(format!("deflate decompress: {e}")))?;
+            if out.len() > raw_len {
+                return Err(OndaError::Corruption(format!(
+                    "deflate frame decodes past its {raw_len}-byte length"
+                )));
+            }
             out
         }
     })

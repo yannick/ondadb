@@ -1604,9 +1604,9 @@ impl Reader {
             None => {
                 let cached = if self.vlog_cache_limit > 0 {
                     if admit {
-                        self.bc.get(self.file_id, off, BlockDomain::Vlog)
+                        self.bc.get(self.file_id, off, BlockDomain::VlogGroup)
                     } else {
-                        self.bc.peek(self.file_id, off, BlockDomain::Vlog)
+                        self.bc.peek(self.file_id, off, BlockDomain::VlogGroup)
                     }
                 } else {
                     None
@@ -1659,7 +1659,7 @@ impl Reader {
             && group.len() <= self.vlog_cache_limit
             && self.bc.enabled()
         {
-            self.bc.put(self.file_id, off, BlockDomain::Vlog, group.clone());
+            self.bc.put(self.file_id, off, BlockDomain::VlogGroup, group.clone());
         }
         Ok(group)
     }
@@ -1720,11 +1720,11 @@ impl Reader {
                 self.bc.peek(self.file_id, off, BlockDomain::Vlog)
             };
             if let Some(cached) = cached {
-                // The domain tag makes the key unambiguous, so this can only
-                // differ if the cache handed back something that was never
-                // this frame. Trip loudly in debug; in release refuse the read
-                // and drop the entry rather than return the wrong bytes.
-                debug_assert_eq!(cached.len(), len, "vlog cache entry length");
+                // A value entry of another length is a pointer that names
+                // the right offset with the wrong length (damage in the
+                // klog): refuse the read and drop the entry rather than
+                // return the wrong bytes. Not an assertion — the bytes on
+                // disk decide it, not this binary.
                 if cached.len() != len {
                     self.bc.remove(self.file_id, off, BlockDomain::Vlog);
                     return Err(corrupt());

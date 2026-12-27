@@ -37,6 +37,11 @@ pub enum BlockDomain {
     Klog,
     /// A decoded (CRC-verified, decompressed) vlog value.
     Vlog,
+    /// A decoded vlog compression group (0.24, row V2), keyed by its frame
+    /// offset. A domain of its own, not [`Vlog`](Self::Vlog): a pointer
+    /// that names the wrong kind of frame must miss, never be served the
+    /// other kind's bytes. Counted with `Vlog` in the statistics.
+    VlogGroup,
 }
 
 impl BlockDomain {
@@ -49,7 +54,15 @@ impl BlockDomain {
         match self {
             BlockDomain::Klog => 0,
             BlockDomain::Vlog => 0x9E37_79B9_7F4A_7C15,
+            BlockDomain::VlogGroup => 0xC2B2_AE3D_27D4_EB4F,
         }
+    }
+
+    /// Whether this is value-log data (a value or a group), for the vlog
+    /// share of the statistics.
+    #[inline]
+    fn is_vlog(self) -> bool {
+        matches!(self, BlockDomain::Vlog | BlockDomain::VlogGroup)
     }
 }
 
@@ -98,7 +111,7 @@ impl Shard {
         };
         let len = e.data.len() as i64;
         self.used -= len;
-        if k.domain == BlockDomain::Vlog {
+        if k.domain.is_vlog() {
             self.vlog_entries -= 1;
             self.vlog_used -= len;
         }
@@ -372,7 +385,9 @@ impl BlockCache {
         };
         let (hit, miss) = match domain {
             BlockDomain::Klog => (&self.core.hits, &self.core.misses),
-            BlockDomain::Vlog => (&self.core.vlog_hits, &self.core.vlog_misses),
+            BlockDomain::Vlog | BlockDomain::VlogGroup => {
+                (&self.core.vlog_hits, &self.core.vlog_misses)
+            }
         };
         match &out {
             Some(_) => hit.fetch_add(1, Ordering::Relaxed),
@@ -409,7 +424,7 @@ impl BlockCache {
         }
         let len = val.len() as i64;
         s.used += len;
-        if domain == BlockDomain::Vlog {
+        if domain.is_vlog() {
             s.vlog_entries += 1;
             s.vlog_used += len;
         }

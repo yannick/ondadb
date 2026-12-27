@@ -854,3 +854,70 @@ fn a_scan_decompresses_each_group_once() {
     // 64 values of 500 bytes in 4 KiB groups: 8 per group, 8 groups.
     assert_eq!(p.vlog_reads, 8, "{p:?}");
 }
+
+/// The klog offset of the 8-byte vlog pointer of `key`'s entry in the first
+/// data block of a base-layout, codec-0 table.
+fn pointer_at(klog_bytes: &[u8], key: &[u8]) -> usize {
+    let at = klog_bytes
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("the key is in the first block");
+    at + key.len()
+}
+
+/// Point `key`'s entry at vlog offset `off`, resealing the first block's CRC.
+fn repoint(klog: &Path, key: &[u8], off: u64) {
+    let mut b = std::fs::read(klog).unwrap();
+    assert_eq!(b[0], 0, "a raw first block");
+    let p = pointer_at(&b, key);
+    b[p..p + 8].copy_from_slice(&off.to_le_bytes());
+    let stored = u32_at(&b, 1) as usize;
+    let crc = checksum(&b[13..13 + stored]);
+    b[9..13].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(klog, b).unwrap();
+}
+
+/// Values and groups are cached in different domains, so a pointer that
+/// names the wrong kind of frame misses the other kind's cache entry and
+/// meets the frame itself, which refuses it: never a slice of a cached value
+/// served as a group member, and never an assertion on a length mismatch.
+#[test]
+fn a_pointer_at_the_wrong_kind_of_frame_never_hits_the_other_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let (klog, data) = grouped_table(dir.path(), "both");
+    // key 1 is grouped (its group frame is at 32); key 7 is ungrouped.
+    let raw = std::fs::read(&klog).unwrap();
+    let value_frame = u64_at(&raw, pointer_at(&raw, b"key/000007"));
+    assert!(value_frame > 32);
+    let get = |r: &Arc<Reader>, k: &[u8]| r.get(k, u64::MAX, 0);
+
+    // A grouped pointer at a value frame that is in the value cache.
+    let a = dir.path().join("a.klog");
+    std::fs::copy(&klog, &a).unwrap();
+    std::fs::copy(vlog_of(&klog), vlog_of(&a)).unwrap();
+    repoint(&a, b"key/000001", value_frame);
+    let r = open_with(&a, 64 << 20, 1 << 20).unwrap();
+    let (v, ..) = get(&r, b"key/000007").unwrap();
+    assert_eq!(
+        v.as_deref(),
+        Some(data[7].1.as_slice()),
+        "cached as a value"
+    );
+    let e = get(&r, b"key/000001").expect_err("a group read of a value frame");
+    assert_eq!(e.kind(), "corruption", "{e}");
+
+    // An ungrouped pointer at a group frame that is in the group cache.
+    let b = dir.path().join("b.klog");
+    std::fs::copy(&klog, &b).unwrap();
+    std::fs::copy(vlog_of(&klog), vlog_of(&b)).unwrap();
+    repoint(&b, b"key/000007", 32);
+    let r = open_with(&b, 64 << 20, 1 << 20).unwrap();
+    let (v, ..) = get(&r, b"key/000001").unwrap();
+    assert_eq!(
+        v.as_deref(),
+        Some(data[1].1.as_slice()),
+        "the group is cached"
+    );
+    let e = get(&r, b"key/000007").expect_err("a value read of a group frame");
+    assert_eq!(e.kind(), "corruption", "{e}");
+}
