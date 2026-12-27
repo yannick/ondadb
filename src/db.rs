@@ -339,10 +339,11 @@ pub struct DbInner {
     pub(crate) txn_locks: crate::txn_lock::LockTable,
     pub(crate) commit_mu: Mutex<()>,
     /// The leader/follower queue in front of `commit_mu` (issue #62): an
-    /// allocating commit without a range delete enqueues here, and one leader
-    /// runs every queued commit inside a single `commit_mu` critical section
-    /// (`txn.rs`, `run_commit_group`). Its mutex is a leaf: nothing is
-    /// acquired under it, and it is never taken with `commit_mu` held.
+    /// allocating point commit that finds two or more other committers inside
+    /// enqueues here, and one leader runs a group of queued commits inside a
+    /// single `commit_mu` critical section (`txn.rs`, `run_commit_group`).
+    /// Its mutex is a leaf: nothing is acquired under it, and it is never
+    /// taken with `commit_mu` held.
     pub(crate) commit_queue: crate::group_commit::CommitQueue<crate::txn::GroupJob>,
     /// Committed-span index (1.2), or `None` when the build never needs one.
     ///
@@ -4692,6 +4693,21 @@ impl DB {
     #[doc(hidden)]
     pub fn visible_seq_for_tests(&self) -> u64 {
         self.inner.visible_seq()
+    }
+
+    /// Make the next group-commit install of a commit writing `key` unwind
+    /// (`park == false`) or sleep forever (`park == true`), to test a failure
+    /// and a crash in the middle of a group's install phase. One shot; debug
+    /// builds only.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn arm_group_install_fault_for_tests(&self, key: &[u8], park: bool) {
+        use crate::txn::install_fault::{arm, Fault};
+        arm(
+            self.inner.instance_id,
+            key,
+            if park { Fault::Park } else { Fault::Unwind },
+        );
     }
 
     /// Transactions parked on the 3.3 point lock for `key` in `cf`.

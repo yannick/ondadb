@@ -51,16 +51,18 @@ fn layouts() -> [(bool, &'static str); 2] {
     [(false, "per-cf"), (true, "unified")]
 }
 
-/// Every commit of 8 concurrent writers lands, `visible_seq` moves by exactly
-/// one per record, and all of it survives a clean reopen — in both layouts,
-/// every sync mode, with and without the WAL buffer.
+/// Every commit of 2 or 8 concurrent writers lands, `visible_seq` moves by
+/// exactly one per record, and all of it survives a clean reopen — in both
+/// layouts, every sync mode, with and without the WAL buffer. Two writers
+/// mostly take the single-commit path, eight mostly group (adaptive entry);
+/// both share stripe 0 and `commit_mu`.
 #[test]
 fn concurrent_commits_are_installed_published_and_durable() {
     const PER_THREAD: usize = 1500;
     for (unified, layout) in layouts() {
         for sync in [SyncMode::None, SyncMode::Interval, SyncMode::Full] {
-            for buffer in [0, 64 * 1024] {
-                let what = format!("{layout} {sync:?} buffer={buffer}");
+            for (buffer, writers) in [(0, 2), (0, THREADS), (64 * 1024, 2), (64 * 1024, THREADS)] {
+                let what = format!("{layout} {sync:?} buffer={buffer} writers={writers}");
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().to_str().unwrap().to_string();
                 let per_thread = if sync == SyncMode::Full { 150 } else { PER_THREAD };
@@ -68,8 +70,8 @@ fn concurrent_commits_are_installed_published_and_durable() {
                     let db = Arc::new(DB::open(options(&path, unified, buffer, sync)).unwrap());
                     let cf = db.create_column_family("c", family_config(sync)).unwrap();
                     let before = db.visible_seq();
-                    let barrier = Arc::new(Barrier::new(THREADS));
-                    let writers: Vec<_> = (0..THREADS)
+                    let barrier = Arc::new(Barrier::new(writers));
+                    let handles: Vec<_> = (0..writers)
                         .map(|t| {
                             let (db, cf, barrier) = (db.clone(), cf.clone(), barrier.clone());
                             std::thread::spawn(move || {
@@ -91,16 +93,16 @@ fn concurrent_commits_are_installed_published_and_durable() {
                             })
                         })
                         .collect();
-                    for writer in writers {
-                        writer.join().unwrap();
+                    for handle in handles {
+                        handle.join().unwrap();
                     }
-                    let total = (THREADS * per_thread) as u64;
+                    let total = (writers * per_thread) as u64;
                     assert_eq!(
                         db.visible_seq() - before,
                         total,
                         "{what}: one published sequence per record, no gap and no skip"
                     );
-                    for t in 0..THREADS {
+                    for t in 0..writers {
                         for i in 0..per_thread {
                             assert_eq!(db.get(&cf, &key(t, i)).unwrap(), i.to_le_bytes(), "{what}");
                         }
@@ -110,7 +112,7 @@ fn concurrent_commits_are_installed_published_and_durable() {
                 }
                 let db = DB::open(options(&path, unified, buffer, sync)).unwrap();
                 let cf = db.get_column_family("c").unwrap();
-                for t in 0..THREADS {
+                for t in 0..writers {
                     for i in 0..per_thread {
                         assert_eq!(
                             db.get(&cf, &key(t, i)).unwrap(),
@@ -284,6 +286,29 @@ fn group_commit_crash_child() {
             }
         });
     }
+    // `park`: one more thread commits `park/n` with a park fault armed for
+    // it, until a leader parks inside that commit's group install — holding
+    // `commit_mu` for good, so every writer stalls behind it. A commit that
+    // took the single-commit path does not fire the fault: re-arm, next key.
+    #[cfg(debug_assertions)]
+    if scenario.ends_with(":park") {
+        let (db, cf, acked) = (db.clone(), cf.clone(), acked.clone());
+        std::thread::spawn(move || {
+            // Well into the stream first: rotations, flushes, thousands of
+            // commits recovered around the parked one.
+            while acked.iter().map(|a| a.load(Ordering::Acquire)).sum::<usize>() < 5_000 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut n = 0usize;
+            loop {
+                let k = format!("park/{n:06}");
+                println!("parking {k}");
+                db.arm_group_install_fault_for_tests(k.as_bytes(), true);
+                db.put(&cf, k.as_bytes(), b"parked", Duration::ZERO).unwrap();
+                n += 1;
+            }
+        });
+    }
     let started = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(2));
@@ -331,15 +356,31 @@ fn run_crash(scenario: &str) {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     // Let the writers get well into the stream — several rotations and
     // flushes — before the kill.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // With `park`, wait instead for the writers to stall behind the parked
+    // leader: then the kill lands mid-install.
+    let park = scenario.ends_with(":park");
+    let deadline = Instant::now() + Duration::from_secs(if park { 90 } else { 30 });
+    let (mut parked, mut last_total, mut unchanged) = (None, usize::MAX, 0);
     let acked = loop {
         let line = lines.next().expect("the child exited early").unwrap();
+        if let Some(k) = line.strip_prefix("parking ") {
+            parked = Some(k.to_string());
+            continue;
+        }
         let Some(counts) = line.strip_prefix("acked ") else {
             continue;
         };
         let counts: Vec<usize> = counts.split(' ').map(|c| c.parse().unwrap()).collect();
         let total: usize = counts.iter().sum();
-        if total >= 40_000 || Instant::now() > deadline {
+        if park {
+            unchanged = if total == last_total { unchanged + 1 } else { 0 };
+            last_total = total;
+            // ~1 s without a single acknowledged commit, well into the run.
+            if total >= 2_000 && unchanged >= 400 {
+                break counts;
+            }
+            assert!(Instant::now() < deadline, "{scenario}: the writers never stalled");
+        } else if total >= 40_000 || Instant::now() > deadline {
             break counts;
         }
     };
@@ -349,7 +390,7 @@ fn run_crash(scenario: &str) {
 
     let db = DB::open(crash_options(&path, scenario)).unwrap();
     let cf = db.get_column_family("c").unwrap();
-    let buffered = !scenario.ends_with(":0");
+    let buffered = scenario.split(':').nth(1) != Some("0");
     let mut recovered = 0;
     for (t, &acked) in acked.iter().enumerate() {
         // The child ran on after its last report, so the true count of
@@ -370,6 +411,13 @@ fn run_crash(scenario: &str) {
         "{scenario}: visible sequence {} below the {recovered} recovered commits",
         db.visible_seq()
     );
+    if park && !buffered {
+        // The parked commit's frame was written before the fault, which fires
+        // after its group's records are installed and before the group is
+        // published.
+        let k = parked.expect("the child reported the key it parked on");
+        assert_eq!(db.get(&cf, k.as_bytes()).unwrap(), b"parked", "{scenario}: {k}");
+    }
     // And the database still takes commits.
     db.put(&cf, b"after", b"crash", Duration::ZERO).unwrap();
     assert_eq!(db.get(&cf, b"after").unwrap(), b"crash");
@@ -393,4 +441,119 @@ fn a_killed_process_recovers_a_prefix_per_writer_unified_unbuffered() {
 #[test]
 fn a_killed_process_recovers_a_prefix_per_writer_unified_buffered() {
     run_crash("unified:65536");
+}
+
+// A kill while a leader is parked in the middle of a group's install: after
+// the group's frames are written and its records are in the memtable, before
+// it is published. Debug builds only (the fault hook).
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_kill_mid_install_recovers_a_prefix_per_writer_per_cf() {
+    run_crash("per-cf:0:park");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_kill_mid_install_recovers_a_prefix_per_writer_unified() {
+    run_crash("unified:0:park");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_kill_mid_install_recovers_a_prefix_per_writer_unified_buffered() {
+    run_crash("unified:65536:park");
+}
+
+/// An install that unwinds part-way through a group — after the group's
+/// frames are written and its records installed, before it is published —
+/// leaves no partly installed group visible and fail-stops the database; the
+/// next open replays the whole group from the WAL, and every acknowledged
+/// commit is there. Debug builds only (the fault hook).
+#[cfg(debug_assertions)]
+#[test]
+fn an_install_that_unwinds_poisons_and_publishes_nothing() {
+    for (unified, layout) in layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let acked: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..THREADS).map(|_| AtomicUsize::new(0)).collect());
+        let boom;
+        {
+            let db = Arc::new(DB::open(options(&path, unified, 0, SyncMode::None)).unwrap());
+            let cf = db
+                .create_column_family("c", family_config(SyncMode::None))
+                .unwrap();
+            let visible_before = Arc::new(AtomicU64::new(0));
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (db, cf, acked) = (db.clone(), cf.clone(), acked.clone());
+                    std::thread::spawn(move || {
+                        for i in 0..200_000usize {
+                            // A writer whose group's install unwinds is the
+                            // leader (it panics) or a member (it gets an
+                            // error); either way it stops.
+                            let put = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                db.put(&cf, &key(t, i), &i.to_le_bytes(), Duration::ZERO)
+                            }));
+                            match put {
+                                Ok(Ok(())) => acked[t].store(i + 1, Ordering::Release),
+                                _ => return,
+                            }
+                        }
+                    })
+                })
+                .collect();
+            // Arm, commit, re-arm until a grouped commit fires the fault.
+            let mut fired = None;
+            for n in 0..10_000usize {
+                let k = format!("boom/{n:06}");
+                visible_before.store(db.visible_seq(), Ordering::SeqCst);
+                db.arm_group_install_fault_for_tests(k.as_bytes(), false);
+                let put = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    db.put(&cf, k.as_bytes(), b"boom", Duration::ZERO)
+                }));
+                if !matches!(put, Ok(Ok(()))) {
+                    fired = Some(k);
+                    break;
+                }
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            let k = fired.unwrap_or_else(|| panic!("{layout}: the fault never fired"));
+            assert!(
+                matches!(
+                    db.put(&cf, b"after", b"x", Duration::ZERO),
+                    Err(OndaError::Poisoned(_))
+                ),
+                "{layout}: a group that failed mid-install fail-stops the database"
+            );
+            assert!(
+                db.get(&cf, k.as_bytes()).is_err(),
+                "{layout}: the failed group was installed but must not be published"
+            );
+            drop(cf);
+            drop(db);
+            boom = k;
+        }
+        let db = DB::open(options(&path, unified, 0, SyncMode::None)).unwrap();
+        let cf = db.get_column_family("c").unwrap();
+        assert_eq!(
+            db.get(&cf, boom.as_bytes()).unwrap(),
+            b"boom",
+            "{layout}: the failed group's frames replay whole"
+        );
+        for (t, acked) in acked.iter().enumerate() {
+            let acked = acked.load(Ordering::Acquire);
+            for i in 0..acked {
+                assert_eq!(
+                    db.get(&cf, &key(t, i)).unwrap(),
+                    i.to_le_bytes(),
+                    "{layout}: acknowledged commit {t}/{i} after reopen"
+                );
+            }
+        }
+        db.put(&cf, b"after", b"reopen", Duration::ZERO).unwrap();
+    }
 }

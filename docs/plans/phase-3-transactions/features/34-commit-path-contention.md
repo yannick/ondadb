@@ -110,24 +110,29 @@ for every workload anyone actually runs.
 ### A5. Group commit — *implemented (issue #62)*
 
 Keep `commit_mu`, keep everything inside it, and run many commits per
-acquisition: committers queue in front of the lock, one leader runs the
-queue's commits inside one critical section — the same checks in the same
-order, then one sequence block, one WAL write for the group, one publish —
-and the followers wait for their commit to come back finished
-(`group_commit.rs`, `txn.rs` `run_commit_group`). No validation rule moves,
-so no proof beyond "each commit is checked under `commit_mu` before its
-apply" is needed, plus one new rule: a validating commit is checked against
-the writes of the commits earlier in its own group, which `peek_seq` cannot
-see yet (`Txn::check_group_conflicts`). The argument, invariant by invariant,
-is in `docs/concurrency-and-safety.md` § Group commit.
+acquisition when they contend: a commit that finds two or more others inside
+queues, and one leader runs the queue's commits inside one critical section —
+the same checks in the same order, then one sequence block, one WAL write for
+the group, one memtable batch insert, one publish (`group_commit.rs`,
+`txn.rs` `run_commit_group`); with fewer contenders a commit takes the
+single-commit path unchanged. No validation rule moves, so no proof beyond
+"each commit is checked under `commit_mu` before its apply" is needed, plus
+one new rule: a validating commit is checked against the writes of the
+commits earlier in its own group, which `peek_seq` cannot see yet
+(`Txn::check_group_conflicts`). The argument, invariant by invariant, is in
+`docs/concurrency-and-safety.md` § Group commit.
 
 It recovers the regression for live-2PC databases too, which A1 cannot, and
 it amortizes the per-commit WAL `write` that the pre-3.2 path paid
-concurrently. It does not help a workload whose commits genuinely conflict
-(their validation is still serial) — that is still A3's. Range-delete and
-managed commits keep the single-commit path. Measured in
-`tests/commit_scaling_bench.rs`; numbers in the CHANGELOG entry and AGENTS.md
-§ Known cost.
+concurrently: 8 unbuffered single-op writers commit 2.0× as fast as 0.23.7,
+1.64-1.74× with a WAL buffer, with no thread count in any configuration more
+than 2.3 % slower. It does not help a workload whose commits genuinely
+conflict (their validation is still serial) — that is still A3's. A parallel
+install phase inside the group (owners inserting their own records) was
+built and measured 30-50 % slower at 4-8 writers; it is not a cheap step
+towards A3. Range-delete and managed commits keep the single-commit path.
+Measured in `tests/commit_scaling_bench.rs`; numbers in AGENTS.md § Known
+cost and `bench-results/group-commit/2026-12-27/`.
 
 ### A4. Shard `commit_mu` — *considered and not recommended*
 

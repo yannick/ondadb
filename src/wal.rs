@@ -1169,11 +1169,17 @@ struct WalReq {
     res: Sender<i32>,
 }
 
-/// Stripe count for non-`Full` sync modes: concurrent committers append to
-/// distinct files instead of convoying on one file mutex. Replay order across
-/// stripes is immaterial — sequence numbers define visibility. `Full` mode
-/// keeps a single file so group commit can amortize the fsync, and so does a
-/// managed-sequence database in every mode ([`Wal::open_ordered`]).
+/// Stripe files a non-`Full` segment opens. Until group commit, concurrent
+/// committers appended to distinct stripes so as not to convoy on one file
+/// mutex; but every commit appends under `commit_mu`, so the stripes bought no
+/// concurrency, and since group commit (issue #62) **every append goes to
+/// stripe 0**: one stream in commit order, so a crash that loses a buffered
+/// or torn tail loses a suffix of commits rather than an arbitrary subset.
+/// The other stripes are still created (with their header) and always
+/// replayed, because directories written before hold data in them; replay
+/// order across stripes is immaterial, sequence numbers define visibility.
+/// `Full` mode and a managed-sequence database ([`Wal::open_ordered`]) open a
+/// single file.
 const WAL_STRIPES: usize = 4;
 
 /// Path of stripe `k` for the WAL based at `base`: stripe 0 IS the base path
@@ -1630,13 +1636,7 @@ impl Wal {
             // is poisoned below like any other.
             self.submit_frame(frames)
         } else {
-            // Always stripe 0: every group is written by a leader holding
-            // `commit_mu`, so groups never contend for a stripe, and one
-            // stream keeps them in commit order. Under a write buffer that
-            // is what makes a process crash lose a *suffix* of the grouped
-            // commits — per-thread stripes, each with its own buffer, could
-            // lose one thread's earlier commit and keep its later one, which
-            // a different leader wrote to another stripe.
+            // Stripe 0, like every append (see [`WAL_STRIPES`]).
             self.write_to_stripe(0, &frames)
         };
         if let Err(error) = &res {
@@ -1650,11 +1650,12 @@ impl Wal {
     fn submit_frame(&self, buf: Vec<u8>) -> Result<()> {
         // The WAL-level queue below exists to amortize the fsync under
         // `SyncMode::Full`. Without a per-commit fsync there is nothing to
-        // batch here: write directly to this thread's stripe file. (Commits
-        // are grouped one level up, by the commit leader, before they reach
-        // the WAL — see `Wal::append_frames`.)
+        // batch here: write straight to stripe 0, the one stream every
+        // append goes to (see [`WAL_STRIPES`]). Commits are grouped one level
+        // up, by the commit leader, before they reach the WAL
+        // (`Wal::append_frames`).
         if self.shared.sync != SyncMode::Full {
-            return self.write_to_stripe(my_stripe(self.shared.files.len()), &buf);
+            return self.write_to_stripe(0, &buf);
         }
 
         let (tx, rx) = bounded::<i32>(1);
@@ -2101,24 +2102,6 @@ fn code_to_result(code: i32) -> Result<()> {
     }
 }
 
-/// Sticky per-thread stripe assignment: each committing thread keeps writing
-/// the same stripe (page-cache locality), and threads spread round-robin.
-fn my_stripe(n: usize) -> usize {
-    use std::cell::Cell;
-    use std::sync::atomic::AtomicUsize;
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static SLOT: Cell<usize> = const { Cell::new(usize::MAX) };
-    }
-    SLOT.with(|c| {
-        let mut v = c.get();
-        if v == usize::MAX {
-            v = NEXT.fetch_add(1, Ordering::Relaxed);
-            c.set(v);
-        }
-        v % n
-    })
-}
 
 /// Write out every stripe's buffered frames (no fsync). Poisons on failure.
 fn flush_buffers(shared: &Shared) -> Result<()> {
@@ -4312,9 +4295,9 @@ mod tests {
 
     // ---- user-space write buffer (P6) ----------------------------------
 
-    /// The stripe the calling thread writes (sticky per thread).
+    /// The stripe every append goes to.
     fn my_stripe_path(base: &Path) -> std::path::PathBuf {
-        stripe_path(base, my_stripe(WAL_STRIPES))
+        stripe_path(base, 0)
     }
 
     fn len_of(p: &Path) -> u64 {

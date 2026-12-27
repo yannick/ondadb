@@ -2,50 +2,60 @@
 //!
 //! Every commit applies under `DbInner::commit_mu` (phase rule 5), so
 //! concurrent committers used to convoy on that one lock, each paying a lock
-//! handoff and a WAL `write` inside it. Here a committer that finds no leader
-//! becomes the leader and runs its own job at once; one that finds a leader
-//! enqueues its job and waits for it to come back finished. A leader then
-//! takes **every** queued job and runs them all inside one `commit_mu`
-//! critical section — the same checks, in the same order, one after the
-//! other, then one WAL write for the group — and repeats while jobs arrive.
-//!
-//! This module is only the queue: who leads, who waits, how a job returns.
-//! What a job is and how a group is run is the caller's (`txn.rs`,
+//! handoff and a WAL `write` inside it. This module decides, per commit, how
+//! it reaches the lock, and runs the queue when commits are grouped. What a
+//! job is and what a group does with it is the caller's (`txn.rs`,
 //! `run_commit_group`).
 //!
-//! **Leadership is bounded.** A leader keeps taking new arrivals while there
-//! are any, for at most [`MAX_ROUNDS`] groups or [`MAX_LEAD`], and then hands
-//! leadership to the oldest waiter: its own caller is waiting for it to
-//! return, and no thread should commit other threads' work indefinitely.
-//! Handing off is not free (the next leader must notice), so a leader that
-//! keeps leading while groups are short commits more: measured, 8 rounds
-//! beat 1 and 2 by 10-30 % at 4 and 8 writers. The time bound is what keeps a
-//! `SyncMode::Full` leader, whose every group costs an fsync, from holding
-//! its own caller for dozens of them.
+//! **Adaptive entry** ([`CommitQueue::enter`]). A committer counts the
+//! committers already inside. With at most one other, grouping buys nothing —
+//! two writers never form a group, one always waits — and the commit takes
+//! `commit_mu` itself, on the single-commit path. Measured: serving the other
+//! writer's commit from a leader cost a third of two-writer throughput with a
+//! WAL buffer, and queueing from the second writer instead of the third cost
+//! ~45 %. With two or more others it queues.
 //!
-//! **A group is bounded by payload too** ([`MAX_GROUP_BYTES`]): large
-//! commits go one per group, because grouping them amortizes nothing and
-//! delays each one's publication until the whole group is installed.
+//! **The queue.** A grouped committer pushes its job and then tries to take
+//! leadership with one compare-and-swap; if it gets it, it leads, else it
+//! waits on its own slot. A leader takes queued jobs oldest first (up to
+//! [`MAX_GROUP_BYTES`] of payload) and runs them as a group; it repeats while
+//! jobs keep arriving, for at most [`MAX_ROUNDS`] groups or [`MAX_LEAD`], and
+//! then hands leadership to the oldest waiter. Releasing leadership clears the
+//! flag and then rechecks the queue (re-taking the lead if a job slipped in);
+//! an enqueuer pushes and then tries the flag. With both done in sequentially
+//! consistent order, a pushed job always ends up with a leader.
 //!
-//! **A leader serves even a lone waiter.** Handing the lead to it instead, so
-//! it runs its own commit with its own data in its cache, was measured and
-//! rejected: each hand-off costs the next leader's notice latency, and two
-//! writers lost 25-45 % against serving it.
+//! **No parallel install.** Handing each commit back to its owner to insert
+//! its own records, inside the leader's critical section, was built and
+//! measured: 30-50 % slower at 4 and 8 writers in every configuration. The
+//! leader has to wait for the slowest owner to notice, insert and report, and
+//! that round trip costs far more than the ~0.3 µs insert it parallelizes.
 //!
-//! **A panicking leader does not strand its followers.** A guard marks every
-//! job of the group it was running as abandoned (its owner gets an error; the
-//! job, a `Txn`, was dropped by the unwind, which releases its pins and
-//! locks), and passes leadership on — or clears it — so the queue keeps
-//! moving.
+//! **Panics.** A leader that panics marks every job of its group abandoned
+//! (its owner gets an error; the job, a `Txn`, was dropped by the unwind,
+//! which releases its pins and locks) and passes leadership on, so the queue
+//! keeps moving.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
+/// Other committers inside from which a commit queues instead of taking
+/// `commit_mu` itself.
+const GROUP_AT: usize = 2;
+
 /// Groups one leader runs, at most, before handing leadership to the oldest
-/// waiter.
+/// waiter. A hand-off costs the next leader's notice latency, so a leader that
+/// keeps leading while groups are short commits more: measured, 8 rounds beat
+/// 1 and 2 by 10-30 % at 4 and 8 writers, and 32 was as good as 8 or better.
 const MAX_ROUNDS: usize = 32;
+
+/// How long one leader leads, at most: it hands off after the first group that
+/// ends past this. Its own caller is waiting for it to return, and under
+/// `SyncMode::Full` every group costs an fsync.
+const MAX_LEAD: Duration = Duration::from_micros(200);
 
 /// Payload one group takes, at most: a leader takes queued jobs oldest first
 /// until the next would pass this (always at least one). Grouping amortizes a
@@ -55,38 +65,51 @@ const MAX_ROUNDS: usize = 32;
 /// late as both together. Large commits therefore still go one per group.
 const MAX_GROUP_BYTES: usize = 1 << 20;
 
-/// How long one leader leads, at most: it hands off after the first group that
-/// ends past this.
-const MAX_LEAD: std::time::Duration = std::time::Duration::from_micros(200);
-
-/// How a follower waits: [`SPINS`] polls of its slot's flag (well under a
-/// microsecond), then `yield_now`s for up to [`YIELD_FOR`], then it parks. A group
-/// takes from a few microseconds (a buffered WAL) to a few tens (one `write`
-/// per group), so most followers are released before they park and never pay
-/// a sleep/wake round trip, which would delay their next commit and shrink
-/// the next group. Yielding rather than spinning longer matters when the
-/// machine has fewer idle cores than waiters: a spinning follower would take
-/// the core the leader needs to finish the group it is waiting for.
+/// How a follower waits for its slot: [`SPINS`] polls (well under a
+/// microsecond), then `yield_now`s for up to [`YIELD_FOR`], then it parks. A
+/// group takes from a few microseconds to a few tens, so most waits end before
+/// the park and never pay a sleep/wake round trip; measured, a spin-then-park
+/// wait parked more than half of all followers and cost a third of 8-writer
+/// throughput. Yielding rather than spinning longer keeps a waiter from
+/// taking the core the leader needs.
 const SPINS: u32 = 64;
-const YIELD_FOR: std::time::Duration = std::time::Duration::from_micros(200);
+const YIELD_FOR: Duration = Duration::from_micros(200);
+
+/// A value on a cache line of its own: the counters every committer touches
+/// must not share a line with what the leader polls.
+#[repr(align(128))]
+struct Padded<T>(T);
+
+/// How a commit reaches `commit_mu`; holds its place among the committers
+/// inside until dropped.
+pub(crate) struct Entry<'q> {
+    active: &'q AtomicUsize,
+    /// Queue the commit; `false` means take `commit_mu` directly.
+    pub(crate) grouped: bool,
+}
+
+impl Drop for Entry<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+enum SlotState<J> {
+    Waiting,
+    Done(J),
+    /// This waiter is the leader now; its job is still in the queue.
+    Lead,
+    /// The leader panicked while holding this job.
+    Abandoned,
+}
 
 const WAITING: u8 = 0;
 const READY: u8 = 1;
 
-enum SlotState<J> {
-    Waiting,
-    /// The job, run.
-    Done(J),
-    /// This waiter is the leader now; its job is still in the queue.
-    Lead,
-    /// The leader panicked while running this job.
-    Abandoned,
-}
-
 /// Where one committer waits for its job.
 struct Slot<J> {
-    /// `READY` once `state` is no longer `Waiting`: what a spinning waiter
-    /// polls, so it touches no lock until there is something to take.
+    /// `READY` once `state` is no longer `Waiting`: what a waiter polls, so it
+    /// touches no lock until there is something to take.
     flag: AtomicU8,
     state: Mutex<SlotState<J>>,
     cond: Condvar,
@@ -112,15 +135,15 @@ impl<J> Slot<J> {
     }
 
     fn wait(&self) -> SlotState<J> {
-        let ready = || self.flag.load(Ordering::Acquire) != WAITING;
-        for _ in 0..SPINS {
-            if ready() {
-                break;
+        let ready = || self.flag.load(Ordering::Acquire) == READY;
+        'wait: {
+            for _ in 0..SPINS {
+                if ready() {
+                    break 'wait;
+                }
+                std::hint::spin_loop();
             }
-            std::hint::spin_loop();
-        }
-        if !ready() {
-            let since = std::time::Instant::now();
+            let since = Instant::now();
             let mut yields = 0u32;
             while !ready() {
                 std::thread::yield_now();
@@ -139,31 +162,35 @@ impl<J> Slot<J> {
     }
 }
 
-struct Inner<J> {
-    /// Queued jobs with their weights (see [`MAX_GROUP_BYTES`]), oldest first.
-    pending: Vec<(J, Arc<Slot<J>>, usize)>,
-    /// Some thread is leading (or has been told to).
-    leading: bool,
+struct Pending<J> {
+    job: J,
+    slot: Arc<Slot<J>>,
+    weight: usize,
 }
 
 /// The commit queue. `J` is a commit job; see the module docs.
 pub(crate) struct CommitQueue<J> {
-    inner: Mutex<Inner<J>>,
+    pending: Mutex<Vec<Pending<J>>>,
+    /// `pending.len()`, written under its mutex, read without it.
+    pending_len: Padded<AtomicUsize>,
+    leading: Padded<AtomicBool>,
+    /// Committers between [`enter`](Self::enter) and the end of their commit.
+    active: Padded<AtomicUsize>,
 }
 
 impl<J> Default for CommitQueue<J> {
     fn default() -> Self {
         CommitQueue {
-            inner: Mutex::new(Inner {
-                pending: Vec::new(),
-                leading: false,
-            }),
+            pending: Mutex::new(Vec::new()),
+            pending_len: Padded(AtomicUsize::new(0)),
+            leading: Padded(AtomicBool::new(false)),
+            active: Padded(AtomicUsize::new(0)),
         }
     }
 }
 
-/// What a leader leaves behind if `run` panics: every undelivered slot of
-/// its group abandoned, and leadership passed on.
+/// What a leader leaves behind if its runner panics: every slot of its group
+/// abandoned, and leadership passed on.
 struct LeaderGuard<'q, J> {
     queue: &'q CommitQueue<J>,
     slots: Vec<Arc<Slot<J>>>,
@@ -178,64 +205,24 @@ impl<J> Drop for LeaderGuard<'_, J> {
         for slot in &self.slots {
             slot.deliver(SlotState::Abandoned);
         }
-        self.queue.pass_leadership();
-    }
-}
-
-/// Leadership taken by [`CommitQueue::try_lead`].
-pub(crate) struct LeadToken<'q, J> {
-    queue: &'q CommitQueue<J>,
-    finished: bool,
-}
-
-impl<J> LeadToken<'_, J> {
-    /// The caller's own commit is done: lead whoever queued behind it, or
-    /// release leadership if nobody did.
-    pub(crate) fn finish(mut self, run: &mut dyn FnMut(&mut [J])) {
-        self.finished = true;
-        let waiting = {
-            let mut q = self.queue.inner.lock();
-            q.leading = !q.pending.is_empty();
-            q.leading
-        };
-        if waiting {
-            self.queue.lead(run);
-        }
-    }
-}
-
-impl<J> Drop for LeadToken<'_, J> {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.queue.pass_leadership();
-        }
+        self.queue.pass_leadership_or_release();
     }
 }
 
 impl<J> CommitQueue<J> {
-    /// Take leadership if nobody holds it — and then nobody is queued either
-    /// (a non-empty queue always has a leader) — so the caller can run its
-    /// own commit **in place**, with no job to move, no slot to fill and
-    /// nobody to wake. The caller finishes with [`LeadToken::finish`], which
-    /// leads whoever queued meanwhile; dropping the token unfinished (a panic)
-    /// passes leadership on.
-    pub(crate) fn try_lead(&self) -> Option<LeadToken<'_, J>> {
-        let mut q = self.inner.lock();
-        if q.leading {
-            return None;
+    /// Decide how the next commit reaches `commit_mu`; see the module docs.
+    pub(crate) fn enter(&self) -> Entry<'_> {
+        let others = self.active.0.fetch_add(1, Ordering::Relaxed);
+        Entry {
+            active: &self.active.0,
+            grouped: others >= GROUP_AT || self.leading.0.load(Ordering::Relaxed),
         }
-        debug_assert!(q.pending.is_empty());
-        q.leading = true;
-        Some(LeadToken {
-            queue: self,
-            finished: false,
-        })
     }
 
-    /// Commit `job` through the queue and return it run, or `None` if the
-    /// leader running it panicked (the job is gone then).
+    /// Queue `job` and return it run, or `None` if the leader running it
+    /// panicked (the job is gone then).
     ///
-    /// `run` is what a leader does with a group: it receives every job of the
+    /// `run` is what a leader does with a group: it gets every job of the
     /// group in arrival order and must leave each one finished in place. It
     /// runs on whichever thread leads, which is why `J: Send`.
     pub(crate) fn submit(
@@ -247,25 +234,19 @@ impl<J> CommitQueue<J> {
     where
         J: Send,
     {
-        let mut q = self.inner.lock();
-        if !q.leading {
-            // Leadership came free since the caller last looked.
-            debug_assert!(q.pending.is_empty());
-            q.leading = true;
-            drop(q);
-            let token = LeadToken {
-                queue: self,
-                finished: false,
-            };
-            let mut jobs = [job];
-            run(&mut jobs);
-            token.finish(run);
-            let [job] = jobs;
-            return Some(job);
-        }
         let slot = Arc::new(Slot::new());
-        q.pending.push((job, slot.clone(), weight));
-        drop(q);
+        {
+            let mut p = self.pending.lock();
+            p.push(Pending {
+                job,
+                slot: slot.clone(),
+                weight,
+            });
+            self.pending_len.0.store(p.len(), Ordering::SeqCst);
+        }
+        if self.try_take_lead() {
+            self.lead(run);
+        }
         loop {
             match slot.wait() {
                 SlotState::Done(job) => return Some(job),
@@ -276,64 +257,99 @@ impl<J> CommitQueue<J> {
         }
     }
 
-    /// Run groups until the queue is empty or a leadership bound is reached. Called
-    /// with `leading` set and the queue non-empty: by a leader whose own job
-    /// ran alone and found arrivals behind it, or by a promoted waiter, whose
-    /// own job is the queue's head.
-    fn lead(&self, run: &mut dyn FnMut(&mut [J])) {
-        let started = std::time::Instant::now();
-        for _ in 0..MAX_ROUNDS {
-            let batch: Vec<(J, Arc<Slot<J>>)> = {
-                let mut q = self.inner.lock();
-                let (mut bytes, mut take) = (0usize, 0usize);
-                for (_, _, weight) in &q.pending {
-                    if take > 0 && bytes.saturating_add(*weight) > MAX_GROUP_BYTES {
-                        break;
-                    }
-                    bytes = bytes.saturating_add(*weight);
-                    take += 1;
-                }
-                q.pending
-                    .drain(..take)
-                    .map(|(job, slot, _)| (job, slot))
-                    .collect()
-            };
-            debug_assert!(!batch.is_empty(), "a leader is called with work queued");
-            let (mut jobs, slots): (Vec<J>, Vec<Arc<Slot<J>>>) = batch.into_iter().unzip();
-            let mut guard = LeaderGuard {
-                queue: self,
-                slots,
-                armed: true,
-            };
-            run(&mut jobs);
-            guard.armed = false;
-            for (job, slot) in jobs.into_iter().zip(&guard.slots) {
-                slot.deliver(SlotState::Done(job));
-            }
-            let mut q = self.inner.lock();
-            if q.pending.is_empty() {
-                q.leading = false;
-                return;
-            }
-            drop(q);
-            if started.elapsed() >= MAX_LEAD {
-                break;
-            }
-        }
-        self.pass_leadership();
+    fn try_take_lead(&self) -> bool {
+        self.leading
+            .0
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
-    /// Make the oldest waiter the leader, or clear leadership if nobody
-    /// waits.
-    fn pass_leadership(&self) {
-        let mut q = self.inner.lock();
-        match q.pending.first() {
-            Some((_, head, _)) => {
-                let head = head.clone();
-                drop(q);
-                head.deliver(SlotState::Lead);
+    /// Lead until the queue is empty or a leadership bound is reached.
+    fn lead(&self, run: &mut dyn FnMut(&mut [J])) {
+        loop {
+            let started = Instant::now();
+            let mut rounds = 0;
+            loop {
+                let (mut jobs, slots) = self.take_batch();
+                if jobs.is_empty() {
+                    break;
+                }
+                let mut guard = LeaderGuard {
+                    queue: self,
+                    slots,
+                    armed: true,
+                };
+                run(&mut jobs);
+                guard.armed = false;
+                for (job, slot) in jobs.into_iter().zip(&guard.slots) {
+                    slot.deliver(SlotState::Done(job));
+                }
+                rounds += 1;
+                if self.pending_len.0.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                if rounds >= MAX_ROUNDS || started.elapsed() >= MAX_LEAD {
+                    if self.promote_head() {
+                        return;
+                    }
+                    break;
+                }
             }
-            None => q.leading = false,
+            // Release, then recheck: a job pushed after the leader's last
+            // look either sees the flag clear and leads itself, or is seen
+            // here.
+            self.leading.0.store(false, Ordering::SeqCst);
+            if self.pending_len.0.load(Ordering::SeqCst) == 0 || !self.try_take_lead() {
+                return;
+            }
+        }
+    }
+
+    /// The oldest jobs, up to [`MAX_GROUP_BYTES`] of payload (at least one),
+    /// with their slots.
+    fn take_batch(&self) -> (Vec<J>, Vec<Arc<Slot<J>>>) {
+        let mut p = self.pending.lock();
+        let (mut bytes, mut take) = (0usize, 0usize);
+        for pending in p.iter() {
+            if take > 0 && bytes.saturating_add(pending.weight) > MAX_GROUP_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(pending.weight);
+            take += 1;
+        }
+        let mut jobs = Vec::with_capacity(take);
+        let mut slots = Vec::with_capacity(take);
+        for pending in p.drain(..take) {
+            jobs.push(pending.job);
+            slots.push(pending.slot);
+        }
+        self.pending_len.0.store(p.len(), Ordering::SeqCst);
+        (jobs, slots)
+    }
+
+    /// Make the oldest waiter the leader (leadership stays taken); `false` if
+    /// nobody waits.
+    fn promote_head(&self) -> bool {
+        let head = self.pending.lock().first().map(|p| p.slot.clone());
+        match head {
+            Some(head) => {
+                head.deliver(SlotState::Lead);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn pass_leadership_or_release(&self) {
+        if self.promote_head() {
+            return;
+        }
+        self.leading.0.store(false, Ordering::SeqCst);
+        if self.pending_len.0.load(Ordering::SeqCst) != 0
+            && self.try_take_lead()
+            && !self.promote_head()
+        {
+            self.leading.0.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -341,21 +357,18 @@ impl<J> CommitQueue<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
-    /// Every job comes back run exactly once, to its own submitter, and the
-    /// groups are real: with many threads some group holds more than one job.
+    /// Every job comes back run exactly once, to its own submitter, and
+    /// leadership ends released.
     #[test]
     fn every_job_returns_to_its_owner_once() {
         let queue = Arc::new(CommitQueue::<(usize, usize, bool)>::default());
-        let largest = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (0..8)
             .map(|t| {
-                let (queue, largest) = (queue.clone(), largest.clone());
+                let queue = queue.clone();
                 std::thread::spawn(move || {
                     for i in 0..2000 {
                         let mut run = |jobs: &mut [(usize, usize, bool)]| {
-                            largest.fetch_max(jobs.len(), Ordering::Relaxed);
                             for job in jobs.iter_mut() {
                                 assert!(!job.2, "a job is run once");
                                 job.2 = true;
@@ -370,12 +383,12 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        assert!(!queue.inner.lock().leading, "leadership is released");
-        assert!(largest.load(Ordering::Relaxed) >= 1);
+        assert!(!queue.leading.0.load(Ordering::SeqCst), "leadership is released");
+        assert_eq!(queue.pending_len.0.load(Ordering::SeqCst), 0);
     }
 
-    /// A leader that panics abandons its group's jobs and does not wedge the
-    /// queue: later submitters still get theirs back.
+    /// A leader that panics abandons its group and does not wedge the queue:
+    /// later submitters still get theirs back.
     #[test]
     fn a_panicking_leader_does_not_wedge_the_queue() {
         let queue = CommitQueue::<u32>::default();
@@ -386,7 +399,35 @@ mod tests {
         assert!(result.is_err(), "the leader's own call unwinds");
         let mut ok = |jobs: &mut [u32]| jobs.iter_mut().for_each(|j| *j += 1);
         assert_eq!(queue.submit(7, 1, &mut ok), Some(8));
-        assert!(!queue.inner.lock().leading);
+        assert!(!queue.leading.0.load(Ordering::SeqCst));
+    }
+
+    /// One or two committers inside take the lock themselves; a third queues.
+    #[test]
+    fn entry_queues_from_the_third_committer() {
+        let queue = CommitQueue::<u32>::default();
+        let first = queue.enter();
+        let second = queue.enter();
+        let third = queue.enter();
+        assert!(!first.grouped && !second.grouped && third.grouped);
+        drop((first, second, third));
+        assert!(!queue.enter().grouped);
+    }
+
+    /// A group takes at most `MAX_GROUP_BYTES` of payload, but always one job.
+    #[test]
+    fn a_group_is_bounded_by_payload() {
+        let queue = CommitQueue::<u32>::default();
+        for weight in [MAX_GROUP_BYTES, 1, 1, MAX_GROUP_BYTES / 2, MAX_GROUP_BYTES] {
+            queue.pending.lock().push(Pending {
+                job: 0,
+                slot: Arc::new(Slot::new()),
+                weight,
+            });
+        }
+        assert_eq!(queue.take_batch().0.len(), 1, "a full-size job alone");
+        assert_eq!(queue.take_batch().0.len(), 3, "small jobs together");
+        assert_eq!(queue.take_batch().0.len(), 1, "a full-size job alone again");
+        assert!(queue.take_batch().0.is_empty());
     }
 }
-
