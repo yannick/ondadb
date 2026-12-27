@@ -106,6 +106,15 @@ db.detach_part(&cf, "metrics")?; // now it is a part
   one of two racing duplicate adds wins).
 - The new rule is persisted immediately (manifest rewrite) and survives
   reopen; a compaction already in flight finishes on the rules it snapshotted.
+- A partition name is **one path component** (0.24, yoloDB spec § P.2): 1 to
+  255 bytes of UTF-8, no `/`, `\` or NUL, and neither `.` nor `..` — it
+  becomes the directory `detached/<partition>`. A rule with any other name is
+  refused with `InvalidArgs` when it is created or added (a rule named `../x`
+  once detached outside the family directory), as is any other name passed to
+  a part operation. A name a **derived** scheme returns is checked the same
+  way, and a bad one fails the compaction that would have stamped it. A rule
+  created before 0.24 keeps working for compaction, and can be removed; its
+  parts can no longer be named by a part operation.
 - `DB::remove_partition_rule(&cf, b"metrics/")` is the symmetric inverse:
   future bottom compactions stop cutting on the boundary, but already-stamped
   parts keep their names (and stay detachable) until a later compaction merges
@@ -116,8 +125,8 @@ db.detach_part(&cf, "metrics")?; // now it is a part
 ```rust
 use ondadb::DetachedPart;
 
-// DETACH: drop the part from the catalog (one atomic manifest record) and
-// move its file pairs to <cf-dir>/detached/img.
+// DETACH: link the part's file pairs into <cf-dir>/detached/img, then drop
+// it from the catalog in one atomic manifest record.
 let d: DetachedPart = db.detach_part(&cf, "img")?;
 println!(
     "partition {} → {} ({} tables, files: {:?})",
@@ -156,6 +165,46 @@ several. That includes re-attaching a part into the database it was detached
 from: raise the floor past the part's sequences first
 (`DB::set_discard_seq`).
 
+**Detach links, then commits** (0.24, yoloDB spec § P.6). The directory holds
+an empty `.detach-incomplete` marker while the files are linked (each a hard
+link, or an exclusively created and fsynced copy, then the directory
+fsynced); the marker goes, durably, and only then does the one catalog edit
+remove the part. The originals are retired afterwards through the deletion
+path. Before 0.24 the edit came first and the links after: a crash between
+them left the files under ids the catalog no longer named, and the next open's
+orphan sweep deleted the whole part. Now:
+
+| Crash after | Catalog | `detached/<p>` | Next open | Retry of the detach | `attach_part` of the directory |
+|---|---|---|---|---|---|
+| collecting the part | listed | absent | clean | proceeds | — |
+| `mkdir`, before the marker | listed | empty | clean | proceeds | refused (no tables) |
+| the marker or any link | listed | marker present, partial | clean (`detached/` is never swept) | clears the directory, proceeds | refused (`InvalidArgs`: marker) |
+| removing the marker | listed | complete, no marker | clean | refused (`Exists`): a **stalled** detach — remove the directory to retry | would hold every entry twice; don't |
+| the catalog edit | removed | complete | sweeps the originals (the links keep the bytes) | `NotFound` (nothing left to detach) | proceeds |
+
+A detach directory that already holds a part — a completed detach, possibly
+the only copy of its data — is never overwritten: a second detach of the same
+partition is refused with `Exists` until the directory is removed (attaching
+does not remove it). The detach's edit also records the part's sequences in
+the catalog, so a crash right after it cannot reopen the database below them.
+
+Detach refuses a part with a table on **any** named tier (not only a shared
+one): it is hard links inside the family directory. Move the part back with
+`move_part_to_default_tier` first.
+
+Attach rules (0.24, yoloDB spec § P.7): a directory holding
+`.detach-incomplete` is refused; only entries named `<id>.klog` (decimal, no
+leading zero) are tables, each with its `<id>.vlog` beside it, and a directory
+with none is refused; before anything is copied, a table of wavesdb's native
+body profile is refused (`UnsupportedFormat`), and so is a table using a
+format capability the target has not enabled (`InvalidArgs`; enable it with
+`enable_format_capabilities` first). A table placed at the bottom is stamped
+with its partition only when it lies **wholly** inside one under the target's
+scheme — both ends in it and no boundary between them; otherwise it is
+installed unstamped. With `CAP_PERIODIC_AGE`, an attached table's periodic
+age starts at the attach (decision D-P3), so periodic compaction revisits it
+like any table this database wrote; before 0.24 it was never eligible.
+
 **Detach is not snapshot-consistent** (deliberately, like ClickHouse's
 `DETACH`): the part vanishes for every *new* read regardless of its snapshot
 sequence. Iterators opened *before* the detach are unaffected — they pin the
@@ -175,10 +224,22 @@ assert_eq!(fcf.name(), "default"); // only the log part's data is inside
 `freeze_part` doubles as a non-destructive probe: it returns
 `OndaError::NotFound` when no bottom part carries that partition name.
 
-Limitation: detach and freeze use local filesystem moves/links and therefore
-operate on parts resident on the **default tier**. Classic attach reads a local
-detached directory and writes durable copies through the default-tier storage
-backend. A part already moved to a remote tier cannot be detached or frozen.
+A freeze writes in the order of yoloDB spec § P.9 (0.24): an empty
+`.freeze-incomplete` marker, made durable; every file (linked, or copied
+through its tier's backend where it cannot be); the one-family `MANIFEST`
+(no tier or object sections, no nonce, no edit log, the source's capability
+word); then the marker comes up. `DB::open` refuses a directory holding the
+marker (`InvalidArgs`), read-only or not: without it, a freeze that crashed or
+failed part-way has no `MANIFEST` and would open as an **empty** database,
+whose new tables would take ids over the leftover links into the source's live
+files. Retrying the freeze into the same directory completes it; a directory
+that already holds a `MANIFEST` is refused with `Exists`.
+
+Limitation: detach uses local filesystem links and therefore operates on parts
+resident on the **default tier**. Freeze copies a part on a non-shared tier
+through that tier's backend. Classic attach reads a local detached directory
+and writes durable copies through the default-tier storage backend. A part on
+a shared tier cannot be detached or frozen.
 
 ## Describing a part: `export_part`
 
@@ -212,6 +273,26 @@ anywhere else. A consumer coordinating parts across machines (replicating them,
 placing them in a shared object store, checking whether a peer already holds
 one) needs an identity that survives leaving the database, and otherwise has to
 maintain that mapping itself, outside the engine that owns the facts.
+
+**The digest is the yoloDB part digest** (0.24, spec § P.4), the same in
+ondaDB and wavesdb for the same bytes:
+
+```text
+content = SHA-256(klog bytes ‖ the table's .vlog bytes, when it has one)
+digest  = SHA-256("yolodb/part/v1" ‖ u64be(table count) ‖ for each table:
+            content ‖ u64be(max_seq) ‖ u64be(num_entries) ‖ u64be(klog bytes)
+            ‖ u64be(vlog bytes) ‖ u64be(len) ‖ min_key ‖ u64be(len) ‖ max_key)
+```
+
+Every field is read from the table's bytes — the sizes are the files', the
+footer gives `max_seq` and `num_entries`, the index the first and last point
+keys — and the tables are ordered by `min_key` as unsigned bytes, then by
+`content` (never by the comparator, never by the local id). **The value
+changed in 0.24**: 0.23 and earlier hashed the preamble `ondadb/part/v1`, took
+the sizes and keys from the catalog, and broke `min_key` ties by id. A digest
+recorded by an older release does not match a 0.24 export of the same bytes.
+There is still no serialized part descriptor (decision D-P2): the caller
+carries the `PartManifest`.
 
 **The digest is a physical identity, not a logical one.** It is independent of
 file ids, paths, tier, and database instance: two databases that performed the
@@ -636,7 +717,10 @@ What `shared()` changes, precisely:
   local ids that resolve to the shared objects. Footers/indexes/blooms are
   CRC-verified through the tier's backend (bounded reads); the target adopts
   the part's sequence lineage (fresh databases can mount anything). The block
-  cache stays collision-free: it keys on the per-process local id.
+  cache stays collision-free: it keys on the per-process local id. The
+  claims checked against each object include its klog size (0.24), and an
+  object already mounted on that tier — by any family — is refused with
+  `Exists`. A mount carries no periodic age: it is never compacted here.
 - **Shared tiers are delete-free.** The mover will not move a part OFF a
   shared tier, detach/freeze refuse shared publications, the startup orphan
   sweep skips shared roots, and compaction's obsolete-input deletion never
@@ -730,9 +814,32 @@ any `Storage` — an `S3Storage`, or a `LocalStorage` rooted anywhere:
   object already in place is accepted only if its size and SHA-256 match
   (so a retry is idempotent); otherwise the call fails with
   `OndaError::Exists`. Not combinable with `parent`.
-- `restore_from_object_store(store, prefix, dir)` downloads the MANIFEST
-  first but writes it into `dir` **last**, after every table is durable and
-  size-checked against it.
+- **The MANIFEST object** (0.24, yoloDB spec § Q.2–Q.3) is an ordinary
+  epoch-1 `MANIFEST` with no tier or object section on any table, an edit-log
+  cursor of exactly generation 1, applied 0, next edit 1, and **no instance
+  nonce**. No other key belongs to a checkpoint (no `MANIFEST-EDITS`, WAL,
+  `LOCK` or receipts object), and a reader ignores keys the MANIFEST does not
+  name.
+- **No copy carries its source's instance nonce** (0.24) — object-store
+  checkpoints, local checkpoints and backups alike. Through 0.23 they did: a
+  restored copy that declared the same shared tier published under the same
+  `cf-<name>/<nonce>-<id>` stems as its source, with ids counting up from the
+  same point, and the two overwrote each other's objects. A database opened
+  from a copy mints its own nonce when it declares a shared tier, and a
+  restore clears a nonce an older checkpoint still carries.
+- **Prepared transactions** undecided at the cut are not in a checkpoint (their
+  frames live in WAL generations a copy does not take). By default the
+  checkpoint proceeds and reports their ids in
+  `ObjectCheckpoint::omitted_prepares`, so a coordinator can re-drive them
+  against a restored copy (decision D-Q1);
+  `ObjectCheckpointOptions::refuse_undecided_prepares` refuses with `Busy`
+  instead. Local copies have the same choice through `DB::checkpoint_with` /
+  `DB::backup_with` and `CheckpointOptions`, which return a
+  `CheckpointReport`.
+- `restore_from_object_store(store, prefix, dir)` refuses a `dir` that already
+  holds a `MANIFEST`, downloads the MANIFEST first but writes it into `dir`
+  **last**, after every table is durable (temp file, fsync, rename, directory
+  fsync) and size-checked against it.
 - `open_remote_checkpoint(store, prefix, opts)` (requires
   `opts.read_only`) downloads only the MANIFEST into `opts.path`, places
   every table on a shared tier named `__ondadb_remote_checkpoint__` rooted

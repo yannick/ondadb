@@ -1021,7 +1021,11 @@ floor, and an edit log using all three masks.
 ### Per-table fields
 
 `partition` is set for bottom-level files compaction cut on a partition
-boundary; `tier` names the storage tier holding a part (`None` = the database
+boundary, and for a table `attach_part` places at the bottom wholly inside one
+partition (both ends in it and no boundary between them); its value is a
+partition name — 1 to 255 bytes of UTF-8 without `/`, `\` or NUL, neither `.`
+nor `..` — which the engine checks when a rule is added and when a derived
+scheme returns it (0.24; a stamp from before 0.24 is read as it is); `tier` names the storage tier holding a part (`None` = the database
 directory); `object` is the tier-root-relative stem of a table on a **shared**
 tier (`cf-{cf}/{instance:016x}-{id}`, or adopted verbatim by
 `attach_part_by_ref`); `max_entry_time` is the approximate wall-clock age the
@@ -1038,7 +1042,8 @@ is persisted only under `CAP_PERIODIC_AGE`; unknown (`None`) is never eligible.
 | `ColumnFamily::finish_writer_to_handle` (flush + ingest) | the injectable clock's reading |
 | every output of one compaction (`CompactionOutputBuilder`) | one reading taken at job freeze, shared by all outputs |
 | `parts.rs::relocate_part` (tier move/copy) | unchanged — the meta is cloned, the stamp rides along |
-| `DB::attach_part` / `attach_part_by_ref` | left `None`, and therefore never eligible |
+| `DB::attach_part` | the injectable clock's reading at the attach (0.24, decision D-P3): the copy is data this database now owns. Before 0.24 it was left `None`, and so never eligible |
+| `DB::attach_part_by_ref` | left `None`: a mount is never compacted here |
 | the `CAP_PERIODIC_AGE` enable transition | `None` → the enable time, for local non-mounted tables, **in the same manifest write** that persists the capability |
 | the install of a flush, ingestion or compaction output built before the enable (`DbInner::stamp_for_install`) | `None` → the injectable clock's reading at the install, decided under `manifest_mu` |
 
@@ -1356,6 +1361,98 @@ section: `edit_bytes > max(4 MiB, snapshot_bytes)` or `edit_count > 4096`.
    (§ Managed-sequence state);
 8. read-only opens replay the log but never compact it and never write to it —
    not even the temp-file sweep.
+
+## Parts and object-store checkpoints (yoloDB 0.24, rows P and Q)
+
+None of these structures has a capability bit, edit op or manifest section of
+its own: their catalog bytes are epoch 1's. What 0.24 fixes are the names,
+the digest and the orders below (yoloDB `spec/proposals/0.24-parts-checkpoints-values.md`
+§ P.4–P.9 and § Q.2–Q.7; the constants are in `docs/format-registry.md`).
+
+### Part digest (`parts.rs::part_digest`)
+
+```
+content = SHA-256( klog bytes ‖ the table's .vlog bytes, if it has one )
+digest  = SHA-256(
+    "yolodb/part/v1"                 14 ASCII bytes, no terminator
+  ‖ u64be(table_count)
+  ‖ per table, in order:
+        content (32) ‖ u64be(max_seq) ‖ u64be(num_entries)
+      ‖ u64be(klog_bytes) ‖ u64be(value_bytes)
+      ‖ u64be(len) ‖ min_key ‖ u64be(len) ‖ max_key )
+```
+
+The one big-endian structure in the format. Every field is read from the
+table's bytes: `max_seq` and `num_entries` from the footer (offsets 40 and
+32), the sizes are what was hashed, and `min_key` / `max_key` are the first
+and last point entry's user keys (empty for a table with none); the catalog is
+a cross-check only (a size mismatch is `Corruption`). Tables are ordered by
+`min_key` as unsigned bytes, then by `content`. Id, path, tier, object, family
+and partition name are not in it. Check values: no tables
+`4ec8b4316601ed284adee3359d3d1300d46d6290c2e3293ecea96e569ad89fc5`; one table
+with `content = 11×32`, `max_seq 7`, `num_entries 2`, `klog_bytes 100`,
+`value_bytes 0`, `min_key "a"`, `max_key "b"`
+`19620fbb8ff944bdc7fa3d478315ead8fbb408d0ee219a94539b736a7fe9d9e8`
+(`parts::digest_tests`). ondaDB 0.23 and earlier hashed `ondadb/part/v1`
+over catalog fields with an id tie-break, so every digest changed. The digest
+is never stored; there is no serialized part descriptor (decision D-P2).
+
+### Detached part directory
+
+```
+<db>/cf-<name>/detached/<partition>/
+    .detach-incomplete     empty; present only while a detach is linking
+    <id>.klog              one per table, named by its id in the detaching database
+    <id>.vlog              beside its klog, when the table has one
+```
+
+No catalog, digest or descriptor file. A detach creates the directory and the
+marker (both fsynced, and the parents), links each file in ascending id (a hard
+link, or an exclusively created, fsynced copy), fsyncs the directory, removes
+the marker and fsyncs again, and only then appends the one `RemoveTables`
+record (with a `SetGlobalSeq` when the part's sequences are above what the
+catalog holds); the originals are retired through the deletion path after it.
+A directory with the marker is debris (cleared by the next detach, refused by
+attach); an empty one counts as absent; any other existing one is refused with
+`Exists`. No open, sweep, checkpoint or backup walks into `detached/`. Attach
+takes exactly the entries named `<id>.klog` (decimal, no leading zero).
+
+### Frozen part
+
+A database directory laid out as a checkpoint, written in this order: an empty
+`.freeze-incomplete` (fsynced, and the directory), every file, the one-family
+`MANIFEST` (temp file, fsync, rename, directory fsync) — no tier or object
+section, no nonce, no `DB_EDIT_LOG`, the source's capability word — then the
+marker is removed and the directory fsynced. `DB::open` refuses a directory
+holding `.freeze-incomplete` (`InvalidArgs`) before reading anything else in
+it: without the marker a crashed freeze has no `MANIFEST`, and a missing
+`MANIFEST` is an empty database.
+
+### Object-store checkpoint (`checkpoint.rs`)
+
+```
+<prefix>/MANIFEST                  the commit marker, uploaded last
+<prefix>/cf-<name>/<id>.klog       every table the MANIFEST names
+<prefix>/cf-<name>/<id>.vlog       every table whose vlog_size > 0
+```
+
+`<prefix>` has its trailing `/` trimmed. No other key belongs to a checkpoint
+(no `MANIFEST-EDITS`, WAL, `LOCK` or receipts object); a reader ignores keys
+the `MANIFEST` does not name, and a prefix without one holds no checkpoint
+(`NotFound`). The `MANIFEST` object is a whole epoch-1 `MANIFEST` with no sst
+`0x02` / `0x04` section, `DB_EDIT_LOG` exactly `(1, 0, 1)`, **no
+`DB_INSTANCE_NONCE`**, the source's durable capability word at the cut and
+`global_seq` at least every table's highest sequence and at most the cut.
+`DB_WAL_FLOOR` is carried. A restore refuses a directory holding a
+`MANIFEST`, downloads every object durably and checks its length against the
+catalog (`Corruption` otherwise), and writes `MANIFEST` last.
+
+No copy carries the source's nonce: local checkpoints and backups are
+written the same way, and a frozen part never did. A restored copy that kept
+it would publish to a shared tier under its source's object stems.
+Undecided prepared transactions are not in any copy; the copy reports their
+ids (`CheckpointReport::omitted_prepares`, `ObjectCheckpoint::omitted_prepares`)
+or, on request, refuses (decision D-Q1).
 
 ## Upgrading a 0.9 directory (`upgrade.rs`, plan C §1.3)
 

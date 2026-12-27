@@ -1,5 +1,99 @@
 # Changelog
 
+## Unreleased
+
+yoloDB 0.24 rows P (parts) and Q (object-store checkpoints), ondaDB side
+(yolodb-format `spec/proposals/0.24-parts-checkpoints-values.md`, decisions
+D-P1–D-P4 and D-Q1).
+
+### Fixed
+
+- **Data loss: a crash during `detach_part` could delete the whole part.**
+  Detach committed first — one `RemoveTables` edit — and linked the files into
+  `detached/<partition>` afterwards, without fsyncing the links or the
+  directory. A crash between the two left the part's files under ids the
+  catalog no longer named, and the next read-write open's orphan sweep
+  deleted them: the part was gone from both the catalog and `detached/`.
+  Detach now **links, then commits** (spec § P.6): the directory carries an
+  empty `.detach-incomplete` marker while each file gets its second name (a
+  hard link, or an exclusively created and fsynced copy), the directory is
+  fsynced, the marker is removed and fsynced, and only then does the edit
+  remove the part. A marked directory is debris that the next detach clears
+  and `attach_part` refuses; an empty one counts as absent; a complete one is
+  never overwritten (`Exists`). Deletions are paused for the whole detach. The
+  edit also carries a `SetGlobalSeq` when the part's sequences are above what
+  the catalog holds: with the edit log on, a crash right after the detach
+  otherwise recovered a sequence below the part's, handed those sequences out
+  again, and refused the part's re-attach as foreign lineage. Every row of the
+  crash matrix is a test that kills a child process at that boundary
+  (`tests/detach_crash.rs`, both catalog modes; hook:
+  `DB::detach_part_observed` / `DetachPhaseObserver`).
+- **A partition name is one path component** (spec § P.2): 1–255 bytes, no
+  `/`, `\` or NUL, not `.` or `..`. A rule named `../x` used to detach outside
+  the family directory. Rules are checked when created or added
+  (`InvalidArgs`), names a derived scheme returns fail the compaction that
+  would stamp them, and every part operation checks its argument. Rules from
+  before this release keep working for compaction and can be removed; the
+  part mover skips their parts. New: `config::validate_partition_name`.
+- **A crashed or failed `freeze_part` no longer opens as an empty database.**
+  The freeze writes `.freeze-incomplete` first and removes it after the
+  `MANIFEST`; `DB::open` refuses a directory holding it (`InvalidArgs`),
+  read-only or not. A retry into the same directory completes it; a
+  directory that already holds a `MANIFEST` is refused (`Exists`). A part on
+  a non-shared tier is now frozen by copying through its tier's backend
+  instead of failing to hard-link.
+- **Checkpoints and backups no longer copy the instance nonce** (spec § Q.3).
+  A restored copy that declared the same shared tier published under its
+  source's `cf-<name>/<nonce>-<id>` stems, with ids counting up from the same
+  point, and the two overwrote each other's objects. Local checkpoints,
+  backups and object-store checkpoints all drop it; the copy mints its own
+  when it declares a shared tier, and `restore_from_object_store` clears one
+  an older checkpoint still carries.
+- **`attach_part` stamps a table only when it lies wholly inside one
+  partition** — both ends in it and no boundary between them (spec § P.7).
+  It stamped by `min_key` alone, mis-stamping a table a boundary falls inside.
+
+### Changed
+
+- **The part digest changed (decision D-P1).** `export_part` now computes the
+  yoloDB part digest (spec § P.4), the same in ondaDB and wavesdb for the
+  same bytes: preamble `yolodb/part/v1` (was `ondadb/part/v1`), every field
+  read from the table's bytes (sizes as hashed, `max_seq` and `num_entries`
+  from the footer, keys from the index; the catalog is only a cross-check, a
+  size mismatch is `Corruption`), tables ordered by `min_key` as bytes then by
+  `content` (was: then by id). **Every digest differs from 0.23's**; a
+  consumer that recorded digests must re-export. `PartTable`'s fields are the
+  ones hashed. New: `PART_DIGEST_PREAMBLE`. Check values pinned in
+  `parts::digest_tests`. No serialized part descriptor (D-P2).
+- **Attach rules** (spec § P.7): only entries named `<id>.klog` (decimal, no
+  leading zero) are tables — a stray `x.klog` is ignored; a directory holding
+  `.detach-incomplete` is refused; before anything is copied, a table of
+  wavesdb's native body profile is refused as `UnsupportedFormat`, and a table
+  using a format capability the target has not enabled is refused as
+  `InvalidArgs` (it used to be catalogued under a word that did not declare
+  it; enable the capability first).
+- **`attach_part` stamps `last_compaction_time` with the attach time**
+  (decision D-P3, under `CAP_PERIODIC_AGE`): the copy is data this database
+  owns, and periodic compaction now revisits it. `attach_part_by_ref` still
+  leaves it unset.
+- **`attach_part_by_ref`** also checks the claimed `klog_size`, and refuses an
+  object already mounted on the tier — in any family — or named twice by the
+  part, with `Exists` (spec § P.8).
+- **`detach_part` refuses a part with a table on any named tier**, not only a
+  shared one: it links files in the family directory. Move it back with
+  `move_part_to_default_tier` first.
+- **Undecided prepared transactions at a checkpoint are reported (decision
+  D-Q1).** A copy still proceeds without them (their frames live in WAL
+  generations no copy takes) and now says which: `DB::checkpoint_with` /
+  `DB::backup_with` take `CheckpointOptions` and return a `CheckpointReport`
+  with `omitted_prepares`; `ObjectCheckpoint::omitted_prepares` does the same
+  for object-store checkpoints. `refuse_undecided_prepares` (on both option
+  structs) refuses with `Busy` instead. `ObjectCheckpoint` and
+  `ObjectCheckpointOptions` gained a field each.
+- D-P4 is ondaDB's existing behaviour: a family whose derived partition scheme
+  is not registered opens, and compaction and part operations refuse.
+
+
 ## 0.23.7 — 2026-12-27
 
 ### Fixed
