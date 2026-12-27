@@ -1328,6 +1328,11 @@ fn attached_delta_part_reads_without_the_source_manifest() {
         .unwrap();
     }
     db.flush_memtable(&cf).unwrap();
+    // The tables use extended records and delta blocks; a catalog may only
+    // name a table whose capabilities it declares (0.24 refuses the attach
+    // otherwise). The family option stays off.
+    db.enable_format_capabilities(CAP_EXTENDED_RECORDS | CAP_PREFIX_DELTA)
+        .unwrap();
     db.attach_part(&cf, &staging).unwrap();
     check(&db, &cf, 0..1200);
     assert_eq!(db.get(&cf, b"zzz/000001").unwrap(), b"local");

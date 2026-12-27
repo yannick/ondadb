@@ -4145,7 +4145,7 @@ impl ColumnFamily {
     ) -> Result<ColumnFamilyConfig> {
         let mut candidate = self.effective_config();
         tuning.apply_to(&mut candidate);
-        candidate.validate().map_err(OndaError::InvalidArgs)?;
+        candidate.validate_existing().map_err(OndaError::InvalidArgs)?;
         Ok(candidate)
     }
 
@@ -4197,9 +4197,10 @@ impl ColumnFamily {
         // From the effective config, so the candidate also carries the live
         // tuning: built from `opts`, the edit would revert an earlier
         // `alter_column_family` on disk.
+        crate::config::validate_partition_name(&rule.name).map_err(OndaError::InvalidArgs)?;
         let mut candidate = self.effective_config();
         candidate.partition_rules.push(rule.clone());
-        candidate.validate().map_err(OndaError::InvalidArgs)?;
+        candidate.validate_existing().map_err(OndaError::InvalidArgs)?;
         Ok(candidate)
     }
 

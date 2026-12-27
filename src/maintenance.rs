@@ -29,7 +29,7 @@ fn copy_storage_file(storage: &dyn Storage, src: &str, dst: &Path) -> Result<()>
     sync_parent_dir(dst)
 }
 
-fn place_storage_file(
+pub(crate) fn place_storage_file(
     storage: &dyn Storage,
     src: &str,
     dst: &Path,
@@ -62,6 +62,34 @@ pub(crate) struct SnapshotPlan {
     pub(crate) manifest: crate::manifest::Manifest,
     pub(crate) files: Vec<SnapshotFile>,
     pub(crate) cfs: Vec<Arc<ColumnFamily>>,
+    /// The prepared transactions undecided at the cut, which the copy omits.
+    pub(crate) omitted_prepares: Vec<[u8; 16]>,
+}
+
+/// Options for [`DB::checkpoint_with`] and [`DB::backup_with`].
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointOptions {
+    /// Refuse the copy, with [`OndaError::Busy`], while any prepared
+    /// transaction is undecided, instead of proceeding without it.
+    ///
+    /// A copy holds no prepared state: a prepare's frame lives in a WAL
+    /// generation no copy takes. By default the copy proceeds — an undecided
+    /// prepare is not a commit, and a copy is a prefix of commit order — and
+    /// reports what it left out ([`CheckpointReport::omitted_prepares`]), so
+    /// that a participant with prepares always in flight can still be
+    /// checkpointed (yoloDB 0.24, decision D-Q1). Set this to have the copy
+    /// wait for a quiet moment instead (wavesdb's behaviour).
+    pub refuse_undecided_prepares: bool,
+}
+
+/// What [`DB::checkpoint_with`] and [`DB::backup_with`] produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointReport {
+    /// The ids of the prepared transactions that were undecided at the cut
+    /// and so are not in the copy, sorted. A database opened from the copy
+    /// knows none of them; the coordinator re-drives each against it (a
+    /// commit becomes an ordinary write there, an abort is nothing to do).
+    pub omitted_prepares: Vec<[u8; 16]>,
 }
 
 impl SnapshotPlan {
@@ -354,22 +382,55 @@ impl DB {
     ///
     /// A database that has fail-stopped refuses with
     /// [`OndaError::Poisoned`]: its memtables can no longer be flushed.
+    ///
+    /// Prepared transactions undecided at the cut are not in the copy; use
+    /// [`checkpoint_with`](Self::checkpoint_with) to learn which, or to refuse
+    /// instead. The copy's catalog carries no instance nonce (0.24): a
+    /// database opened from it mints its own before it publishes to a shared
+    /// tier, rather than colliding with its source's objects there.
     pub fn checkpoint(&self, dir: impl AsRef<Path>) -> Result<()> {
-        self.snapshot_to(dir.as_ref(), true)
+        self.snapshot_to(dir.as_ref(), true, &CheckpointOptions::default())
+            .map(|_| ())
+    }
+
+    /// [`checkpoint`](Self::checkpoint) with [`CheckpointOptions`], reporting
+    /// the prepared transactions the copy omits.
+    pub fn checkpoint_with(
+        &self,
+        dir: impl AsRef<Path>,
+        opts: &CheckpointOptions,
+    ) -> Result<CheckpointReport> {
+        self.snapshot_to(dir.as_ref(), true, opts)
     }
 
     /// Like [`checkpoint`](Self::checkpoint) but copies file bytes instead of
     /// hard-linking, producing a standalone backup. The same one instant of
     /// the source: the cut is taken first, the bytes are copied afterwards.
     pub fn backup(&self, dir: impl AsRef<Path>) -> Result<()> {
-        self.snapshot_to(dir.as_ref(), false)
+        self.snapshot_to(dir.as_ref(), false, &CheckpointOptions::default())
+            .map(|_| ())
     }
 
-    fn snapshot_to(&self, dir: &Path, hard_link: bool) -> Result<()> {
+    /// [`backup`](Self::backup) with [`CheckpointOptions`], reporting the
+    /// prepared transactions the copy omits.
+    pub fn backup_with(
+        &self,
+        dir: impl AsRef<Path>,
+        opts: &CheckpointOptions,
+    ) -> Result<CheckpointReport> {
+        self.snapshot_to(dir.as_ref(), false, opts)
+    }
+
+    fn snapshot_to(
+        &self,
+        dir: &Path,
+        hard_link: bool,
+        opts: &CheckpointOptions,
+    ) -> Result<CheckpointReport> {
         // Pause obsolete-file deletion so a concurrent compaction cannot unlink an
         // SSTable that the snapshot's manifest still references. Held until return.
         let _pause = self.inner.pause_deletions();
-        let mut plan = self.plan_snapshot()?;
+        let mut plan = self.plan_snapshot(opts.refuse_undecided_prepares)?;
         #[cfg(debug_assertions)]
         for cf in &plan.cfs {
             crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::SnapshotBeforeCopy);
@@ -388,7 +449,9 @@ impl DB {
         }
         plan.finalize_manifest();
         plan.manifest.save(dir.join("MANIFEST"))?;
-        Ok(())
+        Ok(CheckpointReport {
+            omitted_prepares: plan.omitted_prepares,
+        })
     }
 
     /// Everything a snapshot copies, gathered under the caller's
@@ -418,8 +481,32 @@ impl DB {
     /// each `.klog` / non-empty `.vlog` with the backend and path it is read
     /// from — so a local checkpoint and an object-store checkpoint copy the
     /// exact same set.
-    pub(crate) fn plan_snapshot(&self) -> Result<SnapshotPlan> {
-        let (mut manifest, cfs) = if self.inner.opts.read_only {
+    ///
+    /// The copy's catalog never carries the source's instance nonce (yoloDB
+    /// 0.24, spec § Q.3): a restored copy that kept it would publish to a
+    /// shared tier under the same `<cfdir>/<nonce>-<id>` stems as its source,
+    /// with ids counting up from the same point, and the two would overwrite
+    /// each other's objects — the collision the nonce exists to prevent. An
+    /// open of the copy mints its own when it declares a shared tier.
+    ///
+    /// `refuse_undecided_prepares` turns the omitted-prepare report into a
+    /// refusal ([`OndaError::Busy`]): checked before anything is sealed, and
+    /// again at the cut, where the set is exact.
+    pub(crate) fn plan_snapshot(&self, refuse_undecided_prepares: bool) -> Result<SnapshotPlan> {
+        let refuse = |ids: &[[u8; 16]]| -> Result<()> {
+            if refuse_undecided_prepares && !ids.is_empty() {
+                return Err(OndaError::Busy(format!(
+                    "snapshot refused: {} prepared transaction(s) are undecided and a copy \
+                     cannot carry them (CheckpointOptions::refuse_undecided_prepares); resolve \
+                     them, or list them with DB::list_prepared",
+                    ids.len()
+                )));
+            }
+            Ok(())
+        };
+        let undecided_now = || -> Vec<[u8; 16]> { self.list_prepared().into_iter().map(|p| p.id).collect() };
+        refuse(&undecided_now())?;
+        let (mut manifest, cfs, mut omitted_prepares) = if self.inner.opts.read_only {
             let cfs: Vec<Arc<ColumnFamily>> = self.inner.cfs.read().values().cloned().collect();
             for cf in &cfs {
                 cf.rotate_memtable(true)?;
@@ -438,6 +525,8 @@ impl DB {
             (
                 crate::manifest_edit::recover_catalog(&self.inner.dir)?,
                 cfs,
+                // Nothing decides a prepare on a read-only handle.
+                undecided_now(),
             )
         } else {
             let _lifecycle = self.inner.cf_lifecycle_mu.lock();
@@ -445,10 +534,15 @@ impl DB {
             // declares, so the word may not move until they are in.
             let _capabilities = self.inner.hold_capabilities();
             let cut = self.inner.cut_for_snapshot()?;
+            // Before waiting on the cut's flushes: a refusal costs nothing
+            // but the seals.
+            refuse(&cut.undecided_prepares)?;
             let manifest =
                 self.add_cut_flushes(cut.manifest, &cut.pending, cut.seq, cut.managed_commit)?;
-            (manifest, cut.cfs)
+            (manifest, cut.cfs, cut.undecided_prepares)
         };
+        omitted_prepares.sort_unstable();
+        manifest.instance_nonce = None;
         let mut files = Vec::new();
         for cfm in &mut manifest.cfs {
             let source_cf = cfs
@@ -482,6 +576,7 @@ impl DB {
             manifest,
             files,
             cfs,
+            omitted_prepares,
         })
     }
 

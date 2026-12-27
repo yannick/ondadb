@@ -119,8 +119,50 @@ fn attach_by_ref_mounts_without_copying() {
     assert_eq!(sst_files_under(shared.path()), shared_before);
 }
 
+/// An object stem may be mounted once (0.24, spec § P.8): two catalogued
+/// tables over the same bytes would hold every entry twice. Refused whether
+/// the part names it twice or an earlier mount holds it, and nothing of the
+/// refused part is installed.
 #[test]
-fn attach_by_ref_mutually_overlapping_tables_uses_l0() {
+fn attach_by_ref_refuses_an_object_mounted_twice() {
+    let shared = tempfile::tempdir().unwrap();
+    let d1 = tempfile::tempdir().unwrap();
+    let d2 = tempfile::tempdir().unwrap();
+    let shared_root = shared.path().to_str().unwrap();
+
+    let db1 = open_with_shared(d1.path().to_str().unwrap(), shared_root);
+    let cf1 = db1.create_column_family("default", shared_cfg()).unwrap();
+    fill_and_publish(&db1, &cf1, b"IMG");
+    let part = db1.export_part(&cf1, "img").unwrap();
+    assert_eq!(part.tables.len(), 1, "fixture should publish one table");
+
+    let db2 = open_with_shared(d2.path().to_str().unwrap(), shared_root);
+    let cf2 = db2.create_column_family("default", shared_cfg()).unwrap();
+    let other = db2.create_column_family("other", shared_cfg()).unwrap();
+
+    let mut twice = part.clone();
+    twice.tables.push(part.tables[0].clone());
+    assert!(matches!(
+        db2.attach_part_by_ref(&cf2, &twice, "cas"),
+        Err(OndaError::Exists(_))
+    ));
+    assert!(db2.get(&cf2, b"img/000").is_err(), "nothing was installed");
+
+    db2.attach_part_by_ref(&cf2, &part, "cas").unwrap();
+    assert_eq!(db2.get(&cf2, b"img/000").unwrap(), b"IMG");
+    for cf in [&cf2, &other] {
+        assert!(
+            matches!(db2.attach_part_by_ref(cf, &part, "cas"), Err(OndaError::Exists(_))),
+            "a second mount of the same object, in any family, is refused"
+        );
+    }
+    assert_eq!(cf2.stats().levels.iter().map(|l| l.0).sum::<usize>(), 1);
+}
+
+/// The klog's size is one of the claims a mount checks (0.24, spec § P.8):
+/// the open already measured it.
+#[test]
+fn attach_by_ref_checks_the_claimed_klog_size() {
     let shared = tempfile::tempdir().unwrap();
     let d1 = tempfile::tempdir().unwrap();
     let d2 = tempfile::tempdir().unwrap();
@@ -130,31 +172,16 @@ fn attach_by_ref_mutually_overlapping_tables_uses_l0() {
     let cf1 = db1.create_column_family("default", shared_cfg()).unwrap();
     fill_and_publish(&db1, &cf1, b"IMG");
     let mut part = db1.export_part(&cf1, "img").unwrap();
-    assert_eq!(part.tables.len(), 1, "fixture should publish one table");
-    part.tables.push(part.tables[0].clone());
+    part.tables[0].klog_size += 1;
 
     let db2 = open_with_shared(d2.path().to_str().unwrap(), shared_root);
     let cf2 = db2.create_column_family("default", shared_cfg()).unwrap();
-    for i in 0..8u32 {
-        db2.put(
-            &cf2,
-            format!("log/{i:03}").as_bytes(),
-            b"LOG",
-            Duration::ZERO,
-        )
-        .unwrap();
-    }
-    db2.flush_memtable(&cf2).unwrap();
-    db2.compact(&cf2).unwrap();
-    let before = cf2.stats();
-    let bottom = before.levels.len() - 1;
-    assert_ne!(bottom, 0, "fixture needs a distinct bottom level");
-    db2.attach_part_by_ref(&cf2, &part, "cas").unwrap();
-    let after = cf2.stats();
-
-    assert_eq!(after.levels[bottom].0, before.levels[bottom].0 + 1);
-    assert_eq!(after.levels[0].0, before.levels[0].0 + 1);
-    assert_eq!(db2.get(&cf2, b"img/000").unwrap(), b"IMG");
+    let err = db2.attach_part_by_ref(&cf2, &part, "cas").unwrap_err();
+    assert!(
+        matches!(&err, OndaError::InvalidArgs(m) if m.contains("klog bytes")),
+        "{err:?}"
+    );
+    assert!(db2.get(&cf2, b"img/000").is_err());
 }
 
 #[test]

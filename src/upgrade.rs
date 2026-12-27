@@ -668,6 +668,7 @@ pub fn open_observed(opts: Options, observer: &dyn UpgradeObserver) -> Result<DB
     if opts.path.is_empty() {
         return DB::open_epoch1(opts);
     }
+    refuse_incomplete_freeze(&opts.path)?;
     // A wavesdb directory is never an upgrade source or target: it opens
     // read-only through its own decoders, or not at all.
     #[cfg(feature = "waves08")]
@@ -684,6 +685,27 @@ pub fn open_observed(opts: Options, observer: &dyn UpgradeObserver) -> Result<DB
         *db.inner.format_upgrade.lock() = Some(report);
     }
     Ok(db)
+}
+
+/// Refuse a directory a [`DB::freeze_part`] was still filling (0.24, spec
+/// § P.9), before anything else in it is read or written.
+///
+/// It is not a database: no `MANIFEST` names its files, so an open would
+/// produce an **empty** database, write a `MANIFEST` that makes the retry of
+/// the freeze fail with `Exists`, and take table ids from 1 — over the
+/// leftover hard links into the source database's live tables.
+fn refuse_incomplete_freeze(path: &str) -> Result<()> {
+    let marker = Path::new(path).join(crate::parts::FREEZE_INCOMPLETE_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => Err(OndaError::InvalidArgs(format!(
+            "{path} holds {}: a freeze into it never completed, so it is a directory of links \
+             to another database's files rather than a database; remove it, or retry the freeze \
+             into it",
+            crate::parts::FREEZE_INCOMPLETE_MARKER
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(not(feature = "legacy-onda"))]

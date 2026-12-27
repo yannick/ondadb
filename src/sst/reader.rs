@@ -1090,6 +1090,12 @@ impl Reader {
         self.table_caps
     }
 
+    /// Length of the key log in bytes, as the open measured it (or as the
+    /// caller sized it).
+    pub fn klog_len(&self) -> u64 {
+        self.klog_len
+    }
+
     /// Index of the first data block whose last key is `>= (user_key, seq)`.
     pub(crate) fn find_block(&self, user_key: &[u8], seq: u64) -> usize {
         crate::perf::bump(|p| p.index_seeks += 1);

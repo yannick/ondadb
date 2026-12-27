@@ -190,7 +190,8 @@ fn attach_mutually_overlapping_staged_tables_uses_l0() {
         .expect("detached part has a klog");
     std::fs::copy(
         &original,
-        std::path::Path::new(&detached.dir).join("duplicate.klog"),
+        // A strict `<id>.klog` name (0.24): any other name is not a table.
+        std::path::Path::new(&detached.dir).join("999999.klog"),
     )
     .unwrap();
 
@@ -1295,23 +1296,20 @@ fn moving_a_part_to_another_tier_does_not_change_its_identity() {
 // 0.3 — periodic compaction and attached parts
 // ---------------------------------------------------------------------------
 
-/// Failure matrix, last row: a part attached from elsewhere carries **no** age
-/// state and is never eligible.
+/// D-P3 (0.24): an attached copy's periodic age starts at the attach.
 ///
-/// The table was written by another database, whose compaction history this one
-/// does not own, so its age here is unknown — and unknown is ineligible, the
-/// same convention `max_entry_time` already uses for the part mover. Note the
-/// contrast the test pins deliberately: `attach_part` *does* stamp
-/// `max_entry_time` (so the mover treats the part as freshly arrived) and
-/// leaves `last_compaction_time` alone. The two clocks are separate on purpose.
+/// The copy is same-lineage data this database now owns; left unstamped, as
+/// 0.23 did, it was never eligible for a periodic rewrite, so its tombstones
+/// and expired values were never reclaimed. The mover's clock
+/// (`max_entry_time`) is stamped as before — the two clocks stay separate.
 #[test]
-fn periodic_ignores_attached_parts() {
+fn periodic_stamps_attached_parts_with_the_attach_time() {
     use ondadb::format::CAP_PERIODIC_AGE;
-    use ondadb::manifest::{manifest_path, Manifest};
     use std::sync::atomic::{AtomicI64, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
-    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let db = DB::open(Options::new(&path)).unwrap();
     let cf = db
         .create_column_family(
             "default",
@@ -1327,69 +1325,49 @@ fn periodic_ignores_attached_parts() {
     db.set_clock_for_tests(Arc::new(move || handle.load(Ordering::SeqCst)));
 
     materialize_parts(&db, &cf);
-    // Enable FIRST, so the enable-time stamping cannot be what leaves the
-    // attached table below unstamped.
     db.enable_format_capabilities(CAP_PERIODIC_AGE).unwrap();
     let detached = db.detach_part(&cf, "img").unwrap();
+    let attach_time = 1_000_000_000_000 + 1_000;
+    clock.store(attach_time, Ordering::SeqCst);
     db.attach_part(&cf, &detached.dir).unwrap();
 
-    let tables = Manifest::load(manifest_path(dir.path())).unwrap().cfs[0]
-        .sstables
-        .clone();
-    let attached: Vec<_> = tables
-        .iter()
-        .filter(|t| t.partition.as_deref() == Some("img"))
-        .collect();
+    let img_tables = || -> Vec<ondadb::manifest::SstMeta> {
+        ondadb::manifest_edit::recover_catalog(&path).unwrap().cfs[0]
+            .sstables
+            .iter()
+            .filter(|t| t.partition.as_deref() == Some("img"))
+            .cloned()
+            .collect()
+    };
+    let attached = img_tables();
     assert!(!attached.is_empty(), "the part came back");
     assert!(
-        attached.iter().all(|t| t.last_compaction_time.is_none()),
-        "an attached part is never stamped: {:?}",
+        attached
+            .iter()
+            .all(|t| t.last_compaction_time == Some(attach_time)),
+        "an attached part is stamped with the attach time: {:?}",
         attached
             .iter()
             .map(|t| t.last_compaction_time)
             .collect::<Vec<_>>()
     );
-    assert!(
-        attached.iter().all(|t| t.max_entry_time.is_some()),
-        "the mover's age IS set on attach — the two clocks are separate"
-    );
-    let owned: Vec<_> = tables
-        .iter()
-        .filter(|t| t.partition.as_deref() != Some("img"))
-        .collect();
-    assert!(!owned.is_empty());
-    assert!(
-        owned.iter().all(|t| t.last_compaction_time.is_some()),
-        "this database's own tables were stamped at enable time"
-    );
+    assert!(attached.iter().all(|t| t.max_entry_time.is_some()));
 
-    // Far past the interval: the owned tables are revisited, the attached one
-    // never is, however long it sits there.
+    // Far past the interval: the attached part is revisited like any other.
+    let later = attach_time + 3_600_000_000_000;
+    clock.store(later, Ordering::SeqCst);
     let attached_ids: Vec<u64> = attached.iter().map(|t| t.id).collect();
-    clock.store(1_000_000_000_000 + 3_600_000_000_000, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while std::time::Instant::now() < deadline && cf.stats().periodic_compactions == 0 {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        cf.stats().periodic_compactions >= 1,
-        "the database's own aged tables are still revisited"
-    );
-    // Give any further scan a chance to (wrongly) pick the attached table.
-    std::thread::sleep(Duration::from_secs(3));
-
-    let after = Manifest::load(manifest_path(dir.path())).unwrap().cfs[0]
-        .sstables
-        .clone();
-    for id in &attached_ids {
-        let table = after
-            .iter()
-            .find(|t| t.id == *id)
-            .unwrap_or_else(|| panic!("attached table {id} must not have been rewritten"));
+    loop {
+        let now = img_tables();
+        if !now.is_empty() && now.iter().all(|t| !attached_ids.contains(&t.id)) {
+            break;
+        }
         assert!(
-            table.last_compaction_time.is_none(),
-            "the attached table must still carry no age state"
+            std::time::Instant::now() < deadline,
+            "the attached part was never revisited by the periodic trigger"
         );
+        std::thread::sleep(Duration::from_millis(20));
     }
     for i in 0..5u32 {
         assert_eq!(
@@ -1653,6 +1631,345 @@ fn clearing_a_family_deletes_its_named_tier_files() {
         part_files(&hdd_root).is_empty(),
         "clear must delete the old generation's hdd files: {:?}",
         part_files(&hdd_root)
+    );
+    db.close().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// yoloDB 0.24, row P: partition names, the detach marker, attach rules and
+// the freeze marker (spec § P.2, P.6, P.7, P.9). The crash matrix of the
+// detach protocol is `tests/detach_crash.rs`.
+// ---------------------------------------------------------------------------
+
+const BAD_PARTITION_NAMES: &[&str] = &["", ".", "..", "../x", "a/b", "a\\b", "a\0b"];
+
+/// A partition name is one path component (spec § P.2): refused when a rule
+/// is created or added, and as the argument of every part operation. Before
+/// 0.24 a rule named `../x` detached outside the family directory.
+#[test]
+fn partition_names_are_one_path_component() {
+    let long = "p".repeat(256);
+    let names: Vec<&str> = BAD_PARTITION_NAMES.iter().copied().chain([long.as_str()]).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let hdd = tempfile::tempdir().unwrap();
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::new("hdd", hdd.path().to_str().unwrap())];
+    let db = DB::open(opts).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let out = tempfile::tempdir().unwrap();
+
+    for name in &names {
+        let rule = PartitionRule {
+            prefix: b"x/".to_vec(),
+            name: (*name).to_string(),
+        };
+        let invalid = |r: ondadb::Result<()>| matches!(r, Err(OndaError::InvalidArgs(_)));
+        assert!(invalid(db.add_partition_rule(&cf, rule.clone())), "add {name:?}");
+        let created = db.create_column_family(
+            "other",
+            ColumnFamilyConfig {
+                partition_rules: vec![rule],
+                ..ColumnFamilyConfig::default()
+            },
+        );
+        assert!(matches!(created, Err(OndaError::InvalidArgs(_))), "create {name:?}");
+        assert!(
+            matches!(db.detach_part(&cf, name), Err(OndaError::InvalidArgs(_))),
+            "detach {name:?}"
+        );
+        assert!(
+            matches!(db.export_part(&cf, name), Err(OndaError::InvalidArgs(_))),
+            "export {name:?}"
+        );
+        assert!(invalid(db.freeze_part(&cf, name, out.path().join("f"))), "freeze {name:?}");
+        assert!(invalid(db.move_part_to_tier(&cf, name, "hdd")), "move {name:?}");
+    }
+    // The longest legal name, and every other character, are accepted.
+    db.add_partition_rule(
+        &cf,
+        PartitionRule {
+            prefix: b"x/".to_vec(),
+            name: "p".repeat(255),
+        },
+    )
+    .unwrap();
+    db.add_partition_rule(
+        &cf,
+        PartitionRule {
+            prefix: b"y/".to_vec(),
+            name: "tenant .. 7:ü".into(),
+        },
+    )
+    .unwrap();
+    assert!(!dir.path().join("x").exists(), "nothing escaped the family directory");
+    db.close().unwrap();
+}
+
+/// A detach is links in the family directory, so a part on any tier but the
+/// default is refused (spec § P.6 step 3), not only one on a shared tier.
+#[test]
+fn detach_refuses_a_part_on_a_named_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let hdd = tempfile::tempdir().unwrap();
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::new("hdd", hdd.path().to_str().unwrap())];
+    let db = DB::open(opts).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    db.move_part_to_tier(&cf, "img", "hdd").unwrap();
+    assert!(matches!(db.detach_part(&cf, "img"), Err(OndaError::InvalidArgs(_))));
+    assert!(!dir.path().join("cf-default/detached/img").exists());
+    db.move_part_to_default_tier(&cf, "img").unwrap();
+    db.detach_part(&cf, "img").unwrap();
+    db.close().unwrap();
+}
+
+/// A completed detach directory is never overwritten: it may be the only
+/// copy of its data (spec § P.6 step 4). A detach leaves no marker behind.
+#[test]
+fn a_completed_detach_directory_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let detached = db.detach_part(&cf, "img").unwrap();
+    let marker = std::path::Path::new(&detached.dir).join(ondadb::DETACH_INCOMPLETE_MARKER);
+    assert!(!marker.exists());
+    let before: Vec<_> = std::fs::read_dir(&detached.dir).unwrap().collect();
+
+    // The part comes back and is cut again; its old directory still stands.
+    db.attach_part(&cf, &detached.dir).unwrap();
+    assert!(matches!(db.detach_part(&cf, "img"), Err(OndaError::Exists(_))));
+    assert_eq!(db.get(&cf, b"img/000").unwrap(), b"IMG", "still attached");
+    assert_eq!(std::fs::read_dir(&detached.dir).unwrap().count(), before.len());
+    db.close().unwrap();
+}
+
+/// Attach takes exactly the entries named `<id>.klog` (spec § P.7): a stray
+/// `x.klog` or a zero-padded name is not a table, and a directory without a
+/// table is refused.
+#[test]
+fn attach_takes_only_strictly_named_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let detached = db.detach_part(&cf, "img").unwrap();
+    let d = std::path::Path::new(&detached.dir);
+    std::fs::write(d.join("x.klog"), b"not a table").unwrap();
+    std::fs::write(d.join("007.klog"), b"not a table either").unwrap();
+    std::fs::write(d.join("notes.txt"), b"ignored").unwrap();
+    db.attach_part(&cf, d).unwrap();
+    assert_eq!(db.get(&cf, b"img/004").unwrap(), b"IMG");
+
+    let empty = tempfile::tempdir().unwrap();
+    std::fs::write(empty.path().join("x.klog"), b"junk").unwrap();
+    assert!(matches!(
+        db.attach_part(&cf, empty.path()),
+        Err(OndaError::InvalidArgs(_))
+    ));
+    db.close().unwrap();
+}
+
+/// A table of wavesdb's native body profile is refused as
+/// `UnsupportedFormat` before anything is copied (spec § P.7), and one using
+/// a capability this database has not enabled is refused too: the catalog
+/// would name a table whose capabilities it does not declare.
+#[test]
+fn attach_refuses_other_profiles_and_unadmitted_capabilities_before_copying() {
+    use ondadb::format::{sst_footer, CAP_RANGE_DELETES};
+    let src = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(src.path().to_str().unwrap())).unwrap();
+    db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    db.delete_range(&cf, b"img/001", b"img/002").unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    let detached = db.detach_part(&cf, "img").unwrap();
+    db.close().unwrap();
+
+    let klogs = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&detached.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "klog"))
+            .collect()
+    };
+    let dest = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dest.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    let files_in_cf = || std::fs::read_dir(dest.path().join("cf-default")).unwrap().count();
+    let before = files_in_cf();
+    let err = db.attach_part(&cf, &detached.dir).unwrap_err();
+    assert!(
+        matches!(&err, OndaError::UnsupportedFormat(m) if m.contains("capabilities")),
+        "{err:?}"
+    );
+    assert_eq!(files_in_cf(), before, "nothing was copied");
+
+    // Declare wavesdb's bodies in one footer (its CRC is not what the early
+    // check reads): refused as the other profile, still before any copy.
+    let klog = klogs().remove(0);
+    let mut bytes = std::fs::read(&klog).unwrap();
+    let at = bytes.len() - sst_footer::SIZE + sst_footer::CAPS;
+    bytes[at + 1] |= 0x04; // bit 10
+    std::fs::write(&klog, bytes).unwrap();
+    let err = db.attach_part(&cf, &detached.dir).unwrap_err();
+    assert!(matches!(err, OndaError::UnsupportedFormat(_)), "{err:?}");
+    assert_eq!(files_in_cf(), before, "nothing was copied");
+    db.close().unwrap();
+}
+
+/// An attached table is stamped only when it lies wholly inside one
+/// partition (spec § P.7): stamping by `min_key` alone mis-stamped a table a
+/// newer rule's boundary falls inside.
+#[test]
+fn attach_stamps_only_partition_confined_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+
+    // Confined: the stamp comes back with the part.
+    let detached = db.detach_part(&cf, "img").unwrap();
+    db.attach_part(&cf, &detached.dir).unwrap();
+    assert!(db.list_partitions(&cf).iter().any(|p| p.partition == "img"));
+    std::fs::remove_dir_all(&detached.dir).unwrap();
+
+    // A rule nested inside `img/` now claims `img/002..`: the table spans
+    // `img/000..img/004` across that boundary, and comes back unstamped.
+    let detached = db.detach_part(&cf, "img").unwrap();
+    db.add_partition_rule(
+        &cf,
+        PartitionRule {
+            prefix: b"img/002".to_vec(),
+            name: "two".into(),
+        },
+    )
+    .unwrap();
+    db.attach_part(&cf, &detached.dir).unwrap();
+    let names: Vec<String> = db.list_partitions(&cf).into_iter().map(|p| p.partition).collect();
+    assert!(!names.iter().any(|n| n == "img" || n == "two"), "{names:?}");
+    for i in 0..5u32 {
+        assert_eq!(
+            db.get(&cf, format!("img/{i:03}").as_bytes()).unwrap(),
+            b"IMG"
+        );
+    }
+    db.close().unwrap();
+}
+
+/// A freeze keeps `.freeze-incomplete` in its directory until the MANIFEST is
+/// in (spec § P.9). One that failed part-way leaves a directory an open
+/// refuses — not an empty database — and a retry into it completes it.
+#[test]
+fn a_failed_freeze_leaves_a_directory_open_refuses_and_a_retry_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let out = tempfile::tempdir().unwrap();
+    let frozen = out.path().join("frozen");
+    std::fs::create_dir_all(&frozen).unwrap();
+    // A file where the family directory has to go: the freeze fails after
+    // its marker is down and before any MANIFEST.
+    std::fs::write(frozen.join("cf-default"), b"in the way").unwrap();
+    assert!(db.freeze_part(&cf, "img", &frozen).is_err());
+    assert!(frozen.join(ondadb::FREEZE_INCOMPLETE_MARKER).exists());
+    assert!(!frozen.join("MANIFEST").exists());
+    for read_only in [false, true] {
+        let mut o = Options::new(frozen.to_str().unwrap());
+        o.read_only = read_only;
+        assert!(
+            matches!(DB::open(o), Err(OndaError::InvalidArgs(m)) if m.contains(ondadb::FREEZE_INCOMPLETE_MARKER)),
+            "read_only={read_only}"
+        );
+    }
+    assert!(!frozen.join("MANIFEST").exists(), "the refused open wrote nothing");
+
+    std::fs::remove_file(frozen.join("cf-default")).unwrap();
+    db.freeze_part(&cf, "img", &frozen).unwrap();
+    assert!(!frozen.join(ondadb::FREEZE_INCOMPLETE_MARKER).exists());
+    // A completed freeze is never written over.
+    assert!(matches!(
+        db.freeze_part(&cf, "img", &frozen),
+        Err(OndaError::Exists(_))
+    ));
+    db.close().unwrap();
+
+    let manifest = ondadb::manifest::Manifest::load(ondadb::manifest::manifest_path(&frozen)).unwrap();
+    assert!(manifest.instance_nonce.is_none());
+    assert!(manifest.cfs[0]
+        .sstables
+        .iter()
+        .all(|t| t.tier.is_none() && t.object.is_none()));
+    let db = DB::open(Options::new(frozen.to_str().unwrap())).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(db.get(&cf, b"img/000").unwrap(), b"IMG");
+    assert!(db.get(&cf, b"log/000").is_err(), "only the frozen part");
+    db.close().unwrap();
+}
+
+/// The export's fields are read from the table's bytes (spec § P.4): the
+/// sizes are the files', and the digest does not depend on table ids.
+#[test]
+fn export_fields_come_from_the_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let part = db.export_part(&cf, "img").unwrap();
+    for t in &part.tables {
+        let klog = dir.path().join(format!("cf-default/{}.klog", t.id));
+        assert_eq!(std::fs::metadata(&klog).unwrap().len(), t.klog_size);
+        assert_eq!(t.min_key, b"img/000");
+        assert_eq!(t.max_key, b"img/004");
+        assert_eq!(t.num_entries, 5);
+    }
+    // Detached and attached again, the tables have new ids and the same bytes.
+    let detached = db.detach_part(&cf, "img").unwrap();
+    db.attach_part(&cf, &detached.dir).unwrap();
+    let again = db.export_part(&cf, "img").unwrap();
+    assert_ne!(
+        again.tables.iter().map(|t| t.id).collect::<Vec<_>>(),
+        part.tables.iter().map(|t| t.id).collect::<Vec<_>>()
+    );
+    assert_eq!(again.digest, part.digest);
+    db.close().unwrap();
+}
+
+/// A freeze that died after its MANIFEST and before removing the marker
+/// (review of #76): the open refuses the directory as an unfinished freeze,
+/// so the retry must accept it and replace the stale MANIFEST rather than
+/// refuse it as `Exists`.
+#[test]
+fn a_freeze_that_died_after_its_manifest_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    let out = tempfile::tempdir().unwrap();
+    let frozen = out.path().join("frozen");
+    // The crash state: every file and the MANIFEST in place, marker still
+    // down (step 3 done, step 4 not).
+    db.freeze_part(&cf, "log", &frozen).unwrap();
+    std::fs::write(frozen.join(ondadb::FREEZE_INCOMPLETE_MARKER), b"").unwrap();
+    assert!(matches!(
+        DB::open(Options::new(frozen.to_str().unwrap())),
+        Err(OndaError::InvalidArgs(_))
+    ));
+
+    db.freeze_part(&cf, "img", &frozen).unwrap();
+    assert!(!frozen.join(ondadb::FREEZE_INCOMPLETE_MARKER).exists());
+    db.close().unwrap();
+    let db = DB::open(Options::new(frozen.to_str().unwrap())).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(db.get(&cf, b"img/000").unwrap(), b"IMG");
+    assert!(
+        db.get(&cf, b"log/000").is_err(),
+        "the stale MANIFEST was replaced, not kept"
     );
     db.close().unwrap();
 }

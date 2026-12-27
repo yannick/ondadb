@@ -308,6 +308,9 @@ fn detach_and_attach_preserve_derived_partitions() {
 
     db.attach_part(&cf, &detached.dir).unwrap();
     assert_eq!(db.get(&cf, &probe).unwrap(), b"v");
+    // The attached copy is in; a completed detach directory is never
+    // overwritten (0.24), so the caller clears it before detaching again.
+    std::fs::remove_dir_all(&detached.dir).unwrap();
 
     // Reattached with the same derived tag: it can be detached again by name.
     db.detach_part(&cf, &target).unwrap();
@@ -401,4 +404,53 @@ fn a_rules_column_family_lists_only_its_cut_partitions() {
         .map(|p| p.partition)
         .collect();
     assert_eq!(names, vec!["img".to_string(), "log".to_string()]);
+}
+
+/// A scheme that names partitions as paths, which the format refuses.
+#[derive(Debug)]
+struct PathNames;
+
+impl PartitionFn for PathNames {
+    fn boundary_len(&self, key: &[u8]) -> usize {
+        key.len().min(2)
+    }
+    fn name(&self, key: &[u8]) -> String {
+        format!("../{}", String::from_utf8_lossy(&key[..self.boundary_len(key)]))
+    }
+    fn scheme_name(&self) -> &str {
+        "test.path-names.v1"
+    }
+}
+
+/// A derived name is checked like a rule name (yoloDB 0.24, spec § P.2): one
+/// the format refuses fails the compaction that would have stamped it, so no
+/// table ever carries it and no detach can follow it out of the family
+/// directory. The data stays readable.
+#[test]
+fn a_derived_name_the_format_refuses_fails_the_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = Options::new(dir.path().to_str().unwrap());
+    o.partition_fns = vec![Arc::new(PathNames)];
+    let db = DB::open(o).unwrap();
+    let cf = db
+        .create_column_family(
+            "default",
+            ColumnFamilyConfig {
+                partition_scheme: PartitionScheme::Derived(Arc::new(PathNames)),
+                l1_file_count_trigger: 1,
+                ..ColumnFamilyConfig::default()
+            },
+        )
+        .unwrap();
+    db.put(&cf, b"ab-1", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    let err = db.compact(&cf).unwrap_err();
+    assert!(
+        matches!(&err, ondadb::OndaError::InvalidArgs(m) if m.contains("test.path-names.v1")),
+        "{err:?}"
+    );
+    assert!(db.list_partitions(&cf).is_empty());
+    assert_eq!(db.get(&cf, b"ab-1").unwrap(), b"v");
+    assert!(!dir.path().join("ab").exists());
+    db.close().unwrap();
 }

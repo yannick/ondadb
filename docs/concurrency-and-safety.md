@@ -1357,7 +1357,7 @@ files away; a copy cut with those tables in it failed on a missing file
 under a pause hands the family's default-tier tables to the deferred list and
 removes the rest of the directory at once — the old WAL must not be found by
 a family re-created under the name — and a detach links each file into
-`detached/<partition>` and retires the old name. None of them waits for the
+`detached/<partition>`, commits, and retires the old name. None of them waits for the
 copy. A family dropped under a pause leaves its directory behind, empty once
 the pause ends, unless the name is reused: removing it later would race a
 family created into it, and an open ignores the directory of a family its

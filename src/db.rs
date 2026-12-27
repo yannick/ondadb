@@ -69,6 +69,18 @@ struct EditLogState {
     /// Size of the last snapshot written, feeding the compaction trigger's
     /// "don't rewrite 40 MiB to reclaim 4" arm.
     snapshot_bytes: u64,
+    /// At least the `global_seq` a replay of the snapshot and the log holds
+    /// before reconciliation: the recovered value at open, the value of every
+    /// snapshot written since, raised by every `SetGlobalSeq` appended. A
+    /// `SetGlobalSeq` below it would fail its replay precondition, so this is
+    /// what one is built against ([`DbInner::catalog_global_seq`]).
+    ///
+    /// A **lower bound for the precondition only, never a record of what is
+    /// durable**: seeded at open from the *reconciled* recovery value, it can
+    /// sit above what the snapshot and log on disk hold until a snapshot is
+    /// written. Nothing may skip recording a sequence because it is at or
+    /// below this.
+    catalog_global_seq: u64,
 }
 
 impl Default for EditLogState {
@@ -79,6 +91,7 @@ impl Default for EditLogState {
             next_edit_id: 1,
             log: None,
             snapshot_bytes: 0,
+            catalog_global_seq: 0,
         }
     }
 }
@@ -543,6 +556,11 @@ pub(crate) struct SnapshotCut {
     /// A managed database's last commit that succeeded, at the cut: what the
     /// copy records as `last_managed_commit`. `None` when it is not managed.
     pub(crate) managed_commit: Option<u64>,
+    /// The prepared transactions undecided at the cut, by id. Their frames
+    /// live in WAL generations a copy does not take, so the copy holds none
+    /// of them (0.24, decision D-Q1): what a coordinator must re-drive
+    /// against a restored copy.
+    pub(crate) undecided_prepares: Vec<[u8; 16]>,
 }
 
 /// Test-only rendezvous **inside** the `commit_mu` critical section (1.2).
@@ -1556,6 +1574,17 @@ impl DbInner {
             .managed
             .catalog_state(self.caps_durable.load(Ordering::SeqCst))
             .map(|_| self.managed.committed());
+        // Under `commit_mu` too: a prepare registers, and a decision resolves
+        // one, inside it, so this is exactly the set undecided at the cut — a
+        // prepare not here is after the cut, a decision not taken yet is not
+        // in the copy.
+        let undecided_prepares = self
+            .prepared
+            .lock()
+            .list(crate::util::now_nanos())
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         drop(commit);
         self.write_snapshot(&mut edits)?;
         let manifest = crate::manifest_edit::recover_catalog(&self.dir)?;
@@ -1565,6 +1594,7 @@ impl DbInner {
             pending,
             seq,
             managed_commit,
+            undecided_prepares,
         })
     }
 
@@ -1587,6 +1617,24 @@ impl DbInner {
     /// capability, so nothing the cut waits for can be waiting for this.
     pub(crate) fn hold_capabilities(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.enable_mu.lock()
+    }
+
+    /// A value a `SetGlobalSeq` may carry without failing its replay
+    /// precondition (at least what a replay holds; possibly more, see
+    /// `EditLogState::catalog_global_seq`), for an edit that must record a
+    /// sequence — record `max(wanted, this)`, never skip: call it from a
+    /// [`catalog_txn_built`](Self::catalog_txn_built) builder, under
+    /// `manifest_mu`, where no snapshot or append can move it before the
+    /// append.
+    ///
+    /// Recovery reconciles `global_seq` from the tables the catalog names, so
+    /// an edit normally carries none. An edit that removes tables whose
+    /// sequences live on outside the catalog — a detach — must: otherwise a
+    /// crash after it can recover a lower sequence than those tables hold, the
+    /// database would hand their sequences out again, and an attach of the
+    /// part would meet keys written at its own sequences.
+    pub(crate) fn catalog_global_seq(&self) -> u64 {
+        self.edit_log.lock().catalog_global_seq
     }
 
     /// Whether the workers have been told to stop (`DB::close` is past its
@@ -1773,6 +1821,11 @@ impl DbInner {
             return Err(e);
         }
         st.next_edit_id = edit_id + 1;
+        for op in &edit.ops {
+            if let crate::manifest_edit::Op::SetGlobalSeq(v) = op {
+                st.catalog_global_seq = st.catalog_global_seq.max(*v);
+            }
+        }
         // Step 4: publication follows the durable edit, never precedes it.
         publish(&Publish::after_durable_edit());
         self.manifest_persists.fetch_add(1, Ordering::Relaxed);
@@ -1858,6 +1911,7 @@ impl DbInner {
             m.save(manifest_path(&self.dir))
         };
         if res.is_ok() {
+            st.catalog_global_seq = st.catalog_global_seq.max(m.global_seq);
             st.snapshot_bytes = std::fs::metadata(manifest_path(&self.dir))
                 .map(|md| md.len())
                 .unwrap_or(0);
@@ -2916,6 +2970,7 @@ fn build_db_inner(
             next_edit_id: manifest.next_edit_id,
             log: edit_log,
             snapshot_bytes,
+            catalog_global_seq: manifest.global_seq,
         }),
         instance_nonce: Mutex::new(manifest.instance_nonce),
         // A capability recorded in the manifest is already durable, so both

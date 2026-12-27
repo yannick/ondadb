@@ -1468,7 +1468,9 @@ fn compaction_writes_one_edit_with_removes_and_adds() {
 }
 
 /// Detach's commit point moved from the manifest rewrite to the edit fsync;
-/// what it writes is one `RemoveTables`.
+/// what it writes is one record: a `RemoveTables`, and (0.24) always a
+/// `SetGlobalSeq` of at least the part's highest sequence, so that a crash
+/// after the record cannot reopen below them.
 #[test]
 fn detach_writes_one_remove_tables_edit() {
     let dir = tempfile::tempdir().unwrap();
@@ -1482,8 +1484,9 @@ fn detach_writes_one_remove_tables_edit() {
     let after = records(dir.path());
     assert_eq!(after.len(), before + 1, "one detach, one record");
     let ops = shape(&after[before]);
-    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops.len(), 2, "{ops:?}");
     assert!(ops[0].starts_with("RemoveTables(default,"), "{ops:?}");
+    assert!(ops[1].starts_with("SetGlobalSeq("), "{ops:?}");
     assert!(db.get(&cf, b"img/000").is_err());
     db.close().unwrap();
 }

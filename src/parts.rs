@@ -156,26 +156,28 @@ fn lock_partition_span(cf: &Arc<ColumnFamily>, partition: &str) -> RangeGuard {
 
 /// One SSTable of an exported part, described independently of this database.
 ///
-/// Everything here except [`content`](Self::content) is copied from the
-/// catalog. `content` is read from the bytes, which is what makes the
-/// description an *identity* rather than a summary: two databases can compare
-/// parts without trusting each other's metadata.
+/// Since 0.24 every field the digest covers is read from the table's bytes —
+/// `content` and the sizes from the files, `max_seq` and `num_entries` from
+/// the footer, the keys from the index — never from the catalog (spec § P.4).
+/// That is what makes the description an *identity* rather than a summary:
+/// two databases, of either engine, can compare parts without trusting each
+/// other's metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartTable {
     /// The table's file id **in the exporting database**. Local to that
     /// database and not an identity — see [`PartManifest`].
     pub id: u64,
-    /// Smallest user key in the table.
+    /// The first point entry's user key (empty for a table with none).
     pub min_key: Vec<u8>,
-    /// Largest user key in the table.
+    /// The last point entry's user key (empty for a table with none).
     pub max_key: Vec<u8>,
-    /// Highest sequence number in the table.
+    /// The footer's `max_seq`: the highest point sequence.
     pub max_seq: u64,
-    /// Live entries (including tombstones).
+    /// The footer's `num_entries` (tombstones included).
     pub num_entries: u64,
-    /// Size of the key log in bytes.
+    /// Bytes of the key log, as hashed.
     pub klog_size: u64,
-    /// Size of the value log in bytes; `0` when the table has none.
+    /// Bytes of the value log, as hashed; `0` when the table has none.
     pub vlog_size: u64,
     /// Tier the bytes currently live on, or `None` for the default tier.
     pub tier: Option<String>,
@@ -249,10 +251,12 @@ pub struct PartManifest {
     pub cf: String,
     /// The partition this part materialises.
     pub partition: String,
-    /// The part's tables, ordered by `min_key` then `id` so the digest is
-    /// independent of catalog iteration order.
+    /// The part's tables in digest order: `min_key` as unsigned bytes, then
+    /// `content` (0.24; before it the tie-break was the local id).
     pub tables: Vec<PartTable>,
-    /// SHA-256 over the canonical encoding of [`tables`](Self::tables).
+    /// The part digest: SHA-256 over the canonical encoding of
+    /// [`tables`](Self::tables) behind the preamble
+    /// [`PART_DIGEST_PREAMBLE`] (yoloDB 0.24, spec § P.4).
     pub digest: [u8; 32],
 }
 
@@ -337,103 +341,376 @@ pub trait MovePhaseObserver: Send + Sync {
     fn observe(&self, event: &MovePhaseEvent<'_>) -> Result<()>;
 }
 
+/// The empty file a detach keeps in `detached/<partition>/` while it is still
+/// linking (0.24, spec § P.5). A directory holding it is debris of a detach
+/// that never committed: the next detach of the partition clears it, and
+/// [`DB::attach_part`] refuses it.
+pub const DETACH_INCOMPLETE_MARKER: &str = ".detach-incomplete";
+
+/// The empty file a freeze keeps in its destination until every file and the
+/// `MANIFEST` are in place (0.24, spec § P.9). [`DB::open`] refuses a
+/// directory holding it.
+pub const FREEZE_INCOMPLETE_MARKER: &str = ".freeze-incomplete";
+
+/// A durability boundary of the detach protocol (0.24, spec § P.6), reported
+/// by [`DB::detach_part_observed`] in this order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DetachPhase {
+    /// The part is collected and every refusal checked; nothing is written.
+    Collected,
+    /// `detached/<partition>` exists durably and the marker does not yet.
+    DirCreated,
+    /// [`DETACH_INCOMPLETE_MARKER`] is durable in the directory.
+    MarkerWritten,
+    /// One more file has its second name in the directory (not yet made
+    /// durable by the directory fsync that follows the last one).
+    Linked {
+        /// One-based number of the file within this detach.
+        file_index: usize,
+        /// Files this detach links.
+        file_count: usize,
+    },
+    /// Every link is durable.
+    LinksSynced,
+    /// The marker is gone, durably: the directory is a complete part, and the
+    /// catalog still lists it.
+    MarkerRemoved,
+    /// The catalog edit removing the part is durable: the commit point.
+    Committed,
+    /// Every original was handed to the deletion path (deferred while a
+    /// checkpoint, backup or the detach's own pause holds deletions).
+    OriginalsRetired,
+}
+
+/// One observed detach boundary.
+#[derive(Clone, Debug)]
+pub struct DetachPhaseEvent<'a> {
+    pub cf_name: &'a str,
+    pub partition: &'a str,
+    pub phase: DetachPhase,
+}
+
+/// Synchronous observer for detach crash harnesses, the detach's
+/// [`MovePhaseObserver`]. An error returned before
+/// [`DetachPhase::Committed`] interrupts the detach and leaves exactly the
+/// state a crash at that boundary leaves; at and after the commit it is
+/// ignored, so a committed detach is never reported as failed.
+pub trait DetachPhaseObserver: Send + Sync {
+    fn observe(&self, event: &DetachPhaseEvent<'_>) -> Result<()>;
+}
+
+fn refuse_invalid_partition(partition: &str) -> Result<()> {
+    crate::config::validate_partition_name(partition).map_err(OndaError::InvalidArgs)
+}
+
+/// Make `dir` the empty, marked directory a detach links into (spec § P.6
+/// step 4), reporting the two durability boundaries.
+///
+/// An existing `dir` holding the marker is debris of a detach that never
+/// committed — the part is still catalogued, every file in `dir` is a second
+/// name for a live table — so it goes. An existing empty one is a crash
+/// between `mkdir` and the marker, and is used as it is (without this, that
+/// crash would turn every retry into `Exists`). Anything else is a completed
+/// detach, possibly the only copy of its data, or a stalled one, and is
+/// refused.
+fn prepare_detach_dir(dir: &Path, mut observe: impl FnMut(DetachPhase) -> Result<()>) -> Result<()> {
+    let marker = dir.join(DETACH_INCOMPLETE_MARKER);
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(OndaError::Exists(format!(
+                "{} exists and is not a directory",
+                dir.display()
+            )))
+        }
+        Ok(_) if marker.exists() => {
+            // Links into live tables and the marker, nothing the catalog
+            // names: a plain removal, not the obsolete-table path.
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(_) => {
+            if std::fs::read_dir(dir)?.next().is_some() {
+                return Err(OndaError::Exists(format!(
+                    "{} already holds a detached part: either a completed detach (the part is \
+                     no longer listed; attach or remove it) or a stalled one (the part is still \
+                     listed; remove the directory before retrying)",
+                    dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::create_dir_all(dir)?;
+    // `detached/` may be new too: make both new entries durable.
+    let detached = dir.parent().expect("detached/<partition> has a parent");
+    crate::util::sync_dir(detached)?;
+    crate::util::sync_parent_dir(detached)?;
+    observe(DetachPhase::DirCreated)?;
+    std::fs::File::create(&marker)?;
+    crate::util::sync_dir(dir)?;
+    observe(DetachPhase::MarkerWritten)
+}
+
+/// Give `from` the second name `to`, durably as far as the file goes: a hard
+/// link (the bytes were fsynced when the table was written), or else a copy
+/// created exclusively and fsynced. A name already at `to` can only be debris
+/// of this same preparation and is unlinked first. The caller fsyncs the
+/// directory.
+fn link_durable(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::remove_file(to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if std::fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()?;
+    Ok(())
+}
+
+/// The id of a strictly named table file in a part directory: decimal with no
+/// leading zero, then `.klog` (spec § P.7). Anything else is not a table.
+fn strict_klog_id(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".klog")?;
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The capability word in a klog's footer, read before anything of the table
+/// is copied, or `None` when the bytes are not an epoch-1 footer at all (the
+/// full open that follows reports those as `Corruption`).
+fn footer_caps(path: &Path) -> Result<Option<u64>> {
+    use crate::format::sst_footer;
+    use std::io::{Read as _, Seek as _};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len < sst_footer::SIZE as u64 {
+        return Ok(None);
+    }
+    f.seek(std::io::SeekFrom::Start(len - sst_footer::SIZE as u64))?;
+    let mut tail = [0u8; sst_footer::SIZE];
+    f.read_exact(&mut tail)?;
+    if tail[sst_footer::MAGIC_AT..] != sst_footer::MAGIC {
+        return Ok(None);
+    }
+    let caps = u64::from_le_bytes(
+        tail[sst_footer::CAPS..sst_footer::CAPS + 8]
+            .try_into()
+            .expect("eight bytes"),
+    );
+    Ok(Some(caps))
+}
+
 impl DB {
-    /// Detach the bottom-level part for `partition`: remove its tables from the
-    /// catalog in one atomic manifest record and move their file pairs to
-    /// `<cf-dir>/detached/<partition>` (linked there, the old names then
-    /// retired like any obsolete table — at once, or when a checkpoint or
-    /// backup that still names them is done). New reads no longer see the range;
-    /// iterators opened beforehand are unaffected (see the [module
-    /// docs](crate::parts) — this is **not** snapshot-consistent).
+    /// Detach the bottom-level part for `partition`: link its files into
+    /// `<cf-dir>/detached/<partition>`, then remove its tables from the catalog
+    /// in one atomic record, then retire the originals like any obsolete table
+    /// (at once, or when a checkpoint or backup that still names them is done).
+    /// New reads no longer see the range; iterators opened beforehand are
+    /// unaffected (see the [module docs](crate::parts) — this is **not**
+    /// snapshot-consistent).
+    ///
+    /// **Link, then commit** (0.24, spec § P.6). The directory carries
+    /// [`DETACH_INCOMPLETE_MARKER`] while it fills, and only once every link
+    /// is durable and the marker is gone does the catalog let go of the part,
+    /// so there is no moment at which the part is in neither place. (Before
+    /// 0.24 the edit came first: a crash between it and the links left the
+    /// files under ids the catalog no longer named, and the next open's orphan
+    /// sweep deleted the whole part.) After a crash:
+    ///
+    /// - before the marker is removed, the part is still listed and the
+    ///   directory is debris: the next detach clears it and proceeds, and
+    ///   [`attach_part`](Self::attach_part) refuses it;
+    /// - after the marker is removed and before the commit, the part is still
+    ///   listed **and** the directory is complete — a stalled detach. A retry
+    ///   is refused with [`Exists`](OndaError::Exists); remove the directory
+    ///   to retry, and do not attach it while the part is listed (every entry
+    ///   would be held twice until compaction);
+    /// - after the commit, the directory is the part. The next open sweeps
+    ///   the originals, which the links keep.
     ///
     /// Errors with [`NotFound`](OndaError::NotFound) if the partition has no
     /// materialized bottom-level tables (its data may still be in upper levels
-    /// or the memtable; flush + compact first to fully materialize a part).
+    /// or the memtable; flush + compact first to fully materialize a part),
+    /// with [`InvalidArgs`](OndaError::InvalidArgs) for a name that is not a
+    /// partition name ([`validate_partition_name`](crate::config::validate_partition_name))
+    /// or a part with a table on any tier but the default one (move it back
+    /// with [`move_part_to_default_tier`](Self::move_part_to_default_tier)),
+    /// and with [`Exists`](OndaError::Exists) as above.
     pub fn detach_part(&self, cf: &Arc<ColumnFamily>, partition: &str) -> Result<DetachedPart> {
+        self.detach_part_inner(cf, partition, None)
+    }
+
+    /// [`detach_part`](Self::detach_part), reporting every durability boundary
+    /// to `observer` — the crash harness's entry point. The same steps in the
+    /// same order; see [`DetachPhaseObserver`] for how errors are treated.
+    pub fn detach_part_observed(
+        &self,
+        cf: &Arc<ColumnFamily>,
+        partition: &str,
+        observer: &dyn DetachPhaseObserver,
+    ) -> Result<DetachedPart> {
+        self.detach_part_inner(cf, partition, Some(observer))
+    }
+
+    fn detach_part_inner(
+        &self,
+        cf: &Arc<ColumnFamily>,
+        partition: &str,
+        observer: Option<&dyn DetachPhaseObserver>,
+    ) -> Result<DetachedPart> {
         if self.inner.opts.read_only {
             return Err(OndaError::ReadOnly("database is read-only".into()));
         }
         self.inner.poison.check()?;
+        refuse_invalid_partition(partition)?;
+        let observe = |phase: DetachPhase| -> Result<()> {
+            match observer {
+                Some(o) => o.observe(&DetachPhaseEvent {
+                    cf_name: cf.name(),
+                    partition,
+                    phase,
+                }),
+                None => Ok(()),
+            }
+        };
         let _parts_op = self.inner.begin_parts_op();
-        // Serialize against compaction so the bottom level cannot be rewritten
-        // out from under us between snapshot and removal. Scoped to this
-        // partition's span, so compaction elsewhere in the CF continues.
+        // Step 2: the originals stay on disk until the commit has decided
+        // their fate, and compaction cannot rewrite the part meanwhile. The
+        // span lock is scoped to this partition, so compaction elsewhere in
+        // the family continues.
+        let _pause = self.inner.pause_deletions();
         let _range = lock_partition_span(cf, partition);
 
-        let handles = cf.bottom_partition_handles(partition);
+        let mut handles = cf.bottom_partition_handles(partition);
         if handles.is_empty() {
             return Err(OndaError::NotFound);
         }
-        // A shared-tier table is an immutable publication other databases may
-        // reference; unlinking or hard-linking it locally is either data loss
-        // for a sharer or nonsense for a remote object (A2 — shared tiers are
-        // delete-free and fs-free).
-        if let Some(h) = handles.iter().find(|h| {
-            h.meta.tier.as_deref().is_some_and(|t| {
-                self.inner
-                    .opts
-                    .tiers
-                    .iter()
-                    .any(|d| d.name == t && d.shared)
-            })
-        }) {
+        // A detach is hard links inside the family directory. A table on any
+        // other tier is not there: a shared one is an immutable publication
+        // other databases may mount, and an object-store one has no path to
+        // link from. Moved back first, it detaches like any other.
+        if let Some(h) = handles.iter().find(|h| h.meta.tier.is_some()) {
             return Err(OndaError::InvalidArgs(format!(
-                "part {partition:?} has table id {} on a shared tier — \
-                 shared publications cannot be detached or frozen",
-                h.meta.id
+                "part {partition:?} has table id {} on tier {:?}; a detach links files in the \
+                 family directory, so move the part to the default tier first",
+                h.meta.id,
+                h.meta.tier.as_deref().unwrap_or_default()
             )));
         }
+        handles.sort_by_key(|h| h.meta.id);
         let ids: Vec<u64> = handles.iter().map(|h| h.meta.id).collect();
+        observe(DetachPhase::Collected)?;
 
-        // 1. Append and fsync ONE `RemoveTables` edit — that fsync is the
-        //    atomic commit point (2.2; before it, the commit point was the
-        //    manifest rewrite that followed the in-memory removal). Then
-        //    2. drop the tables from the level set, so new reads stop seeing
-        //    them. A crash after the fsync leaves the files in place but out of
-        //    the catalog: harmless orphans, and a clean reopen. A crash before
-        //    it leaves the part attached and every file where it was.
-        let edit =
-            crate::manifest_edit::VersionEdit::new(vec![crate::manifest_edit::Op::RemoveTables {
-                cf: cf.name().to_string(),
-                ids: ids.clone(),
-            }]);
-        self.inner.catalog_txn_for(cf, edit, |p| {
-            cf.remove_bottom_tables(&ids, p);
-        })?;
+        // Step 4: the marked, empty destination.
+        let dest_dir = Path::new(cf.dir()).join("detached").join(partition);
+        prepare_detach_dir(&dest_dir, &observe)?;
 
-        // 3. Put the file pairs aside. Existing readers hold their own open
-        //    descriptors/mmaps, so this doesn't disturb them.
-        //
-        //    Not a rename: the old path is an obsolete table's, and that goes
-        //    through `remove_sst_file` like every other one (invariant 6). A
-        //    checkpoint or backup cut before this detach names these tables
-        //    and may still be copying them; renamed away, the copy failed on
-        //    a missing file. So each file is linked into place (copied where
-        //    a link cannot be made) and the old name is retired — at once
-        //    when nothing is copying, when the pause ends otherwise.
-        let dest_dir = format!("{}/detached/{}", cf.dir(), partition);
-        std::fs::create_dir_all(&dest_dir)?;
-        let mut files = Vec::new();
+        // Step 5: every file's second name, in ascending id. Not a rename:
+        // the old name is an obsolete table's once the commit lands, and that
+        // goes through `remove_sst_file` like every other one (invariant 6) —
+        // a checkpoint cut before this detach may still be copying it.
+        let mut pairs: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
         for h in &handles {
-            h.retire(); // a reader holding the handle keeps pinned fds; drop the cache entry
             let src_klog = cf.klog_path_for(&h.meta);
             let src_vlog = vlog_path_for(&src_klog);
-            let dst_klog = format!("{dest_dir}/{}.klog", h.meta.id);
-            let dst_vlog = format!("{dest_dir}/{}.vlog", h.meta.id);
-            link_or_copy(&src_klog, &dst_klog)?;
-            files.push(dst_klog);
-            self.inner.remove_sst_file(&src_klog, h.meta.klog_size);
+            pairs.push((
+                src_klog,
+                dest_dir.join(format!("{}.klog", h.meta.id)),
+                h.meta.klog_size,
+            ));
             if Path::new(&src_vlog).exists() {
-                link_or_copy(&src_vlog, &dst_vlog)?;
-                files.push(dst_vlog);
-                self.inner.remove_sst_file(&src_vlog, h.meta.vlog_size);
+                pairs.push((
+                    src_vlog,
+                    dest_dir.join(format!("{}.vlog", h.meta.id)),
+                    h.meta.vlog_size,
+                ));
             }
         }
+        let file_count = pairs.len();
+        for (i, (src, dst, _)) in pairs.iter().enumerate() {
+            link_durable(Path::new(src), dst)?;
+            observe(DetachPhase::Linked {
+                file_index: i + 1,
+                file_count,
+            })?;
+        }
+        crate::util::sync_dir(&dest_dir)?;
+        observe(DetachPhase::LinksSynced)?;
+
+        // Step 6: from here the directory is a complete part.
+        std::fs::remove_file(dest_dir.join(DETACH_INCOMPLETE_MARKER))?;
+        crate::util::sync_dir(&dest_dir)?;
+        observe(DetachPhase::MarkerRemoved)?;
+
+        // Step 7: ONE `RemoveTables` edit, appended and fsynced — the commit
+        // point (2.2; without the edit log, the snapshot rewrite) — then the
+        // tables leave the level set. Should the edit fail, the directory is
+        // left as it is: the edit may have reached the disk all the same (a
+        // failed fsync says nothing about the bytes), and then the directory
+        // is the only copy. A failure here fail-stops the database.
+        //
+        // The record also keeps the part's sequences in the catalog, always
+        // (`SetGlobalSeq`): recovery reconciles the sequence from the tables
+        // the catalog names, and after this record those no longer include
+        // the part. A crash right after it would otherwise reopen below the
+        // part's sequences, hand them out again, and an attach of the part
+        // would meet keys written at its own sequences. Never skipped when
+        // the part's top is at or below `catalog_global_seq`: after a crash
+        // that mark is the *reconciled* value, which the files on disk do not
+        // hold until something records it — skipping there is exactly the
+        // reopen-detach-crash that lost the sequences (review of #76). The
+        // value is at least the mark, which is at least what a replay holds,
+        // so the op never fails its no-decrease precondition.
+        let part_top = handles.iter().map(|h| h.meta.top_seq()).max().unwrap_or(0);
+        self.inner.catalog_txn_for_built(
+            cf,
+            || {
+                let mut ops = vec![crate::manifest_edit::Op::RemoveTables {
+                    cf: cf.name().to_string(),
+                    ids: ids.clone(),
+                }];
+                ops.push(crate::manifest_edit::Op::SetGlobalSeq(
+                    part_top.max(self.inner.catalog_global_seq()),
+                ));
+                crate::manifest_edit::VersionEdit::new(ops)
+            },
+            |p| {
+                cf.remove_bottom_tables(&ids, p);
+            },
+            |_| {},
+        )?;
+        let _ = observe(DetachPhase::Committed);
+
+        // Step 8: retire the originals. Existing readers hold their own
+        // descriptors or mmaps; dropping the handle's cache entry is enough.
+        for h in &handles {
+            h.retire();
+        }
+        for (src, _, bytes) in &pairs {
+            self.inner.remove_sst_file(src, *bytes);
+        }
+        let _ = observe(DetachPhase::OriginalsRetired);
         Ok(DetachedPart {
             partition: partition.to_string(),
-            dir: dest_dir,
+            dir: dest_dir.to_string_lossy().into_owned(),
             table_ids: ids,
-            files,
+            files: pairs
+                .into_iter()
+                .map(|(_, dst, _)| dst.to_string_lossy().into_owned())
+                .collect(),
         })
     }
 
@@ -462,6 +739,19 @@ impl DB {
     /// Validation and copy happen for the whole directory before anything is
     /// installed: if any file is rejected, no partial state is published and the
     /// copies made so far are cleaned up.
+    ///
+    /// The rules of yoloDB 0.24 (spec § P.7): a directory holding
+    /// [`DETACH_INCOMPLETE_MARKER`] is refused
+    /// ([`InvalidArgs`](OndaError::InvalidArgs)); only entries named
+    /// `<id>.klog` (decimal, no leading zero) are tables, each with its
+    /// `<id>.vlog` beside it, and a directory without one is refused; before
+    /// anything is copied, a table of wavesdb's native body profile is refused
+    /// ([`UnsupportedFormat`](OndaError::UnsupportedFormat)), and so is one
+    /// using a capability this database has not enabled (also
+    /// `UnsupportedFormat`; enable it first). A bottom-placed table is
+    /// stamped with its partition only when it lies wholly inside one, and
+    /// every attached table's periodic age starts now (decision D-P3, under
+    /// [`CAP_PERIODIC_AGE`](crate::format::CAP_PERIODIC_AGE)).
     pub fn attach_part(&self, cf: &Arc<ColumnFamily>, dir: impl AsRef<Path>) -> Result<()> {
         if self.inner.opts.read_only {
             return Err(OndaError::ReadOnly("database is read-only".into()));
@@ -476,13 +766,60 @@ impl DB {
         let _range = cf.range_locks.acquire_blocking(KeyRange::all());
 
         let dir = dir.as_ref();
-        let mut klogs: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "klog"))
+        // Debris of a detach that never committed: its part is still
+        // catalogued, and the directory may be missing any of its files.
+        if dir.join(DETACH_INCOMPLETE_MARKER).exists() {
+            return Err(OndaError::InvalidArgs(format!(
+                "{} holds {DETACH_INCOMPLETE_MARKER}: a detach into it never completed, so it is \
+                 not a part (its tables are still catalogued where they were detached from)",
+                dir.display()
+            )));
+        }
+        // Exactly the entries named `<id>.klog`, decimal without a leading
+        // zero, in ascending id (spec § P.7): a stray `x.klog` is not a table.
+        let mut klogs: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let id = strict_klog_id(e.file_name().to_str()?)?;
+                Some((id, e.path()))
+            })
             .collect();
         klogs.sort();
         if klogs.is_empty() {
-            return Err(OndaError::InvalidArgs("no .klog files to attach".into()));
+            return Err(OndaError::InvalidArgs(format!(
+                "{} holds no <id>.klog table to attach",
+                dir.display()
+            )));
+        }
+        // Before anything is copied: a table of the other body profile cannot
+        // be read here at all, and a table using a capability this database
+        // has not enabled could not be catalogued (the manifest must declare
+        // every capability its tables use).
+        let db_caps = self
+            .inner
+            .caps_durable
+            .load(std::sync::atomic::Ordering::SeqCst);
+        for (_, klog) in &klogs {
+            let Some(caps) = footer_caps(klog)? else {
+                continue;
+            };
+            if caps & crate::format::wavesdb_reserved::CAP_WAVES08_BODIES != 0 {
+                return Err(OndaError::UnsupportedFormat(format!(
+                    "{}: a table of wavesdb's native body profile; a part attaches only into a \
+                     database of its own profile",
+                    klog.display()
+                )));
+            }
+            if caps & !db_caps != 0 {
+                // `UnsupportedFormat` (epoch1.md § Attach, step 3): the word does
+                // not admit the table, as a reader open of it would refuse.
+                return Err(OndaError::UnsupportedFormat(format!(
+                    "{}: the table uses format capabilities {:#x} this database has not enabled \
+                     (DB::enable_format_capabilities)",
+                    klog.display(),
+                    caps & !db_caps
+                )));
+            }
         }
 
         let visible = self.inner.visible_seq();
@@ -500,7 +837,7 @@ impl DB {
         let mut copied: Vec<String> = Vec::new();
 
         let result = (|| -> Result<()> {
-            for src_klog in &klogs {
+            for (_, src_klog) in &klogs {
                 let src_klog = src_klog.to_string_lossy().into_owned();
                 let src_vlog = vlog_path_for(&src_klog);
 
@@ -565,13 +902,16 @@ impl DB {
                 meta.max_seq = reader.max_seq();
                 meta.klog_size = file_len(&dst_klog);
                 meta.vlog_size = if has_vlog { file_len(&dst_vlog) } else { 0 };
-                // A bottom part is partition-clean, so its tag is recoverable
-                // from any key it holds — resolved through the CF's scheme so a
-                // derived partitioner tags attached parts the same way
-                // compaction would have. L0 is never partition-clean, so leave
-                // None.
+                // Stamped only when the table lies wholly inside one
+                // partition under this family's scheme (spec § P.7): both
+                // ends name it and no boundary falls between them. Resolved
+                // through the scheme so a derived partitioner stamps attached
+                // parts as compaction would; stamping by `min_key` alone
+                // mis-stamped a table spanning a boundary. L0 is never
+                // partition-clean, so it is never stamped.
                 meta.partition = if at_bottom {
-                    cf.partition_resolver_snapshot()?.name_of(&meta.min_key)
+                    cf.partition_resolver_snapshot()?
+                        .confined_name(&meta.min_key, &meta.max_key, &cmp)?
                 } else {
                     None
                 };
@@ -579,11 +919,14 @@ impl DB {
                 // age so the mover treats it as freshly written (it must age
                 // `min_age` again before qualifying for a tier move).
                 meta.max_entry_time = Some(crate::util::now_nanos());
-                // `last_compaction_time` is deliberately left None (0.3): this
-                // table was written by ANOTHER database, whose compaction
-                // history this one does not own, so its age here is unknown —
-                // and unknown is never eligible for a periodic rewrite.
-                debug_assert!(meta.last_compaction_time.is_none());
+                // The periodic trigger's age starts at the attach (0.24,
+                // decision D-P3): the copy is same-lineage data this database
+                // now owns, and left unstamped it would never be revisited, so
+                // its tombstones and expired values would never be reclaimed.
+                // Only under CAP_PERIODIC_AGE, like every stamp of the field.
+                if db_caps & crate::format::CAP_PERIODIC_AGE != 0 {
+                    meta.last_compaction_time = Some(cf.ctx.clock.now());
+                }
                 staged.push((cf.handle_for(meta), at_bottom));
             }
             Ok(())
@@ -651,10 +994,14 @@ impl DB {
     /// Each table's footer, index and bloom are opened and CRC-verified
     /// through the tier's backend (bounded reads — for an S3 tier a handful
     /// of range GETs, never a download), and the reader's own
-    /// `num_entries`/`max_seq`/key range are cross-checked against the
-    /// manifest's claims; any mismatch rejects the whole part with nothing
-    /// installed. Byte-level identity is NOT re-verified here — that is
-    /// [`export_part`](Self::export_part)'s job, priced honestly.
+    /// `num_entries`/`max_seq`/key range and klog size (0.24) are cross-checked
+    /// against the manifest's claims; any mismatch rejects the whole part with
+    /// nothing installed. An object already mounted on that tier, by any
+    /// family, or named twice by the part, is refused with
+    /// [`Exists`](OndaError::Exists) (0.24, spec § P.8). Byte-level identity
+    /// is NOT re-verified here — that is [`export_part`](Self::export_part)'s
+    /// job, priced honestly. A mount carries no periodic age: this database
+    /// never compacts it.
     pub fn attach_part_by_ref(
         &self,
         cf: &Arc<ColumnFamily>,
@@ -697,6 +1044,33 @@ impl DB {
         // Whole keyspace, for the same reason as `attach_part`.
         let _range = cf.range_locks.acquire_blocking(KeyRange::all());
 
+        // An object mounted twice would be two catalogued tables over the
+        // same bytes, each holding every entry (spec § P.8): refused, whether
+        // the earlier mount is in this family, another one, or this part.
+        let mut stems: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for t in &part.tables {
+            let object = t.object.as_deref().unwrap_or_default();
+            if !stems.insert(object) {
+                return Err(OndaError::Exists(format!(
+                    "attach_part_by_ref: the part names object {object:?} twice"
+                )));
+            }
+        }
+        let families: Vec<Arc<ColumnFamily>> = self.inner.cfs.read().values().cloned().collect();
+        for family in &families {
+            if let Some(m) = family.snapshot_ssts().into_iter().find(|m| {
+                m.tier.as_deref() == Some(tier) && m.object.as_deref().is_some_and(|o| stems.contains(o))
+            }) {
+                return Err(OndaError::Exists(format!(
+                    "attach_part_by_ref: object {:?} on tier {tier:?} is already mounted (table \
+                     id {} of family {:?})",
+                    m.object.as_deref().unwrap_or_default(),
+                    m.id,
+                    family.name()
+                )));
+            }
+        }
+
         // Stage and validate every table before installing anything.
         let mut staged: Vec<(Arc<SstHandle>, bool)> = Vec::new();
         let mut staged_bottom: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -712,20 +1086,25 @@ impl DB {
             // index and bloom — the same validation every reader open does.
             let reader = cf.open_reader_for(&meta)?;
             adopt_range_summary(&reader, &mut meta);
+            // The klog's size too (spec § P.8): the open measured it, and a
+            // claim that disagrees names other bytes than the reader found.
             if reader.num_entries() != t.num_entries
                 || reader.max_seq() != t.max_seq
                 || reader.min_key() != t.min_key.as_slice()
                 || reader.max_key() != t.max_key.as_slice()
+                || reader.klog_len() != t.klog_size
             {
                 return Err(OndaError::InvalidArgs(format!(
                     "attach_part_by_ref: object {:?} disagrees with the part \
-                     manifest (entries {} vs {}, max_seq {} vs {}) — wrong or \
-                     stale manifest",
+                     manifest (entries {} vs {}, max_seq {} vs {}, klog bytes {} vs {}) \
+                     — wrong or stale manifest",
                     t.object.as_deref().unwrap_or(""),
                     reader.num_entries(),
                     t.num_entries,
                     reader.max_seq(),
                     t.max_seq,
+                    reader.klog_len(),
+                    t.klog_size,
                 )));
             }
             meta.min_key = t.min_key.clone();
@@ -746,8 +1125,10 @@ impl DB {
             meta.max_seq = t.max_seq;
             meta.klog_size = t.klog_size;
             meta.vlog_size = t.vlog_size;
+            // Stamped only when partition-confined, as `attach_part` does.
             meta.partition = if at_bottom {
-                cf.partition_resolver_snapshot()?.name_of(&meta.min_key)
+                cf.partition_resolver_snapshot()?
+                    .confined_name(&meta.min_key, &meta.max_key, &cmp)?
             } else {
                 None
             };
@@ -820,45 +1201,17 @@ impl DB {
         let _parts_op = self.inner.begin_parts_op();
         let _pause = self.inner.pause_deletions();
 
-        let mut handles = cf.bottom_partition_handles(partition);
+        refuse_invalid_partition(partition)?;
+        let handles = cf.bottom_partition_handles(partition);
         if handles.is_empty() {
             return Err(OndaError::NotFound);
         }
-        // A fixed order, derived from the data rather than from however the
-        // level happened to be laid out, so the digest is reproducible.
-        handles.sort_by(|a, b| {
-            a.meta
-                .min_key
-                .cmp(&b.meta.min_key)
-                .then(a.meta.id.cmp(&b.meta.id))
-        });
 
         let mut tables = Vec::with_capacity(handles.len());
         for h in &handles {
-            let klog = cf.klog_path_for(&h.meta);
-            let vlog = vlog_path_for(&klog);
-            // Through the tier's own backend, so a part that lives on a remote
-            // tier exports without being brought local first.
-            let storage = cf.ctx.tiers.storage_for(h.meta.tier.as_deref());
-            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-            hash_file(storage.as_ref(), &klog, h.meta.klog_size, &mut hasher)?;
-            if h.meta.vlog_size > 0 {
-                hash_file(storage.as_ref(), &vlog, h.meta.vlog_size, &mut hasher)?;
-            }
-            let content: [u8; 32] = <sha2::Sha256 as sha2::Digest>::finalize(hasher).into();
-            tables.push(PartTable {
-                id: h.meta.id,
-                min_key: h.meta.min_key.clone(),
-                max_key: h.meta.max_key.clone(),
-                max_seq: h.meta.max_seq,
-                num_entries: h.meta.num_entries,
-                klog_size: h.meta.klog_size,
-                vlog_size: h.meta.vlog_size,
-                tier: h.meta.tier.clone(),
-                object: h.meta.object.clone(),
-                content,
-            });
+            tables.push(self.describe_table(cf, &h.meta)?);
         }
+        digest_order(&mut tables);
 
         Ok(PartManifest {
             cf: cf.name().to_string(),
@@ -868,11 +1221,77 @@ impl DB {
         })
     }
 
+    /// One table of an exported part, every field read from its bytes (spec
+    /// § P.4): `content` and both sizes from the files as storage holds them,
+    /// `max_seq` and `num_entries` from the footer, the keys from the index.
+    /// The catalog is only a cross-check — its `max_seq` is the point maximum
+    /// here and the maximum over fragments too in wavesdb, so a digest built
+    /// from it would differ between the engines for the same bytes. A size the
+    /// catalog disagrees with is `Corruption`.
+    fn describe_table(&self, cf: &ColumnFamily, meta: &SstMeta) -> Result<PartTable> {
+        let klog = cf.klog_path_for(meta);
+        let vlog = vlog_path_for(&klog);
+        // Through the tier's own backend, so a part that lives on a remote
+        // tier exports without being brought local first.
+        let storage = cf.ctx.tiers.storage_for(meta.tier.as_deref());
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        let klog_bytes = hash_file(storage.as_ref(), &klog, &mut hasher)?;
+        // The common profile's value files: the table's own `.vlog`, when the
+        // catalog names one. One the catalog names and storage lacks fails
+        // to open here, which is the error the spec asks for.
+        let value_bytes = if meta.vlog_size > 0 {
+            hash_file(storage.as_ref(), &vlog, &mut hasher)?
+        } else {
+            0
+        };
+        if klog_bytes != meta.klog_size || value_bytes != meta.vlog_size {
+            return Err(OndaError::Corruption(format!(
+                "table {} of {:?}: storage holds {klog_bytes} klog and {value_bytes} vlog bytes, \
+                 the catalog says {} and {}",
+                meta.id,
+                cf.name(),
+                meta.klog_size,
+                meta.vlog_size
+            )));
+        }
+        let content: [u8; 32] = <sha2::Sha256 as sha2::Digest>::finalize(hasher).into();
+        let reader = cf.open_reader_for(meta)?;
+        Ok(PartTable {
+            id: meta.id,
+            min_key: reader.min_key().to_vec(),
+            max_key: reader.max_key().to_vec(),
+            max_seq: reader.max_seq(),
+            num_entries: reader.num_entries(),
+            klog_size: klog_bytes,
+            vlog_size: value_bytes,
+            tier: meta.tier.clone(),
+            object: meta.object.clone(),
+            content,
+        })
+    }
+
     /// Freeze the bottom-level part for `partition` into `dir`: hard-link its
     /// files and write a one-part manifest slice, producing a standalone,
     /// independently-openable database directory (mirrors
     /// [`checkpoint`](Self::checkpoint)'s deletion-pause discipline so a
     /// concurrent compaction cannot unlink a file mid-freeze).
+    ///
+    /// Written in the order of spec § P.9 (0.24): [`FREEZE_INCOMPLETE_MARKER`]
+    /// first, made durable, then every file, then the `MANIFEST` (temp file,
+    /// fsync, rename, directory fsync), then the marker comes up. A freeze
+    /// that crashed or failed part-way leaves a directory [`DB::open`]
+    /// refuses: without the marker it would have no `MANIFEST` and open as an
+    /// **empty** database, whose new tables would take ids over the leftover
+    /// links. Retrying into the same directory is safe — each file is
+    /// unlinked and linked again — and is how such a directory is completed.
+    /// A table on a tier is read through its tier's backend and copied where
+    /// it cannot be linked; the slice is a default-tier database either way.
+    ///
+    /// Refused with [`Exists`](OndaError::Exists) if `dir` already holds a
+    /// `MANIFEST` without the marker (a completed freeze or any database); a
+    /// `MANIFEST` beside the marker is a freeze that died before its last
+    /// step, and the retry replaces it. Refused with [`InvalidArgs`](OndaError::InvalidArgs) for a
+    /// name that is not a partition name or a part on a shared tier.
     pub fn freeze_part(
         &self,
         cf: &Arc<ColumnFamily>,
@@ -880,6 +1299,7 @@ impl DB {
         dir: impl AsRef<Path>,
     ) -> Result<()> {
         self.inner.poison.check()?;
+        refuse_invalid_partition(partition)?;
         let _parts_op = self.inner.begin_parts_op();
         // Keep the part's files from being unlinked by a concurrent compaction
         // while we hard-link them (deferred deletion, same as checkpoint()).
@@ -909,26 +1329,54 @@ impl DB {
             )));
         }
         let dir = dir.as_ref();
+        let marker = dir.join(FREEZE_INCOMPLETE_MARKER);
+        if manifest_path(dir).exists() {
+            if !marker.exists() {
+                return Err(OndaError::Exists(format!(
+                    "{} already holds a MANIFEST; freeze into a fresh directory",
+                    dir.display()
+                )));
+            }
+            // A freeze that died between its MANIFEST and the marker's
+            // removal: the marker says the directory is still an unfinished
+            // freeze, which no open has used (open refuses it), so its
+            // MANIFEST is this operation's own stale output. Retrying redoes
+            // the whole freeze, and the new MANIFEST replaces it.
+            std::fs::remove_file(manifest_path(dir))?;
+            crate::util::sync_dir(dir)?;
+        }
+        // Step 1: the marker, durable before the first file is carried.
+        std::fs::create_dir_all(dir)?;
+        crate::util::sync_parent_dir(dir)?;
+        std::fs::File::create(&marker)?;
+        crate::util::sync_dir(dir)?;
         let cf_dir = dir.join(crate::format::cf_dir_name(cf.name()));
         std::fs::create_dir_all(&cf_dir)?;
+        crate::util::sync_dir(dir)?;
 
+        // Step 2: every file, each linked (or copied) and its directory
+        // entry made durable.
         let mut metas: Vec<SstMeta> = Vec::new();
         let mut max_id = 0u64;
         for h in &handles {
+            let storage = cf.tiers().storage_for(h.meta.tier.as_deref());
             let src_klog = cf.klog_path_for(&h.meta);
-            let src_vlog = vlog_path_for(&src_klog);
-            let dst_klog = cf_dir.join(format!("{}.klog", h.meta.id));
-            let dst_vlog = cf_dir.join(format!("{}.vlog", h.meta.id));
-            let _ = std::fs::remove_file(&dst_klog);
-            std::fs::hard_link(&src_klog, &dst_klog)?;
-            if Path::new(&src_vlog).exists() {
-                let _ = std::fs::remove_file(&dst_vlog);
-                std::fs::hard_link(&src_vlog, &dst_vlog)?;
+            let local = self.inner.tier_is_local(h.meta.tier.as_deref());
+            for (ext, src, size) in [
+                ("klog", src_klog.clone(), h.meta.klog_size),
+                ("vlog", vlog_path_for(&src_klog), h.meta.vlog_size),
+            ] {
+                if ext == "vlog" && size == 0 {
+                    continue;
+                }
+                let dst = cf_dir.join(format!("{}.{ext}", h.meta.id));
+                crate::maintenance::place_storage_file(storage.as_ref(), &src, &dst, local)?;
             }
             // The frozen copy is a self-contained default-tier snapshot, so drop
-            // any tier annotation (the files live at the default location here).
+            // any placement (the files live at the default location here).
             let mut meta = h.meta.clone();
             meta.tier = None;
+            meta.object = None;
             max_id = max_id.max(meta.id);
             metas.push(meta);
         }
@@ -975,7 +1423,11 @@ impl DB {
                 unified_id: None,
             }],
         };
+        // Step 3: the MANIFEST (temp file, fsync, rename, directory fsync).
         manifest.save(manifest_path(dir))?;
+        // Step 4: the marker comes up; the directory is a database.
+        std::fs::remove_file(&marker)?;
+        crate::util::sync_dir(dir)?;
         Ok(())
     }
 
@@ -1081,6 +1533,7 @@ impl crate::db::DbInner {
             return Err(OndaError::ReadOnly("database is read-only".into()));
         }
         self.poison.check()?;
+        refuse_invalid_partition(partition)?;
         let _parts_op = self.begin_parts_op();
         if !cf.tiers().is_known(tier) {
             return Err(OndaError::InvalidArgs(format!("unknown tier {tier:?}")));
@@ -1340,6 +1793,12 @@ impl crate::db::DbInner {
             // move can only make a part vanish (relocate then finds nothing and
             // is a no-op), never move stale data.
             for part in cf.bottom_parts() {
+                // A stamp from before 0.24 whose name is no longer a
+                // partition name is not addressable by any part operation;
+                // the policy pass passes over it rather than fail the pass.
+                if crate::config::validate_partition_name(&part.partition).is_err() {
+                    continue;
+                }
                 let Some(target) = eligible_part_target(rules, &part, now) else {
                     continue;
                 };
@@ -1586,16 +2045,6 @@ impl DB {
     }
 }
 
-/// Move `from` to `to`, falling back to copy + delete across filesystems.
-/// Give the file at `from` a second name, `to`: a hard link, or a copy where
-/// one cannot be made (another device). The caller retires `from`.
-fn link_or_copy(from: &str, to: &str) -> Result<()> {
-    if std::fs::hard_link(from, to).is_err() {
-        std::fs::copy(from, to)?;
-    }
-    Ok(())
-}
-
 /// Copy `from` on `src_storage` to `to` on `storage`, durably committing the
 /// destination before the manifest flip references it. For a local tier the
 /// [`StorageWriter`](crate::storage::StorageWriter) streams and fsyncs (file +
@@ -1689,16 +2138,18 @@ fn file_len(path: &str) -> u64 {
 /// allocate a multi-gigabyte buffer.
 const HASH_CHUNK: usize = 1 << 20;
 
-/// Feed `len` bytes of `path` into `hasher`, reading through `storage` so a
-/// tier-resident file is hashed where it lives rather than being copied local.
+/// Feed every byte of `path` into `hasher` and return how many there were,
+/// reading through `storage` so a tier-resident file is hashed where it lives
+/// rather than being copied local. The length is the file's, as storage
+/// reports it, never the catalog's (spec § P.4).
 fn hash_file(
     storage: &dyn crate::storage::Storage,
     path: &str,
-    len: u64,
     hasher: &mut sha2::Sha256,
-) -> Result<()> {
+) -> Result<u64> {
     use sha2::Digest as _;
     let handle = storage.open_read(path)?;
+    let len = handle.size()?;
     let mut buf = vec![0u8; HASH_CHUNK.min(len.max(1) as usize)];
     let mut off = 0u64;
     while off < len {
@@ -1708,21 +2159,46 @@ fn hash_file(
         hasher.update(&*chunk);
         off += n as u64;
     }
-    Ok(())
+    Ok(len)
 }
 
-/// SHA-256 over a canonical encoding of a part's tables.
+/// Put a part's tables in digest order (spec § P.4): `min_key` as unsigned
+/// bytes — not the comparator, so a tool that has not registered it can
+/// still reproduce the digest — then `content`, not the id, which is local to
+/// the exporting database and would bring that dependence back wherever two
+/// tables share a `min_key`.
+fn digest_order(tables: &mut [PartTable]) {
+    tables.sort_by(|a, b| {
+        a.min_key
+            .cmp(&b.min_key)
+            .then_with(|| a.content.cmp(&b.content))
+    });
+}
+
+/// The part digest's preamble (yoloDB 0.24, decision D-P1): the same in every
+/// engine, so equal bytes give equal digests whichever engine exported them.
+/// ondaDB 0.23 and earlier hashed `ondadb/part/v1`, so every digest changed.
+pub const PART_DIGEST_PREAMBLE: &[u8; 14] = b"yolodb/part/v1";
+
+/// The part digest (spec § P.4) over `tables`, which the caller has put in
+/// digest order (`min_key` as bytes, then `content`):
 ///
-/// Length-prefixed, fixed field order, big-endian lengths: two different table
-/// lists cannot produce the same byte stream by shifting a boundary, which is
-/// the classic way a naive concatenation becomes forgeable. The file **id** is
-/// deliberately excluded — it is local to the exporting database, and
-/// including it would make the same bytes hash differently on two machines,
-/// defeating the entire purpose.
-fn part_digest(tables: &[PartTable]) -> [u8; 32] {
+/// ```text
+/// SHA-256( "yolodb/part/v1" ‖ u64be(count) ‖ for each table:
+///          content ‖ u64be(max_seq) ‖ u64be(num_entries) ‖ u64be(klog bytes)
+///          ‖ u64be(value bytes) ‖ u64be(len) ‖ min_key ‖ u64be(len) ‖ max_key )
+/// ```
+///
+/// Length-prefixed, fixed field order, big-endian: two different table lists
+/// cannot produce the same byte stream by shifting a boundary, which is the
+/// classic way a naive concatenation becomes forgeable. The file **id**,
+/// tier and object are deliberately excluded — they are local to the
+/// exporting database, and including them would make the same bytes hash
+/// differently on two machines, defeating the entire purpose.
+pub(crate) fn part_digest(tables: &[PartTable]) -> [u8; 32] {
     use sha2::Digest as _;
     let mut h = sha2::Sha256::new();
-    h.update(b"ondadb/part/v1");
+    h.update(PART_DIGEST_PREAMBLE);
     h.update((tables.len() as u64).to_be_bytes());
     for t in tables {
         h.update(t.content);
@@ -1736,6 +2212,87 @@ fn part_digest(tables: &[PartTable]) -> [u8; 32] {
         h.update(&t.max_key);
     }
     h.finalize().into()
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::{digest_order, part_digest, PartTable};
+
+    fn hex(d: [u8; 32]) -> String {
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn table(id: u64, min: &[u8], content: u8) -> PartTable {
+        PartTable {
+            id,
+            min_key: min.to_vec(),
+            max_key: b"z".to_vec(),
+            max_seq: 7,
+            num_entries: 2,
+            klog_size: 100,
+            vlog_size: 0,
+            tier: None,
+            object: None,
+            content: [content; 32],
+        }
+    }
+
+    /// The spec's check values (yoloDB 0.24, § P.4).
+    #[test]
+    fn the_spec_check_values() {
+        assert_eq!(
+            hex(part_digest(&[])),
+            "4ec8b4316601ed284adee3359d3d1300d46d6290c2e3293ecea96e569ad89fc5",
+            "no tables: the 22 bytes \"yolodb/part/v1\" || 00x8"
+        );
+        let one = PartTable {
+            id: 99,
+            min_key: b"a".to_vec(),
+            max_key: b"b".to_vec(),
+            max_seq: 7,
+            num_entries: 2,
+            klog_size: 100,
+            vlog_size: 0,
+            tier: Some("cold".into()),
+            object: Some("cf-x/0000000000000001-99".into()),
+            content: [0x11; 32],
+        };
+        assert_eq!(
+            hex(part_digest(std::slice::from_ref(&one))),
+            "19620fbb8ff944bdc7fa3d478315ead8fbb408d0ee219a94539b736a7fe9d9e8"
+        );
+        // Id, tier and object are not part of the identity.
+        let elsewhere = PartTable {
+            id: 1,
+            tier: None,
+            object: None,
+            ..one.clone()
+        };
+        assert_eq!(part_digest(&[one]), part_digest(&[elsewhere]));
+    }
+
+    /// Ordered by `min_key` as bytes, then by `content` — never by id, so two
+    /// databases that hold the same tables under other ids agree.
+    #[test]
+    fn digest_order_is_min_key_then_content_never_id() {
+        let mut a = vec![table(1, b"k", 0x22), table(2, b"k", 0x11), table(3, b"a", 0x33)];
+        let mut b = vec![table(9, b"k", 0x11), table(7, b"a", 0x33), table(8, b"k", 0x22)];
+        digest_order(&mut a);
+        digest_order(&mut b);
+        let order = |v: &[PartTable]| -> Vec<(Vec<u8>, u8)> {
+            v.iter().map(|t| (t.min_key.clone(), t.content[0])).collect()
+        };
+        assert_eq!(
+            order(&a),
+            vec![(b"a".to_vec(), 0x33), (b"k".to_vec(), 0x11), (b"k".to_vec(), 0x22)]
+        );
+        assert_eq!(order(&a), order(&b));
+        assert_eq!(part_digest(&a), part_digest(&b));
+        // Bytes, not a comparator: 0xff sorts after every ASCII key.
+        let mut c = vec![table(1, &[0xff], 0), table(2, b"z", 0)];
+        digest_order(&mut c);
+        assert_eq!(c[0].min_key, b"z");
+    }
 }
 
 #[cfg(test)]

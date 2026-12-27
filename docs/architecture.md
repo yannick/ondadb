@@ -903,14 +903,21 @@ GET, a warm one is free.
 A **part** is one partition's set of bottom-level SSTable file pairs. Like
 ClickHouse's parts, it is the unit of backup, retention and tiering:
 
-- `DB::detach_part(cf, partition) → DetachedPart` — removes the part's
-  tables from the catalog in one atomic manifest record, then moves the file
-  pairs to `<cf-dir>/detached/<partition>`. **Not snapshot-consistent**: new
+- `DB::detach_part(cf, partition) → DetachedPart` — links the part's file
+  pairs into `<cf-dir>/detached/<partition>` under a `.detach-incomplete`
+  marker (links and directory fsynced, marker removed and fsynced), **then**
+  removes its tables from the catalog in one atomic manifest record, then
+  retires the originals (yoloDB 0.24, spec § P.6; the order was the reverse
+  before, and a crash between the two let the open's orphan sweep delete the
+  part). **Not snapshot-consistent**: new
   reads stop seeing the range regardless of their snapshot seq. Iterators
   opened *before* the detach keep working — they pin the part's
   `Arc<SstHandle>` and loaded blocks (the same property compaction relies on
   when unlinking inputs under open iterators).
-- `DB::attach_part(cf, dir)` — validates every `.klog` in `dir` (footer
+- `DB::attach_part(cf, dir)` — refuses a `dir` holding `.detach-incomplete`,
+  takes exactly the entries named `<id>.klog`, refuses a table of the other
+  body profile or one using a capability the database has not enabled before
+  copying anything, and validates every table (footer
   magic + CRCs via a reader open) and requires **same lineage**: a table's
   `max_seq` must not exceed the current visible sequence (foreign databases
   are rejected; cross-DB attach with seq remapping is future work). Files
@@ -919,8 +926,9 @@ ClickHouse's parts, it is the unit of backup, retention and tiering:
   staged earlier in the same attach; overlapping input is routed to L0.
   All-or-nothing:
   any rejection cleans up the copies before anything is installed.
-- `DB::freeze_part(cf, partition, dir)` — hard-links the part's files and
-  writes a one-part manifest slice, producing a standalone, independently
+- `DB::freeze_part(cf, partition, dir)` — writes `.freeze-incomplete` (which
+  `DB::open` refuses), hard-links the part's files and writes a one-part
+  manifest slice, then removes the marker, producing a standalone, independently
   openable database directory; runs under `pause_deletions` (checkpoint's
   discipline) so compaction cannot unlink a file mid-freeze. The live part
   is untouched.
