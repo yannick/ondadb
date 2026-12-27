@@ -23,6 +23,7 @@ fn opts(alg: Compression, n: usize, klog_threshold: usize, block_size: usize) ->
         restart_interval: 8,
         extended_entries: false,
         prefix_delta: false,
+        vlog: Default::default(),
     }
 }
 
@@ -1185,6 +1186,7 @@ fn extended_opts(use_btree: bool, restarts: bool) -> WriterOptions {
         restart_interval: if restarts { 8 } else { 1 },
         extended_entries: true,
         prefix_delta: false,
+        vlog: Default::default(),
     }
 }
 

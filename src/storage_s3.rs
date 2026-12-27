@@ -1001,6 +1001,7 @@ mod tests {
                 restart_interval: 8,
                 extended_entries: false,
                 prefix_delta: false,
+                vlog: Default::default(),
             },
         )
         .unwrap();

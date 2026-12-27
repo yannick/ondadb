@@ -111,6 +111,7 @@ pub(crate) mod txn_lock;
 pub mod unified;
 pub mod upgrade;
 pub mod util;
+pub mod value_file;
 pub mod wal;
 #[cfg(feature = "waves08")]
 pub mod waves08;

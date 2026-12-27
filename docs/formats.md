@@ -36,8 +36,12 @@ everywhere is `(user_key asc via the CF comparator, seq desc)` —
 
 Entry flag bits (`format::flags`, shared by WAL + SSTable):
 `TOMBSTONE=0x01, HAS_TTL=0x02, HAS_VLOG=0x04, SINGLE_DELETE=0x10`.
-`KNOWN_ENTRY_FLAGS = 0x17` is the whole mask; `0x08` is **reserved-unknown**
-(it named a `DELTA_SEQ` encoding no writer ever produced). Flags are modifiers,
+`KNOWN_ENTRY_FLAGS = 0x17` is the mask every entry may carry. `0x08` is
+`VLOG_GROUPED` (0.24, row V2; wavesdb's `FlagVlogGrouped`, shared): valid
+only in an SSTable entry of a table whose footer declares
+`CAP_VLOG_GROUPS_PER_TABLE`, and only beside `HAS_VLOG` (§ Grouped value
+pointer); `Corruption` anywhere else, every WAL record included. It once
+named a `DELTA_SEQ` encoding no writer ever produced. Flags are modifiers,
 never an extensibility mechanism — new record semantics get a record *kind*,
 not a spare bit.
 
@@ -94,9 +98,21 @@ own bytes use in its footer's capability word (§ Footer).
 | `1 << 7` | `CAP_MANAGED_MODE` | managed sequence mode (§ Managed-sequence state); taken only by the open that creates the database |
 | `1 << 11` | `CAP_WAL_FLOOR` | the unified WAL's replay floor (§ Replay floor) |
 | `1 << 12` | `CAP_PREPARED_RANGE_DELETES` | 3.2 with 1.2 — a prepare frame may hold range deletes (§ Kinds 16–18); implies `CAP_TXN_DECISIONS` and `CAP_RANGE_DELETES`; taken by the first such `Txn::prepare` |
+| `1 << 13` | `CAP_VLOG_DICTIONARIES` | 0.24 — a per-table `.vlog` may carry a dictionary and codec-7 frames (§ Value-file dictionaries); table- and database-level |
+| `1 << 14` | `CAP_VLOG_GROUPS_PER_TABLE` | 0.24 — a per-table `.vlog` may carry group frames, addressed by grouped entries (§ Value-file groups); table- and database-level |
 
-`KNOWN_CAPS = 0x18FF` (bits 8–10 are wavesdb's native profile, in the
-registry). The values are an interoperability contract with wavesdb:
+`KNOWN_CAPS = 0x18FF` through 0.23 and `0x78FF` from 0.24 (bits 8–10 are
+wavesdb's native profile, in the registry).
+
+Bits 13 and 14 are common-profile only. Each is taken automatically, through
+the enable protocol below, when a family is created or altered
+(`DB::create_column_family(s)`, `DB::alter_column_family`) with config tag 36
+(bit 13) or tag 38 (bit 14) non-zero — the `CAP_MERGE_OPERANDS` precedent —
+and a writer uses one only while the database holds it
+(`ColumnFamily::value_file_opts`). Neither bit implies another, and neither
+needs `CAP_EXTENDED_RECORDS` in a footer. Either bit beside
+`CAP_WAVES08_BODIES` in a catalog word is `UnsupportedFormat`; in a footer
+word, either bit beside bit 9 or bit 10 is `Corruption`. The values are an interoperability contract with wavesdb:
 a bit is never renumbered, only retired. Enabling is **one-way and idempotent**.
 A bit outside `KNOWN_CAPS` in a manifest or a footer is `UnsupportedFormat`.
 
@@ -482,6 +498,25 @@ flags u8 | key_len uvarint | val_len uvarint | seq uvarint
 Entries are appended in internal order; each block's index separator is the
 block's **last** `(user_key, seq)` (shortened under a bytewise comparator).
 
+**Grouped value pointer** (`CAP_VLOG_GROUPS_PER_TABLE`, 0.24). In a table
+whose footer declares bit 14, an entry may set `VLOG_GROUPED` (`0x08`) — in
+the flags byte of the base layout, or in the modifier word of the extended and
+prefix-delta layouts — always together with `HAS_VLOG`. In every layout its
+value suffix then becomes:
+
+```
+| vlog_off u64 | in_group_off uvarint
+```
+
+`vlog_off` addresses a group frame (§ Value-file groups), `val_len` is the
+member's raw length, and the member is
+`payload[in_group_off .. in_group_off + val_len]`. `0x08` without footer bit
+14, or without `HAS_VLOG`, is `Corruption`. This is wavesdb's
+`FlagVlogGrouped` with an 8-byte pointer in place of its 16-byte
+`(blob_id, offset)`. `DecEntry` keeps the group frame in `vlog_off` and the
+flag in `flags`; the in-group offset is re-read from the block
+(`DecEntry::in_group`), so the decoded entry stays the size it was.
+
 #### Extended entry layout (`CAP_EXTENDED_RECORDS` in the footer word)
 
 When the footer declares `CAP_EXTENDED_RECORDS`, **every** data-block entry in
@@ -637,17 +672,25 @@ A 32-byte header, then concatenated per-value frames addressed by `vlog_off`
 (the frame's absolute file offset, so every offset is ≥ 32):
 
 ```
-header:  0 magic "YOLODBVL" | 8 version u32 = 1 | 12 flags u32 = 0
-        | 16 reserved [12] = 0 | 28 crc32c u32 over bytes 0..28
-frame:   [crc32c(stored) u32][codec u8][stored_len u32][stored]     (9-byte header)
+header:      0 magic "YOLODBVL" | 8 version u32 = 1 | 12 flags u32
+            | 16 dict_off u64 (flag 0x1, else 0) | 24 dict_len u32 (flag 0x1, else 0)
+            | 28 crc32c u32 over bytes 0..28
+frame:       [crc32c(stored) u32][codec u8][stored_len u32][stored]                (9-byte header)
+dictionary:  [crc32c(dict) u32][dict_len u32][dict]                                (8-byte header, 0.24)
+group:       [crc32c(stored) u32][codec u8][stored_len u32][raw_len u32][stored]   (13-byte header, 0.24)
 ```
 
 The header is written when the writer creates the file (on its first large
 value) and validated by the reader on its first vlog access — magic and CRC
 `Corruption`, version and flags `UnsupportedFormat`, reserved bytes `Corruption`
 — once per open reader, like the block and frame checksums. A frame offset below
-32 is `Corruption`. The `flags` word is reserved for per-file dictionaries and
-compression groups (plan C step 2); no bit is assigned in epoch 1.
+32 is `Corruption`.
+
+The `flags` word was 0 through 0.23. Since 0.24 it may carry two flags: `0x1`,
+a dictionary (§ Value-file dictionaries), under footer bit 13; `0x2`, groups
+(§ Value-file groups), under footer bit 14. Any other bit is
+`UnsupportedFormat`. The reader checks the flags against its table's footer
+word (`sst::check_vlog_header`).
 
 The payload is the value compressed with `codec`, or the raw value with codec
 `0` when compression would not shrink it — so **the stored length never exceeds
@@ -664,7 +707,100 @@ uses, and the same limit: a frame is re-verified when the table is re-opened, no
 when it is re-read. A frame that fails is never marked, so corruption keeps being
 reported on every subsequent read.
 
-Epoch 1 has exactly one frame format (0.9 had two, selected by a footer flag).
+Epoch 1 has exactly one **value** frame format (0.9 had two, selected by a
+footer flag). The dictionary frame and the group frame below are additional
+frame kinds that the header flags announce. The shared decoding — header
+rules, dictionary loading, codec 7, the group header — lives in
+`value_file.rs`, outside the `waves08` feature; wavesdb's shared blob files
+(`waves08::blob`) use the same code.
+
+#### Value-file dictionaries (`CAP_VLOG_DICTIONARIES`, 0.24)
+
+With header flag `0x1`, bytes 16..28 carry `dict_off u64` (the offset of the
+dictionary **frame**, that is, of its CRC word) and `dict_len u32` (the
+dictionary's byte length). Without the flag those 12 bytes are zero. The file
+holds exactly one dictionary frame, `crc32c(dict) u32 | dict_len u32 | dict`,
+stored raw.
+
+- `dict` is a zstd dictionary in the format of **RFC 8878 § 5**: the magic
+  `0xEC30A437` (bytes `37 A4 30 EC`), a non-zero dictionary id, entropy tables,
+  then content. A raw-content dictionary is not allowed. The training
+  algorithm is not format; ondaDB trains with libzstd's `ZDICT`
+  (`zstd::dict::from_samples`).
+- A value frame or group frame with codec 7 is a zstd frame compressed with
+  this dictionary. Its frame header either omits the dictionary id or carries
+  this dictionary's.
+
+Writer rules (`sst::Writer`, `value_file::VlogDictionary`): at most one
+dictionary frame, at a frame boundary outside any open group, at offset ≥ 32;
+codec-7 frames only after it, and only for values whose configured codec is
+zstd (3); at most 64 MiB. **A value file never refers to a dictionary in
+another file**: one flush or compaction trains once (from its first
+`vlog_dictionary_train_bytes` of zstd values, default 2 MiB, written plain
+while it samples) and every later table of the job embeds its own copy, at
+offset 32. That keeps every table, and therefore every part, self-contained.
+
+Reader rule: the dictionary is loaded once per open reader, the first time a
+codec-7 frame is decoded (`Reader::vlog_dictionary`), after its frame is
+bounded against the file, its length checked against the header and its CRC
+verified.
+
+#### Value-file groups (`CAP_VLOG_GROUPS_PER_TABLE`, 0.24)
+
+With header flag `0x2`, the file holds at least one group frame,
+`crc32c(stored) u32 | codec u8 | stored_len u32 | raw_len u32 | stored`. The
+payload is the concatenation of every member value's raw bytes, with no
+lengths and no separators; `stored` is the payload encoded with `codec`; the
+CRC covers `stored`; `0 < stored_len ≤ raw_len ≤ 64 MiB`; `codec` may be 7
+only in a file with flag `0x1`.
+
+Grouped entries address the group frame by its offset (§ Grouped value
+pointer). Which values are grouped and when a group closes is the writer's
+choice: ondaDB groups a separated value when `2 × val_len ≤ vlog_group_bytes`
+(tag 38; wavesdb's `shouldGroup`), and closes the open group before it would
+pass the target, when a value with a different codec (or dictionary use)
+arrives, when an ungrouped value or the dictionary frame is written, and when
+the file is finished. Only the half-target bound and the 64 MiB limit are
+format. A decompressed group is kept (the last group each thread read, and the
+block cache when the family caches vlog values that large), so a scan
+decompresses each group once.
+
+#### Sealing a `.vlog` that uses either flag
+
+The header is written at creation with flags 0, as always. `Writer::finish`
+then, in order: closes any open group and flushes; if the file holds a
+dictionary or a group, rewrites the header **in place** at offset 0 (flags,
+`dict_off`, `dict_len`, CRC); fsyncs the `.vlog`; and only then writes the klog
+footer, fsyncs the klog and the directory — the catalog edit follows, as for
+every table (invariant 1). No klog that points into the file exists before
+that, so a reader never sees an unsealed header. The footer declares bit 13
+iff the header sets `0x1`, and bit 14 iff some entry is grouped (then the
+header sets `0x2`).
+
+#### Value-file errors
+
+| Condition | Error |
+|---|---|
+| header flag outside `0x3` | `UnsupportedFormat` |
+| flag `0x1` without footer bit 13, flag `0x2` without footer bit 14 | `Corruption` |
+| bytes 16..28 non-zero without `0x1` | `Corruption` |
+| with `0x1`: `dict_off < 32`, `dict_len = 0`, `dict_len > 64 MiB`, or the frame outside the file | `Corruption` |
+| the frame's `dict_len` unequal to the header's, or a dictionary CRC mismatch | `Corruption` |
+| a dictionary without the RFC 8878 magic (or with id 0), or one the decoder rejects | `Corruption` |
+| a codec-7 frame in a file without `0x1`, or naming another dictionary id | `Corruption` |
+| a grouped entry without footer bit 14 or without `HAS_VLOG`, or pointing into a file without `0x2` | `Corruption` |
+| a group frame with a length outside `0 < stored_len ≤ raw_len ≤ 64 MiB` | `Corruption` |
+| `in_group_off + val_len > raw_len`, checked **before** decompressing | `Corruption` |
+| a group CRC mismatch, or a decompressed length ≠ `raw_len` | `Corruption` |
+| codec 7 in a klog block frame, or as a configured codec (config tags 2, 13, 17) | `Corruption` |
+| bit 13 or 14 in a footer word beside bit 9 or 10 | `Corruption` |
+| bit 13 or 14 in a catalog word beside bit 10 | `UnsupportedFormat` |
+
+Every dictionary frame and group frame is CRC-checked at least once per open
+reader, like a value frame. Each row has a test in `tests/vlog_extras.rs`
+(`header_rows`, `codec7_without_a_dictionary`, `group_rows`, `footer_rows`)
+or beside its decoder; the frozen files are `tests/fixtures/epoch1-vlog/`
+(`tests/epoch1_vlog_corpus.rs`).
 
 ### Index
 
@@ -872,7 +1008,7 @@ hash id other than 1 as `UnsupportedFormat` (0 is 0.9's FNV) and `m` outside
 | 4 | **burned** (0.9 LZ4-fast / wavesdb zstd) — `UnsupportedFormat` |
 | 5 | raw deflate |
 | 6 | raw LZ4 block — `Compression::Lz4` and `Lz4Fast` both write it |
-| 7 | zstd with a per-file dictionary — reserved (step 2) |
+| 7 | zstd with the file's dictionary — value and group frames only: in a per-table `.vlog` under `CAP_VLOG_DICTIONARIES` (§ Value-file dictionaries), in a wavesdb shared blob file under `CAP_VALUES_SHARED_BLOBS`. Never in a klog block, never a configured codec: there it is `Corruption` |
 | 8 | brotli — reserved |
 
 `Compression` is an API enum; `Compression::codec_id` / `from_codec_id` are the

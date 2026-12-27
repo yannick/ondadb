@@ -55,6 +55,40 @@ pub struct WriterOptions {
     /// `extended_entries`, which it implies — the delta layout is defined only
     /// over the extended entry, so `finish` declares both.
     pub prefix_delta: bool,
+    /// Dictionaries and compression groups in this table's `.vlog` (0.24,
+    /// row V2). The default writes neither. The caller sets them only while
+    /// the database holds the capability bits they need
+    /// ([`CAP_VLOG_DICTIONARIES`](crate::format::CAP_VLOG_DICTIONARIES),
+    /// [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE)).
+    pub vlog: ValueFileOptions,
+}
+
+/// A table's value-file extras (0.24, row V2): what a writer may put in its
+/// `.vlog` beyond plain value frames.
+#[derive(Clone, Debug, Default)]
+pub struct ValueFileOptions {
+    /// Raw target size of a compression group (config tag 38); 0 groups
+    /// nothing. A value is grouped when `2 * len <= group_bytes`, and a group
+    /// closes before it would pass the target. Clamped to 64 MiB.
+    pub group_bytes: usize,
+    /// The job's dictionary trainer (config tags 36 and 37), shared by every
+    /// writer of one flush or compaction; `None` writes no dictionary.
+    /// Applies only to values whose codec is zstd.
+    pub dictionary: Option<Arc<crate::value_file::VlogDictionary>>,
+}
+
+/// The compression group a writer is filling.
+struct OpenGroup {
+    /// The group frame's offset: where the vlog stood when the group opened.
+    /// Nothing else is written to the vlog while a group is open, so this is
+    /// where its frame will land.
+    off: u64,
+    /// The configured codec of every member.
+    alg: Compression,
+    /// Whether the frame is coded against the file's dictionary (codec 7).
+    dict: bool,
+    /// The members' raw bytes, concatenated.
+    buf: Vec<u8>,
 }
 
 /// Fan-out (entries per node) for the B+tree index.
@@ -165,6 +199,14 @@ pub struct Writer {
     /// capability word can declare `CAP_MERGE_OPERANDS` for exactly the tables
     /// that carry one.
     wrote_merge: bool,
+    /// The open compression group, if any.
+    group: Option<OpenGroup>,
+    /// Whether any group frame (and so any grouped entry) was written.
+    wrote_group: bool,
+    /// The dictionary this file embeds, with its compressor, once written.
+    dict: Option<(Arc<crate::value_file::TrainedDict>, zstd::bulk::Compressor<'static>)>,
+    /// `(offset, length)` of the dictionary frame this file holds.
+    dict_frame: Option<(u64, u32)>,
 }
 
 impl std::fmt::Debug for Writer {
@@ -246,6 +288,10 @@ impl Writer {
         if opts.klog_value_threshold == 0 {
             opts.klog_value_threshold = 512;
         }
+        opts.vlog.group_bytes = opts
+            .vlog
+            .group_bytes
+            .min(crate::format::vlog_header::MAX_GROUP_BYTES as usize);
         let f = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -294,6 +340,10 @@ impl Writer {
             pending_block: false,
             range_fragments: Vec::new(),
             wrote_merge: false,
+            group: None,
+            wrote_group: false,
+            dict: None,
+            dict_frame: None,
             finished: false,
         })
     }
@@ -400,8 +450,9 @@ impl Writer {
 
         let mut has_vlog = false;
         let mut vlog_off = 0u64;
+        let mut in_group = None;
         if !tombstone && value.len() >= self.opts.klog_value_threshold {
-            vlog_off = self.write_vlog(value, alg)?;
+            (vlog_off, in_group) = self.write_separated(value, alg)?;
             has_vlog = true;
         }
 
@@ -424,6 +475,7 @@ impl Writer {
                 kind,
                 has_vlog,
                 vlog_off,
+                in_group,
             );
             self.prev_key.clear();
             self.prev_key.extend_from_slice(user_key);
@@ -439,6 +491,7 @@ impl Writer {
                 kind,
                 has_vlog,
                 vlog_off,
+                in_group,
             );
         }
         self.num_entries += 1;
@@ -460,41 +513,174 @@ impl Writer {
         Ok(())
     }
 
+    /// Create the vlog on first use, with its 32-byte header at flags 0
+    /// ([`crate::format::vlog_header`]); frame offsets are absolute, so
+    /// every frame starts at or after [`VLOG_HEADER_LEN`]. A writer that
+    /// later writes a dictionary or a group rewrites the header when it
+    /// seals the file ([`finish`](Self::finish)).
+    fn ensure_vlog(&mut self) -> Result<()> {
+        if self.vlog.is_some() {
+            return Ok(());
+        }
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&self.vlog_path)?;
+        let mut w = BufWriter::with_capacity(256 << 10, f);
+        let header = encode_vlog_header();
+        crate::ioctrl::charge(&self.limiter, header.len() as u64);
+        w.write_all(&header)?;
+        self.vlog = Some(w);
+        self.vlog_off = VLOG_HEADER_LEN as u64;
+        Ok(())
+    }
+
+    /// Write a separated value: into the open compression group when the
+    /// value qualifies, else as its own frame. Returns the frame offset the
+    /// entry points at and, for a grouped value, its offset in the group.
+    fn write_separated(&mut self, value: &[u8], alg: Compression) -> Result<(u64, Option<u64>)> {
+        if alg == Compression::Zstd {
+            if let Some(job) = self.opts.vlog.dictionary.clone() {
+                if job.collecting() {
+                    job.sample(value);
+                }
+                self.adopt_dictionary(&job)?;
+            }
+        }
+        let group_bytes = self.opts.vlog.group_bytes;
+        if group_bytes > 0 && value.len().saturating_mul(2) <= group_bytes {
+            return self.add_to_group(value, alg, group_bytes);
+        }
+        // An ungrouped value closes the open group: its frame must not land
+        // inside the region the group's frame will occupy.
+        self.close_group()?;
+        Ok((self.write_vlog(value, alg)?, None))
+    }
+
+    /// Embed the job's dictionary in this file once it is trained: close any
+    /// open group (the dictionary frame lies outside every group), then
+    /// write the dictionary frame at the current frame boundary. Every later
+    /// zstd frame of this file is coded against it (codec 7).
+    fn adopt_dictionary(&mut self, job: &crate::value_file::VlogDictionary) -> Result<()> {
+        if self.dict.is_some() {
+            return Ok(());
+        }
+        let Some(trained) = job.ready() else {
+            return Ok(());
+        };
+        let compressor =
+            zstd::bulk::Compressor::with_dictionary(crate::compress::ZSTD_LEVEL, &trained.bytes)
+                .map_err(|e| OndaError::InvalidArgs(format!("zstd dictionary: {e}")))?;
+        self.close_group()?;
+        self.ensure_vlog()?;
+        let frame = crate::value_file::encode_dict_frame(&trained.bytes);
+        crate::ioctrl::charge(&self.limiter, frame.len() as u64);
+        self.vlog.as_mut().unwrap().write_all(&frame)?;
+        self.dict_frame = Some((self.vlog_off, trained.bytes.len() as u32));
+        self.vlog_off += frame.len() as u64;
+        self.dict = Some((trained, compressor));
+        Ok(())
+    }
+
+    /// The stored payload and codec id of `raw` under `alg`: the file's
+    /// dictionary for zstd once it has one (codec 7), the plain codec
+    /// otherwise, and the raw bytes with codec 0 when compression would not
+    /// shrink them — so a stored length never exceeds the raw one.
+    fn encode_payload(&mut self, raw: &[u8], alg: Compression) -> Result<(u8, Option<Vec<u8>>)> {
+        if alg == Compression::None || raw.is_empty() {
+            return Ok((crate::format::codec::NONE, None));
+        }
+        let (codec, c) = match (&mut self.dict, alg) {
+            (Some((_, compressor)), Compression::Zstd) => (
+                crate::format::codec::ZSTD_DICT,
+                compressor
+                    .compress(raw)
+                    .map_err(|e| OndaError::Corruption(format!("zstd compress: {e}")))?,
+            ),
+            _ => (alg.codec_id(), do_compress(alg, raw)?),
+        };
+        if !c.is_empty() && c.len() < raw.len() {
+            Ok((codec, Some(c)))
+        } else {
+            Ok((crate::format::codec::NONE, None))
+        }
+    }
+
+    /// Append `value` to the open group, opening one (or closing the open one
+    /// first) as needed. A group holds one codec; it closes before it would
+    /// pass `group_bytes`, which the writer clamps to 64 MiB — the format's
+    /// bound on a group's raw length.
+    fn add_to_group(
+        &mut self,
+        value: &[u8],
+        alg: Compression,
+        group_bytes: usize,
+    ) -> Result<(u64, Option<u64>)> {
+        let dict = alg == Compression::Zstd && self.dict.is_some();
+        if let Some(g) = &self.group {
+            if g.alg != alg || g.dict != dict || g.buf.len() + value.len() > group_bytes {
+                self.close_group()?;
+            }
+        }
+        if self.group.is_none() {
+            self.ensure_vlog()?;
+            self.group = Some(OpenGroup {
+                off: self.vlog_off,
+                alg,
+                dict,
+                buf: Vec::with_capacity(group_bytes.min(1 << 20)),
+            });
+        }
+        let g = self.group.as_mut().unwrap();
+        let at = g.buf.len() as u64;
+        let off = g.off;
+        g.buf.extend_from_slice(value);
+        if g.buf.len() >= group_bytes {
+            self.close_group()?;
+        }
+        Ok((off, Some(at)))
+    }
+
+    /// Write the open group's frame, `crc32c(stored) | codec | stored_len |
+    /// raw_len | stored`, at the offset its members already point to.
+    fn close_group(&mut self) -> Result<()> {
+        let Some(g) = self.group.take() else {
+            return Ok(());
+        };
+        debug_assert_eq!(g.off, self.vlog_off, "nothing is written while a group is open");
+        let (codec, payload) = self.encode_payload(&g.buf, g.alg)?;
+        let stored: &[u8] = payload.as_deref().unwrap_or(&g.buf);
+        let raw_len = u32::try_from(g.buf.len())
+            .ok()
+            .filter(|&n| n <= crate::format::vlog_header::MAX_GROUP_BYTES)
+            .ok_or_else(|| OndaError::TooLarge(format!("a group of {} bytes", g.buf.len())))?;
+        let hdr = crate::value_file::encode_group_header(
+            checksum(stored),
+            codec,
+            stored.len() as u32,
+            raw_len,
+        );
+        crate::ioctrl::charge(&self.limiter, (hdr.len() + stored.len()) as u64);
+        let w = self.vlog.as_mut().unwrap();
+        w.write_all(&hdr)?;
+        w.write_all(stored)?;
+        self.vlog_off += (hdr.len() + stored.len()) as u64;
+        self.wrote_group = true;
+        Ok(())
+    }
+
     /// Append a value to the vlog as a frame
     /// `[crc32c u32 LE][codec u8][stored_len u32 LE][stored]` and return the
-    /// frame's start offset. The payload is `value` compressed with `alg`,
-    /// stored raw (`alg = None`) when compression would not shrink it. The
+    /// frame's start offset. The payload is `value` compressed with `alg`
+    /// (against the file's dictionary, codec 7, when it has one and `alg` is
+    /// zstd), stored raw (codec 0) when compression would not shrink it. The
     /// crc covers the stored payload, matching the checksum coverage klog
-    /// blocks already have.
-    ///
-    /// The file is created on the first large value with its 32-byte header
-    /// ([`crate::format::vlog_header`]) ahead of the first frame; frame offsets
-    /// are absolute, so every offset this returns is at least
-    /// [`VLOG_HEADER_LEN`].
+    /// blocks already have. No group is open when this is called.
     fn write_vlog(&mut self, value: &[u8], alg: Compression) -> Result<u64> {
-        if self.vlog.is_none() {
-            let f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&self.vlog_path)?;
-            let mut w = BufWriter::with_capacity(256 << 10, f);
-            let header = encode_vlog_header();
-            crate::ioctrl::charge(&self.limiter, header.len() as u64);
-            w.write_all(&header)?;
-            self.vlog = Some(w);
-            self.vlog_off = VLOG_HEADER_LEN as u64;
-        }
-        let (used_alg, payload) = if alg == Compression::None {
-            (Compression::None, None)
-        } else {
-            let c = do_compress(alg, value)?;
-            if c.len() < value.len() {
-                (alg, Some(c))
-            } else {
-                (Compression::None, None)
-            }
-        };
+        debug_assert!(self.group.is_none());
+        self.ensure_vlog()?;
+        let (codec, payload) = self.encode_payload(value, alg)?;
         let stored: &[u8] = payload.as_deref().unwrap_or(value);
         // Refuse before writing anything: a truncated length field would
         // corrupt this frame and every frame after it (see `vlog_stored_len`).
@@ -502,7 +688,7 @@ impl Writer {
         let off = self.vlog_off;
         let mut hdr = [0u8; VLOG_FRAME_HDR_LEN];
         put_u32(&mut hdr[0..4], checksum(stored));
-        hdr[4] = used_alg.codec_id();
+        hdr[4] = codec;
         put_u32(&mut hdr[5..9], stored_len);
         // The frame, header included, is what reaches the device.
         crate::ioctrl::charge(
@@ -676,6 +862,38 @@ impl Writer {
         if self.wrote_merge {
             caps |= crate::format::CAP_MERGE_OPERANDS;
         }
+
+        // Seal the value file first (spec § Sealing a `.vlog`): close the open
+        // group, flush, rewrite the header in place when the file holds a
+        // dictionary or a group, then fsync — all before the klog footer, and
+        // so before anything can point into the file. The footer declares
+        // bit 13 iff the header sets 0x1, bit 14 iff some entry is grouped.
+        self.close_group()?;
+        let mut vlog_size = 0u64;
+        if let Some(vlog) = self.vlog.take() {
+            let mut vlog = vlog.into_inner().map_err(|e| e.into_error())?;
+            let mut flags = 0u32;
+            let (dict_off, dict_len) = self.dict_frame.unwrap_or((0, 0));
+            if self.dict_frame.is_some() {
+                flags |= crate::format::vlog_header::FLAG_DICTIONARY;
+                caps |= crate::format::CAP_VLOG_DICTIONARIES;
+            }
+            if self.wrote_group {
+                flags |= crate::format::vlog_header::FLAG_GROUPED;
+                caps |= crate::format::CAP_VLOG_GROUPS_PER_TABLE;
+            }
+            if flags != 0 {
+                let header = crate::value_file::encode_header(flags, dict_off, dict_len);
+                crate::ioctrl::charge(&self.limiter, header.len() as u64);
+                vlog.seek(SeekFrom::Start(0))?;
+                vlog.write_all(&header)?;
+            }
+            vlog.flush()?;
+            if self.sync {
+                vlog.sync_all()?;
+            }
+            vlog_size = vlog.seek(SeekFrom::End(0))?;
+        }
         let mut bloom_handle = None;
         // Size the filter from the keys actually written, not from a hint. Both
         // halves are matched together so there is no default rate to fall back
@@ -732,16 +950,6 @@ impl Writer {
             klog.sync_all()?;
         }
         let klog_size = klog.seek(SeekFrom::End(0))?;
-
-        let mut vlog_size = 0u64;
-        if let Some(vlog) = self.vlog.take() {
-            let mut vlog = vlog.into_inner().map_err(|e| e.into_error())?;
-            vlog.flush()?;
-            if self.sync {
-                vlog.sync_all()?;
-            }
-            vlog_size = vlog.seek(SeekFrom::End(0))?;
-        }
 
         // fsync the containing directory so the newly-created klog/vlog dir entries
         // are durable. Without this a crash can leave the manifest referencing files
@@ -854,6 +1062,7 @@ mod tests {
             restart_interval,
             extended_entries: false,
             prefix_delta,
+            vlog: Default::default(),
         }
     }
 
@@ -1041,6 +1250,7 @@ mod tests {
                 restart_interval: 8,
                 extended_entries: false,
                 prefix_delta: false,
+                vlog: Default::default(),
             },
         )
         .unwrap();

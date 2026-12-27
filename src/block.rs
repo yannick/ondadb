@@ -178,7 +178,7 @@ mod tests {
         let mut out2 = Vec::new();
         write_block(&mut out2, Compression::Lz4Fast, &raw).unwrap();
         assert_eq!(out, out2, "LZ4 and LZ4-fast are the same bytes");
-        for id in [2u8, 4, 7, 8, 99] {
+        for id in [2u8, 4, 8, 99] {
             let mut bad = out.clone();
             bad[0] = id;
             assert_eq!(
@@ -187,5 +187,9 @@ mod tests {
                 "id {id}"
             );
         }
+        // Codec 7 belongs to value and group frames only.
+        let mut bad = out.clone();
+        bad[0] = 7;
+        assert_eq!(read_block(&bad).unwrap_err().kind(), "corruption");
     }
 }

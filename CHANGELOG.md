@@ -99,6 +99,75 @@ entries below cite).
 - D-P4 is ondaDB's existing behaviour: a family whose derived partition scheme
   is not registered opens, and compaction and part operations refuse.
 
+yoloDB 0.24 row V2 (dictionaries and compression groups in per-table value
+files), ondaDB side (yolodb-format `spec/epoch1.md` § vlog layout, § Value-file
+dictionaries, § Value-file groups; rationale in
+`spec/proposals/0.24-parts-checkpoints-values.md` § V2):
+
+### Added
+
+- **Dictionaries and compression groups in per-table value files** (yoloDB
+  0.24, divergence row V2; `docs/formats.md` § Value-file dictionaries,
+  § Value-file groups), read and write, in every build — the common-profile
+  code lives in the new `value_file.rs`, outside the `waves08` feature, and
+  wavesdb's shared blob files now decode through it too.
+  - **Dictionaries** (`CAP_VLOG_DICTIONARIES`, bit 13; config tag 36
+    `vlog_dictionary_bytes`, tag 37 `vlog_dictionary_train_bytes`): each flush
+    or compaction samples its first 2 MiB (by default) of zstd values, trains
+    one RFC 8878 dictionary with libzstd's `ZDICT`, and codes every later value
+    against it as codec 7; every table the job writes after that embeds its own
+    copy (a value file never refers to another file's dictionary).
+  - **Groups** (`CAP_VLOG_GROUPS_PER_TABLE`, bit 14; tag 38
+    `vlog_group_bytes`): separated values of at most half the target are
+    compressed together in one group frame, addressed by klog entries flagged
+    `0x08` with `vlog_off u64 | in_group_off uvarint`, in the base, extended and
+    prefix-delta entry layouts.
+  - Both are **off by default** (decided, D-V1). Creating or altering a family
+    with tag 36 or 38 non-zero takes its bit first, persist-before-use; the
+    bits are one-way and make the directory unreadable by every 0.23 binary
+    (`UnsupportedFormat` at open). All three tags are alterable
+    (`ColumnFamilyTuning::vlog_dictionary_bytes`, `vlog_dictionary_train_bytes`,
+    `vlog_group_bytes`); turning one off keeps the bit, and compaction rewrites
+    the tables without the extra, because it copies values, never pointers.
+  - `Writer::finish` now seals the `.vlog` — closes the open group, rewrites
+    the header in place when it holds a dictionary or a group, fsyncs it —
+    before it writes the klog footer.
+  - `WriterOptions` gains `vlog: ValueFileOptions` (`Default` writes neither
+    extra); `value_file::VlogDictionary` is the per-job trainer
+    (`VlogDictionary::from_trained` for a fixed dictionary).
+  - Measured on schema-sharing JSON against plain zstd: a 16 KiB dictionary
+    saves 35 % at 1 KiB values, 13 % at 4 KiB and 4 % at 16 KiB; groups of 16
+    values save 45 %, 18 % and 1 %. An uncached point read of a 4 KiB value
+    costs 5.5x the ungrouped one with 64 KiB groups and 20x with 256 KiB
+    groups; with the groups in the block cache it is faster than ungrouped
+    (`docs/performance.md` § Value-file dictionaries and groups).
+  - Golden corpus for wavesdb to vendor: `tests/fixtures/epoch1-vlog/`
+    (`tests/epoch1_vlog_corpus.rs`); every row of the spec's error table has a
+    test (`tests/vlog_extras.rs`).
+
+### Changed
+
+- `KNOWN_CAPS` is `0x78FF` (was `0x18FF`); `format::KNOWN_CAPS_0_23` keeps the
+  old mask. `sst_footer::TABLE_CAPS` is `0x600F`.
+- Codec id 7 in a klog block frame or a config codec field (tags 2, 13, 17) is
+  now `Corruption`, not `UnsupportedFormat`: no writer of any version puts it
+  there. `Compression::from_codec_id(7)` returns `Corruption`.
+- A value file's dictionary must be an RFC 8878 dictionary (magic, non-zero
+  id) that libzstd accepts; a dictionary it rejects is `Corruption` where the
+  wavesdb reader used to panic in `DDict::create`.
+- The value-frame codec byte is resolved only after the frame's CRC passed.
+- `compress::decompress` bounds every codec's output by the claimed raw length:
+  deflate reads at most one byte past it, and a snappy stream whose declared
+  length differs is refused before decoding. Both used to expand a valid-CRC
+  frame without limit (deflate) or allocate whatever the stream declared
+  (snappy), and group frames feed up to 64 MiB into them. Overrun is
+  `Corruption`. Test: `tests/decompression_bound.rs`, under a peak-allocation
+  tracking allocator.
+- Decoded groups are cached under their own `BlockDomain::VlogGroup`, so a
+  pointer naming the wrong kind of frame misses rather than being served a
+  slice of a cached value (or tripping an assertion on a cached group). A
+  cached value of the wrong length is `Corruption`, not a `debug_assert`.
+
 ## 0.23.7 — 2026-12-27
 
 ### Fixed

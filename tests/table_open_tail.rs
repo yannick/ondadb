@@ -177,6 +177,7 @@ fn write(path: &Path, shape: &Shape) -> u64 {
         restart_interval: 4,
         extended_entries: shape.fragments || shape.prefix_delta,
         prefix_delta: shape.prefix_delta,
+        vlog: Default::default(),
     };
     let mut w = Writer::new(path.to_str().unwrap(), opts).unwrap();
     if shape.fragments {

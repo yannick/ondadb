@@ -110,6 +110,11 @@ or `CAP_RANGE_DELETES` disagreeing with the aux block's range section is
 `Corruption`. The three value and body bits do not need extended records: a
 wavesdb table of base entries can still point into shared blob files.
 
+*Assigned (0.24, row V2; `epoch1.md` § Format capabilities).* `TABLE_CAPS`
+gains bits 13 and 14, which need no extended records either. In a footer
+word, either bit beside bit 9 or bit 10 is `Corruption`. ondaDB implements
+both since 0.24 (`sst::check_table_caps`).
+
 ## Capability bits (manifest header word, table footer word)
 
 | Bit | Meaning | ondaDB | wavesdb |
@@ -127,17 +132,33 @@ wavesdb table of base entries can still point into shared blob files.
 | 10 | wavesdb native bodies | read-only (step 2c) | `CapWaves08Bodies` (step 2b; native profile since 2d) |
 | 11 | unified WAL replay floor | `CAP_WAL_FLOOR` | `CapWALFloor` |
 | 12 | range deletes in a prepare frame | `CAP_PREPARED_RANGE_DELETES` | `CapPreparedRangeDeletes` |
-| 13 | dictionaries in per-table value files | `CAP_VLOG_DICTIONARIES` (assigned 0.24, to implement) | assigned 0.24, to implement |
-| 14 | compression groups in per-table value files | `CAP_VLOG_GROUPS_PER_TABLE` (assigned 0.24, to implement) | assigned 0.24, to implement |
+| 13 | dictionaries in per-table value files | `CAP_VLOG_DICTIONARIES` (0.24, read and write) | assigned 0.24, to implement |
+| 14 | compression groups in per-table value files | `CAP_VLOG_GROUPS_PER_TABLE` (0.24, read and write) | assigned 0.24, to implement |
 
-**Bits 13 and 14** are *assigned (0.24, row V2)* in the canonical registry
-(bytes in `spec/epoch1.md` § vlog layout) and not yet implemented here: a catalog or footer word naming either is still
-`UnsupportedFormat` in this binary. Both are common profile only, each a
-database bit and a table bit; bit 13 lets a per-table `.vlog` hold one
-dictionary frame (header flag `0x1`) and codec-7 frames, bit 14 group frames
-(header flag `0x2`) addressed by entry flag `0x08`. Either beside bit 10 in a
-catalog word is `UnsupportedFormat`; beside bit 9 or 10 in a footer word,
-`Corruption`.
+**Bits 13 and 14** are *assigned (0.24, row V2)*. The bytes are in
+`epoch1.md` § vlog layout (here: `formats.md` § Value-file dictionaries,
+§ Value-file groups), and the rationale is in the spec's
+`proposals/0.24-parts-checkpoints-values.md` § V2.1. Both are common profile
+only, and each is a database bit and a table bit. Neither bit implies another.
+
+- **Bit 13** lets a per-table `.vlog` set header flag `0x1`, hold one
+  dictionary frame, and hold codec-7 value frames.
+- **Bit 14** lets a per-table `.vlog` set header flag `0x2` and hold group
+  frames, which klog entries address with entry flag / modifier `0x08`.
+
+Each bit is taken automatically, persist-before-use, when a family is created
+or altered with CF config tag 36 (bit 13) or tag 38 (bit 14) set non-zero.
+
+Either bit beside bit 10 in a catalog word is `UnsupportedFormat`, following
+bit 12's precedent (`waves08::KNOWN_CAPS` excludes both). Bit 8 is not reused
+because wavesdb 0.23 knows it: it would report a per-table footer carrying bit
+8 as `Corruption` rather than refuse the database at open as
+`UnsupportedFormat`. `KNOWN_CAPS` is `0x18FF` through 0.23 and `0x78FF` from
+0.24 (`format::KNOWN_CAPS_0_23` keeps the older mask for tests of what a 0.23
+binary does).
+
+Shared blob files in wavesdb's native profile keep their 2b rules: their
+dictionaries need no bit beyond bit 9, and their groups need bits 8 and 9.
 
 Bits 0–6 were assigned identically by both engines independently. 7 was
 wavesdb's alone until ondaDB implemented managed sequence mode in the common
@@ -292,6 +313,10 @@ ondaDB once named `0x08` `DELTA_SEQ`, an encoding no writer ever produced;
 wavesdb independently assigned it to grouped vlog pointers and writes it, so the
 bit is wavesdb's. ondaDB's rejection is correct and must stay: it cannot
 decompress a group, and failing closed beats misreading a pointer.
+Since 0.24 the bit is shared: ondaDB decodes and writes it in a table whose
+footer declares bit 14 (`format::check_entry_flags_in`), beside `HAS_VLOG`,
+and still rejects it everywhere else — in a table without bit 14 and in every
+WAL record.
 
 ## Compression codec ids
 
@@ -357,6 +382,24 @@ so a reader that needs either always sees the sealed header.
 A wavesdb 0.8 blob header (`WVB2`) stored `dict_id u32` at offset 20; no reader
 ever read it, so epoch 1 drops it.
 
+*Assigned (0.24, row V2; the bytes are in `epoch1.md` § vlog layout).*
+Per-table `.vlog` files may use both flags:
+
+- flag `0x1` needs footer bit 13;
+- flag `0x2` needs footer bit 14.
+
+The frames are unchanged. 0.24 adds these rules:
+
+- The dictionary must be an RFC 8878 § 5 zstd dictionary, starting with the
+  magic `0xEC30A437`.
+- A codec-7 zstd frame either omits the dictionary ID or carries the
+  dictionary's own ID.
+- A per-table file never refers to a dictionary in another file.
+- A grouped pointer into a file without flag `0x2` is `Corruption`, in both
+  profiles.
+- The header is rewritten when the per-table writer finishes, before the
+  `.vlog` fsync.
+
 ## Unified column-family id
 
 FNV-1a-64 of the CF name with the standard offset basis `14695981039346656037`
@@ -409,7 +452,7 @@ minimal uvarint; booleans one byte `0`/`1`; codec values are codec ids.
 | 34 | `tombstone_density_trigger` | f64 bits (u64 LE), finite and ≥ 0 |
 | 35 | `tombstone_density_min_entries` | uvarint |
 | 36 | `vlog_dictionary_bytes` | *assigned (0.24, row V2)*: uvarint ≤ 64 MiB. Non-zero turns per-table dictionaries on and takes bit 13 |
-| 37 | `vlog_dictionary_train_bytes` | *assigned (0.24, row V2)*: uvarint, the sample budget. 0 means the writer's default |
+| 37 | `vlog_dictionary_train_bytes` | *assigned (0.24, row V2)*: uvarint, the sample budget. 0 means the writer's default (ondaDB: 2 MiB) |
 | 38 | `vlog_group_bytes` | *assigned (0.24, row V2)*: uvarint ≤ 64 MiB, the raw group target. Non-zero turns per-table grouping on and takes bit 14 |
 
 Tag 13 is the one exception to "defaults elided": its default moved from the

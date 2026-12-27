@@ -1451,6 +1451,12 @@ struct CompactionOutputBuilder<'a> {
     /// same codec and block encoding, whatever `alter_column_family` does
     /// meanwhile.
     tuning: Arc<crate::tuning::LiveTuning>,
+    /// The job's value-file extras, built once from `tuning`: one dictionary
+    /// trainer for every output, so the outputs after the first trained one
+    /// each embed a copy of the same dictionary (spec § Value-file
+    /// dictionaries). Values are copied, never their pointers: a grouped or
+    /// codec-7 input value is decoded and written again under these options.
+    vlog: crate::sst::ValueFileOptions,
     partitioner: Option<crate::config::PartitionResolver>,
     current: Option<CurrentOutput>,
     outputs: Vec<SstMeta>,
@@ -1514,6 +1520,7 @@ impl<'a> CompactionOutputBuilder<'a> {
             carry_entry_time,
             last_compaction_time: (db.caps() & crate::format::CAP_PERIODIC_AGE != 0)
                 .then(|| db.now()),
+            vlog: cf.value_file_opts(&tuning),
             tuning,
             partitioner,
             current: None,
@@ -1629,6 +1636,7 @@ impl<'a> CompactionOutputBuilder<'a> {
                 self.cmp,
                 self.target as u32,
                 self.bottom,
+                self.vlog.clone(),
             ),
         )
         .map(|w| {
@@ -3012,6 +3020,7 @@ pub(crate) fn cf_writer_opts(
     cmp: &ComparatorRef,
     target_level: u32,
     bottom: bool,
+    vlog: crate::sst::ValueFileOptions,
 ) -> crate::sst::WriterOptions {
     // Same gate as flush/ingest: the option alone never produces a delta
     // table, the durably-enabled capability is what authorizes it.
@@ -3056,6 +3065,7 @@ pub(crate) fn cf_writer_opts(
         // spends most of its life; same gate as flush.
         extended_entries: cf.range_deletes_enabled() || cf.merge_writes_enabled(),
         prefix_delta,
+        vlog,
     }
 }
 

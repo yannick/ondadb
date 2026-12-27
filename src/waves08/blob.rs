@@ -30,68 +30,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::cache::{BlockCache, BlockDomain};
-use crate::encoding::{checksum, read_u32, read_u64};
+use crate::encoding::{checksum, read_u32};
 use crate::error::{OndaError, Result};
-use crate::format::vlog_header::{FLAG_DICTIONARY, FLAG_GROUPED, HEADER_LEN, MAGIC, VERSION};
+use crate::format::vlog_header::{
+    FLAG_DICTIONARY, FLAG_GROUPED, GROUP_FRAME_HDR, HEADER_LEN, VALUE_FRAME_HDR,
+};
 use crate::storage::{ReadHandle, Storage};
 
-use super::codec::{decode, load_dict, Dict, MAX_DICT_BYTES};
-
-/// `crc | codec | stored_len`, the value frame's header.
-const VALUE_FRAME_HDR: usize = 9;
-/// `crc | codec | stored_len | raw_len`, the group frame's header.
-const GROUP_FRAME_HDR: usize = 13;
-/// The largest group any wavesdb writer frames (`MaxBlobGroupBytes`); it bounds
-/// the allocation a corrupt group header can ask for.
-const MAX_GROUP_BYTES: u64 = 64 << 20;
-const KNOWN_FLAGS: u32 = FLAG_DICTIONARY | FLAG_GROUPED;
+use super::codec::{decode, load_dict, Dict};
 
 fn corrupt(id: u64, what: impl std::fmt::Display) -> OndaError {
     OndaError::Corruption(format!("wavesdb blob file {id}: {what}"))
 }
 
-/// A decoded value-file header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Header {
-    pub flags: u32,
-    pub dict_off: u64,
-    pub dict_len: u32,
-}
+/// A decoded value-file header (shared with the common profile).
+pub(crate) type Header = crate::value_file::Header;
 
 /// Validate a value-file header the way wavesdb's `decodeValueFileHeader`
-/// does: magic and checksum are corruption, the version (checked before the
-/// checksum — a later version may checksum differently) and unknown flags are
-/// `UnsupportedFormat`, reserved bytes and an empty dictionary corruption.
+/// does, which is [`crate::value_file::decode_header`]: magic and checksum
+/// are corruption, the version and unknown flags `UnsupportedFormat`,
+/// reserved bytes and an empty or oversized dictionary corruption.
 pub(crate) fn decode_header(id: u64, b: &[u8]) -> Result<Header> {
-    if b.len() < HEADER_LEN || b[..8] != MAGIC {
-        return Err(corrupt(id, "not an epoch-1 value file"));
-    }
-    let version = read_u32(&b[8..]);
-    if version != VERSION {
-        return Err(OndaError::UnsupportedFormat(format!(
-            "wavesdb blob file {id}: value-file version {version}"
-        )));
-    }
-    if checksum(&b[..28]) != read_u32(&b[28..]) {
-        return Err(corrupt(id, "header checksum mismatch"));
-    }
-    let flags = read_u32(&b[12..]);
-    if flags & !KNOWN_FLAGS != 0 {
-        return Err(OndaError::UnsupportedFormat(format!(
-            "wavesdb blob file {id}: value-file flags {flags:#x}"
-        )));
-    }
-    if flags & FLAG_DICTIONARY == 0 {
-        if b[16..28].iter().any(|&x| x != 0) {
-            return Err(corrupt(id, "reserved header bytes are set"));
-        }
-        return Ok(Header { flags, dict_off: 0, dict_len: 0 });
-    }
-    let h = Header { flags, dict_off: read_u64(&b[16..]), dict_len: read_u32(&b[24..]) };
-    if h.dict_off < HEADER_LEN as u64 || h.dict_len == 0 {
-        return Err(corrupt(id, format!("dictionary at {} length {}", h.dict_off, h.dict_len)));
-    }
-    Ok(h)
+    crate::value_file::decode_header(b)
+        .map_err(|e| super::prefix(e, &format!("wavesdb blob file {id}")))
 }
 
 struct Open {
@@ -116,9 +77,10 @@ impl Open {
             return Err(corrupt(id, "a dictionary frame in a file without a dictionary"));
         }
         let len = self.header.dict_len;
-        if len > MAX_DICT_BYTES {
-            return Err(corrupt(id, format!("dictionary of {len} bytes")));
-        }
+        // The header bounded the length (64 MiB); the frame must also lie
+        // inside the file before a buffer is sized from it.
+        crate::value_file::check_dict_frame_bounds(&self.header, self.file.size()?)
+            .map_err(|e| super::prefix(e, &format!("wavesdb blob file {id}")))?;
         let mut frame = vec![0u8; 8 + len as usize];
         self.file.read_exact_at(&mut frame, self.header.dict_off)?;
         let d = Arc::new(load_dict(&frame, len).map_err(|e| super::prefix(e, &format!("wavesdb blob file {id}")))?);
@@ -282,9 +244,9 @@ impl Blobs {
         // members pays one decompression, not one per value.
         let admit = ctx.bc.admits_current_thread();
         let cached = if admit {
-            ctx.bc.get(id, off, BlockDomain::Vlog)
+            ctx.bc.get(id, off, BlockDomain::VlogGroup)
         } else {
-            ctx.bc.peek(id, off, BlockDomain::Vlog)
+            ctx.bc.peek(id, off, BlockDomain::VlogGroup)
         };
         let group: Arc<[u8]> = match cached {
             Some(g) => {
@@ -294,15 +256,12 @@ impl Blobs {
             None => {
                 let mut hdr = [0u8; GROUP_FRAME_HDR];
                 h.file.read_exact_at(&mut hdr, off)?;
-                let stored_len = u64::from(read_u32(&hdr[5..]));
-                let group_len = u64::from(read_u32(&hdr[9..]));
-                if stored_len == 0
-                    || group_len == 0
-                    || stored_len > group_len
-                    || group_len > MAX_GROUP_BYTES
-                {
-                    return Err(corrupt(id, format!("group header at {off}")));
-                }
+                let g = crate::value_file::decode_group_header(&hdr)
+                    .map_err(|e| {
+                        super::prefix(e, &format!("wavesdb blob file {id}: group header at {off}"))
+                    })?;
+                let stored_len = u64::from(g.stored_len);
+                let group_len = u64::from(g.raw_len);
                 // Checked against the group's own length before anything is
                 // read or decompressed: a pointer that drifted onto the wrong
                 // frame is caught here.
@@ -322,7 +281,7 @@ impl Blobs {
                 });
                 let g: Arc<[u8]> = Arc::from(raw.into_boxed_slice());
                 if admit && ctx.bc.enabled() {
-                    ctx.bc.put(id, off, BlockDomain::Vlog, g.clone());
+                    ctx.bc.put(id, off, BlockDomain::VlogGroup, g.clone());
                 }
                 g
             }
@@ -346,8 +305,8 @@ mod tests {
     use crate::storage::LocalStorage;
 
     fn header(flags: u32, dict_off: u64, dict_len: u32) -> Vec<u8> {
-        let mut b = MAGIC.to_vec();
-        append_u32(&mut b, VERSION);
+        let mut b = crate::format::vlog_header::MAGIC.to_vec();
+        append_u32(&mut b, crate::format::vlog_header::VERSION);
         append_u32(&mut b, flags);
         append_u64(&mut b, dict_off);
         append_u32(&mut b, dict_len);

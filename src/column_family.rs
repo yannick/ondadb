@@ -2303,7 +2303,36 @@ impl ColumnFamily {
             // footer flags.
             extended_entries: self.range_deletes_enabled() || self.merge_writes_enabled(),
             prefix_delta,
+            // One writer is one job here (a flush or an ingestion writer),
+            // so it gets a dictionary trainer of its own.
+            vlog: self.value_file_opts(&tuning),
         }
+    }
+
+    /// This family's value-file extras for one job, from `tuning` (tags
+    /// 36-38): each only while the database durably holds its capability
+    /// bit, so no writer emits a byte the catalog word does not describe. The
+    /// dictionary trainer is fresh: one per job, shared by that job's
+    /// writers.
+    pub(crate) fn value_file_opts(
+        &self,
+        tuning: &crate::tuning::LiveTuning,
+    ) -> crate::sst::ValueFileOptions {
+        let caps = self.ctx.caps.load(Ordering::SeqCst);
+        let dictionary = (tuning.vlog_dictionary_bytes > 0
+            && caps & crate::format::CAP_VLOG_DICTIONARIES != 0)
+            .then(|| {
+                crate::value_file::VlogDictionary::new(
+                    tuning.vlog_dictionary_bytes,
+                    tuning.vlog_dictionary_train_bytes,
+                )
+            });
+        let group_bytes = if caps & crate::format::CAP_VLOG_GROUPS_PER_TABLE != 0 {
+            tuning.vlog_group_bytes
+        } else {
+            0
+        };
+        crate::sst::ValueFileOptions { group_bytes, dictionary }
     }
 
     /// Whether a flush or compaction of this family syncs the tables it

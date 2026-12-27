@@ -499,6 +499,68 @@ cost is the over-read, bounded by the hint on a family's first open:
 `table_open_overread_bytes` (`PerfContext`, `DbStats`) shows it, and
 `table_open_tail_bytes = 0` is the same-binary control.
 
+## Value-file dictionaries and groups (0.24, row V2)
+
+Both are opt-in per family (tags 36 and 38), and both cost cross-version
+readability: the bits they take make the directory unreadable by every 0.23
+binary. These numbers are what the opt-in buys and costs. Harness:
+`tests/vlog_extras_bench.rs` (`cargo test --release --test vlog_extras_bench
+-- --ignored --nocapture --test-threads 1`), Apple M2 Max, 2026-12-27, one
+table written directly through `sst::Writer`, zstd level 3 everywhere.
+
+**Values.** Schema-sharing JSON order records (fixed field names, random
+names, SKUs, quantities and prices; `record()` in the harness), 16 MiB of them
+per table, `klog_value_threshold` 256. Sizes are bytes of `.vlog` — the
+dictionary copy and every frame header included — and are deterministic: the
+generator is seeded, so they do not move run to run.
+
+| value | values | zstd | + dictionary (16 KiB) | saved | groups of 16 values | saved |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 KiB | 16 384 | 6 945 364 | 4 513 217 | 35.0 % | 3 831 418 | 44.8 % |
+| 4 KiB | 4 096 | 4 539 936 | 3 935 251 | 13.3 % | 3 742 901 | 17.6 % |
+| 16 KiB | 1 024 | 3 970 628 | 3 813 977 | 3.9 % | 3 921 500 | 1.2 % |
+
+- The dictionary trains from the job's first 2 MiB of values (the default
+  budget), which are written plain zstd: an eighth of these tables sit before
+  the dictionary exists, so the saving on the rest is larger than the table's
+  number. A job that writes less than the budget never trains.
+- The same shape as wavesdb's measurements quoted by the spec (dictionary:
+  48–55 % at 1 KiB, 19–32 % at 4 KiB, 6–10 % at 16 KiB, on its own corpus and
+  level 7): a dictionary matters for small values and fades by 16 KiB, where
+  one value already holds enough context for zstd's own window.
+- Groups of 16 beat the dictionary below 16 KiB, at the read cost below; at
+  16 KiB a 256 KiB group gains almost nothing.
+
+**Point reads of a grouped table.** 32 MiB of 4 KiB values (8 192), 20 000
+random `Reader::get` per cell, warm OS page cache, three runs (10.0/10.5/10.3,
+55.3/56.5/57.6 and 206.8/202.2/202.4 µs cold-cache; the cached column moved by
+≤ 0.1 µs).
+
+| table | `.vlog` bytes | random get, no block cache | random get, 64 MiB cache, 1 MiB vlog value limit |
+|---|---:|---:|---:|
+| ungrouped | 9 080 039 | 10.3 µs | 3.3 µs |
+| groups of 64 KiB | 7 484 764 | 56.5 µs | 2.4 µs |
+| groups of 256 KiB | 7 701 308 | 203.8 µs | 2.3 µs |
+
+- Without a cache a grouped point read fetches and decompresses the **whole
+  group**: 5.5× the ungrouped cost at 64 KiB, 20× at 256 KiB — the read
+  amplification wavesdb reports (a ~6 KiB read becoming ~256 KiB). The reader
+  keeps the last group each thread decompressed (`LAST_GROUP` in
+  `sst/reader.rs`), which a scan
+  hits for every member after the first, but a random read almost never does.
+- With the block cache admitting decoded groups (`max_cached_vlog_value_bytes`
+  at least the group size) a hot set reads faster than ungrouped values: one
+  cache entry serves 16 or 64 values. A group larger than the limit is never
+  cached, so a family that turns grouping on wants the limit raised with it.
+- So: groups for archival families that are scanned, or whose working set
+  fits the cache; a dictionary (no read amplification — a point read still
+  fetches one frame) for small-value families that are queried.
+
+Not measured: the decode cost of a codec-7 frame against a plain zstd one
+(each decode prepares a decompression context, as plain zstd does), and the
+training time inside a flush (libzstd `ZDICT` over the 2 MiB budget, once per
+job).
+
 ## Open performance items
 
 1. Reads with 1–2 KiB keys (0.5–0.7× of C): block-level entry-offset restarts

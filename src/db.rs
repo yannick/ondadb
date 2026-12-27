@@ -3361,6 +3361,21 @@ fn check_merge_fn_names(opts: &Options) -> Result<()> {
     Ok(())
 }
 
+/// The capability bits a family config's value-file extras need (0.24, row
+/// V2): tag 36 non-zero takes
+/// [`CAP_VLOG_DICTIONARIES`](crate::format::CAP_VLOG_DICTIONARIES), tag 38
+/// non-zero [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE).
+fn vlog_extras_caps(config: &ColumnFamilyConfig) -> u64 {
+    let mut bits = 0;
+    if config.vlog_dictionary_bytes > 0 {
+        bits |= crate::format::CAP_VLOG_DICTIONARIES;
+    }
+    if config.vlog_group_bytes > 0 {
+        bits |= crate::format::CAP_VLOG_GROUPS_PER_TABLE;
+    }
+    bits
+}
+
 /// Exchange a column family's stored merge-operator *name* for the
 /// implementation registered in [`Options::merge_fns`](crate::Options::merge_fns).
 ///
@@ -3681,6 +3696,12 @@ impl DB {
             self.inner
                 .enable_capability(crate::format::CAPS_MERGE_WRITE)?;
         }
+        // The same rule for the value-file extras (0.24, row V2): tag 36 or 38
+        // non-zero takes its bit before the family that may write it exists.
+        let extras = vlog_extras_caps(&config);
+        if extras != 0 {
+            self.inner.enable_capability(extras)?;
+        }
         // `cf_lifecycle_mu`, not `cfs.write()`, is what makes a losing racer see
         // `Exists` now: the registry insert happens inside the transaction, and
         // holding the registry's write lock across `catalog_txn` would deadlock
@@ -3765,6 +3786,12 @@ impl DB {
         {
             self.inner
                 .enable_capability(crate::format::CAPS_MERGE_WRITE)?;
+        }
+        let extras = specs
+            .iter()
+            .fold(0, |bits, (_, config)| bits | vlog_extras_caps(config));
+        if extras != 0 {
+            self.inner.enable_capability(extras)?;
         }
 
         // Hold `cf_lifecycle_mu` across the whole batch: check every name is
@@ -3931,6 +3958,14 @@ impl DB {
                  (DB::enable_format_capabilities) before it can be turned on"
                     .into(),
             ));
+        }
+        // Turning a value-file extra on takes its capability bit first,
+        // persist-before-use (0.24, row V2): the bit is durable before the
+        // config edit, and so before any job reads the new tuning. Turning one
+        // off leaves the bit, which is one-way.
+        let extras = vlog_extras_caps(&candidate);
+        if extras & !self.inner.caps() != 0 {
+            self.inner.enable_capability(extras)?;
         }
         let edit = VersionEdit::new(vec![crate::manifest_edit::Op::SetCfConfig {
             name: cf.name().to_string(),

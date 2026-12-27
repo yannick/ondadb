@@ -151,6 +151,7 @@ fn opts(
         restart_interval,
         extended_entries: false,
         prefix_delta,
+        vlog: Default::default(),
     }
 }
 
