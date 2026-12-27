@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use crate::config::Compression;
 use crate::error::{OndaError, Result};
 
-const ZSTD_LEVEL: i32 = 3;
+pub(crate) const ZSTD_LEVEL: i32 = 3;
 const ZSTD_FAST_LEVEL: i32 = 1;
 
 /// Every codec is compiled in, so all algorithms are always available.

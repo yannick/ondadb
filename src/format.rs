@@ -83,22 +83,34 @@ pub mod flags {
     pub const HAS_TTL: u8 = 0x02;
     /// Value lives in the vlog; klog holds an 8-byte offset.
     pub const HAS_VLOG: u8 = 0x04;
+    /// The vlog pointer addresses a compression **group** frame, and an
+    /// `in_group_off uvarint` follows it (0.24, row V2): the value suffix is
+    /// `vlog_off u64 | in_group_off uvarint`. Valid only together with
+    /// [`HAS_VLOG`], and only in a table whose footer declares
+    /// [`CAP_VLOG_GROUPS_PER_TABLE`](super::CAP_VLOG_GROUPS_PER_TABLE);
+    /// `Corruption` anywhere else, including every WAL record. The number is
+    /// wavesdb's `FlagVlogGrouped`, shared since 0.24.
+    pub const VLOG_GROUPED: u8 = 0x08;
     /// Single-delete tombstone (set together with [`TOMBSTONE`]).
     pub const SINGLE_DELETE: u8 = 0x10;
 }
 
-/// Mask of every entry-flag bit this binary implements (`0x17`).
+/// Mask of the entry-flag bits valid in every entry this binary decodes
+/// (`0x17`).
 ///
-/// `0x08` is deliberately absent. It once named a `DELTA_SEQ` encoding no
-/// writer ever produced; it is now permanently assigned to wavesdb's
-/// [`wavesdb_reserved::FLAG_VLOG_GROUPED`] and must never be reused here.
-/// The decoders reject it, which is the correct outcome — a grouped vlog
-/// pointer addresses a compression group this binary cannot decompress — but
-/// they must keep rejecting it as *someone else's feature* rather than
-/// reclaiming it. Record extensibility comes from kinds, not from the
-/// remaining flag bits.
+/// `0x08` ([`flags::VLOG_GROUPED`]) is deliberately absent: it is valid only
+/// in a table whose footer declares [`CAP_VLOG_GROUPS_PER_TABLE`], and only
+/// beside `HAS_VLOG`, which [`check_entry_flags_in`] enforces. It once named
+/// a `DELTA_SEQ` encoding no writer ever produced, then was reserved to
+/// wavesdb's `FlagVlogGrouped`; 0.24 shares it, with wavesdb's meaning and
+/// the common profile's 8-byte pointer. Record extensibility comes from
+/// kinds, not from the remaining flag bits.
 pub const KNOWN_ENTRY_FLAGS: u8 =
     flags::TOMBSTONE | flags::HAS_TTL | flags::HAS_VLOG | flags::SINGLE_DELETE;
+
+/// The entry flags of a table whose footer declares
+/// [`CAP_VLOG_GROUPS_PER_TABLE`].
+pub const GROUPED_ENTRY_FLAGS: u8 = KNOWN_ENTRY_FLAGS | flags::VLOG_GROUPED;
 
 /// Build the flags byte of one entry, normalizing the two invariants the
 /// decoders enforce: a single-delete *is* a tombstone, and a tombstone never
@@ -151,10 +163,28 @@ pub(crate) fn debug_check_entry_flags(tombstone: bool, single_delete: bool, has_
 /// unknown bits outside [`KNOWN_ENTRY_FLAGS`], and combinations no writer can
 /// produce — `SINGLE_DELETE` without `TOMBSTONE`, `TOMBSTONE` with `HAS_VLOG`.
 pub fn check_entry_flags(fl: u8) -> crate::error::Result<()> {
-    if fl & !KNOWN_ENTRY_FLAGS != 0 {
+    check_entry_flags_in(fl, false)
+}
+
+/// [`check_entry_flags`] for an SSTable entry of a table that may
+/// (`grouped`) hold grouped values, that is, whose footer declares
+/// [`CAP_VLOG_GROUPS_PER_TABLE`]. [`flags::VLOG_GROUPED`] without that bit,
+/// or without `HAS_VLOG`, is `Corruption`.
+pub fn check_entry_flags_in(fl: u8, grouped: bool) -> crate::error::Result<()> {
+    let known = if grouped {
+        GROUPED_ENTRY_FLAGS
+    } else {
+        KNOWN_ENTRY_FLAGS
+    };
+    if fl & !known != 0 {
         return Err(crate::error::OndaError::Corruption(format!(
-            "entry flags {fl:#04x} outside known mask {KNOWN_ENTRY_FLAGS:#04x}"
+            "entry flags {fl:#04x} outside known mask {known:#04x}"
         )));
+    }
+    if fl & flags::VLOG_GROUPED != 0 && fl & flags::HAS_VLOG == 0 {
+        return Err(crate::error::OndaError::Corruption(
+            "entry flags: VLOG_GROUPED without HAS_VLOG".into(),
+        ));
     }
     if fl & flags::SINGLE_DELETE != 0 && fl & flags::TOMBSTONE == 0 {
         return Err(crate::error::OndaError::Corruption(
@@ -222,6 +252,28 @@ pub const CAP_WAL_FLOOR: u64 = 1 << 11;
 /// like any other.
 pub const CAP_PREPARED_RANGE_DELETES: u64 = 1 << 12;
 
+/// Per-table value files may carry a dictionary (0.24, row V2): header flag
+/// [`vlog_header::FLAG_DICTIONARY`], one dictionary frame, and codec-7
+/// ([`codec::ZSTD_DICT`]) value and group frames. Common profile only; both a
+/// database bit and a table bit; implies nothing. Taken automatically, before
+/// the first byte using it, when a family is created or altered with
+/// `vlog_dictionary_bytes` (config tag 36) non-zero.
+pub const CAP_VLOG_DICTIONARIES: u64 = 1 << 13;
+/// Per-table value files may carry compression groups (0.24, row V2): header
+/// flag [`vlog_header::FLAG_GROUPED`], group frames, and klog entries
+/// flagged [`flags::VLOG_GROUPED`] / [`modifiers::VLOG_GROUPED`] whose value
+/// suffix is `vlog_off u64 | in_group_off uvarint`. Common profile only; both
+/// a database bit and a table bit; implies nothing, not even
+/// [`CAP_EXTENDED_RECORDS`] (the base entry layout has the flag too). Taken
+/// automatically when a family is created or altered with `vlog_group_bytes`
+/// (config tag 38) non-zero.
+pub const CAP_VLOG_GROUPS_PER_TABLE: u64 = 1 << 14;
+/// The two value-file bits of row V2. Neither may appear beside wavesdb's
+/// body or shared-blob bits: in a catalog word beside
+/// [`wavesdb_reserved::CAP_WAVES08_BODIES`] that is `UnsupportedFormat`, in a
+/// footer word beside bit 9 or 10 `Corruption`.
+pub const CAPS_VLOG_EXTRAS: u64 = CAP_VLOG_DICTIONARIES | CAP_VLOG_GROUPS_PER_TABLE;
+
 /// `bits` with every capability they imply.
 ///
 /// The one place the implication rules live, so `enable_format_capabilities`
@@ -264,8 +316,9 @@ pub const CAPS_PREFIX_DELTA_WRITE: u64 = CAP_EXTENDED_RECORDS | CAP_PREFIX_DELTA
 /// [`CAP_EXTENDED_RECORDS`] is the permission for that envelope.
 pub const CAPS_MERGE_WRITE: u64 = CAP_EXTENDED_RECORDS | CAP_MERGE_OPERANDS;
 
-/// Mask of every capability bit this binary writes (`0x18FF`); bits 8-10 are
-/// wavesdb's native profile ([`wavesdb_reserved`]).
+/// Mask of every capability bit this binary writes (`0x78FF` since 0.24,
+/// `0x18FF` through 0.23); bits 8-10 are wavesdb's native profile
+/// ([`wavesdb_reserved`]).
 pub const KNOWN_CAPS: u64 = CAP_EXTENDED_RECORDS
     | CAP_MERGE_OPERANDS
     | CAP_RANGE_DELETES
@@ -275,8 +328,19 @@ pub const KNOWN_CAPS: u64 = CAP_EXTENDED_RECORDS
     | CAP_TXN_DECISIONS
     | CAP_MANAGED_MODE
     | CAP_WAL_FLOOR
-    | CAP_PREPARED_RANGE_DELETES;
-const _: () = assert!(KNOWN_CAPS == 0x18FF);
+    | CAP_PREPARED_RANGE_DELETES
+    | CAP_VLOG_DICTIONARIES
+    | CAP_VLOG_GROUPS_PER_TABLE;
+const _: () = assert!(KNOWN_CAPS == 0x78FF);
+/// [`KNOWN_CAPS`] of every 0.23 release: what an older binary admits, and so
+/// what makes it refuse a directory carrying a 0.24 bit at open.
+pub const KNOWN_CAPS_0_23: u64 = 0x18FF;
+const _: () = assert!(KNOWN_CAPS & !KNOWN_CAPS_0_23 == CAPS_VLOG_EXTRAS);
+const _: () = assert!(CAP_VLOG_DICTIONARIES == 0x2000 && CAP_VLOG_GROUPS_PER_TABLE == 0x4000);
+// Neither V2 bit implies another, and nothing implies either.
+const _: () = assert!(implied_caps(CAP_VLOG_DICTIONARIES) == CAP_VLOG_DICTIONARIES);
+const _: () = assert!(implied_caps(CAP_VLOG_GROUPS_PER_TABLE) == CAP_VLOG_GROUPS_PER_TABLE);
+const _: () = assert!(implied_caps(KNOWN_CAPS & !CAPS_VLOG_EXTRAS) & CAPS_VLOG_EXTRAS == 0);
 // A bit never implies one this binary does not write, and what a known word
 // implies is itself known.
 const _: () = assert!(implied_caps(KNOWN_CAPS) == KNOWN_CAPS);
@@ -346,8 +410,16 @@ pub mod modifiers {
     pub const HAS_TTL: u64 = 0x02;
     /// Value lives in the vlog (`== flags::HAS_VLOG`); SSTable entries only.
     pub const HAS_VLOG: u64 = 0x04;
-    /// Mask of every modifier bit this binary implements.
+    /// Mask of the modifier bits every record may carry.
     pub const KNOWN: u64 = HAS_TTL | HAS_VLOG;
+    /// The vlog pointer addresses a group frame (`== flags::VLOG_GROUPED`):
+    /// SSTable entries of a table under
+    /// [`CAP_VLOG_GROUPS_PER_TABLE`](super::CAP_VLOG_GROUPS_PER_TABLE) only,
+    /// beside [`HAS_VLOG`]. Not in [`KNOWN`] for that reason.
+    pub const VLOG_GROUPED: u64 = 0x08;
+    /// The modifiers of an entry in a table under
+    /// [`CAP_VLOG_GROUPS_PER_TABLE`](super::CAP_VLOG_GROUPS_PER_TABLE).
+    pub const KNOWN_GROUPED: u64 = KNOWN | VLOG_GROUPED;
 }
 
 /// Bits, modifiers and kinds permanently assigned to **wavesdb**, the format
@@ -397,8 +469,21 @@ pub mod wavesdb_reserved {
 // ondaDB must never assign a number wavesdb already writes. These fail the
 // BUILD, not a test, because the damage is done at the moment such a constant
 // is written down — every artifact produced afterwards carries the collision.
+// The grouped flag stays out of the unconditional masks: it is valid only
+// under CAP_VLOG_GROUPS_PER_TABLE (0.24), with wavesdb's number unchanged.
 const _: () = assert!(KNOWN_ENTRY_FLAGS & wavesdb_reserved::FLAG_VLOG_GROUPED == 0);
 const _: () = assert!(modifiers::KNOWN & wavesdb_reserved::MOD_VLOG_GROUPED == 0);
+const _: () = assert!(flags::VLOG_GROUPED == wavesdb_reserved::FLAG_VLOG_GROUPED);
+const _: () = assert!(modifiers::VLOG_GROUPED == wavesdb_reserved::MOD_VLOG_GROUPED);
+const _: () = assert!(GROUPED_ENTRY_FLAGS == 0x1F && modifiers::KNOWN_GROUPED == 0x0E);
+// The V2 bits are the common profile's, never wavesdb's.
+const _: () = assert!(
+    CAPS_VLOG_EXTRAS
+        & (wavesdb_reserved::CAP_VLOG_GROUPING
+            | wavesdb_reserved::CAP_VALUES_SHARED_BLOBS
+            | wavesdb_reserved::CAP_WAVES08_BODIES)
+        == 0
+);
 const _: () = assert!(
     KNOWN_CAPS
         & (wavesdb_reserved::CAP_VLOG_GROUPING
@@ -482,12 +567,17 @@ pub mod sst_footer {
     /// kind-bearing entry layout, merge operands, range-delete fragments in the
     /// aux block, and prefix-delta blocks. Database-level bits (edit log,
     /// periodic age, transaction decisions, prepared range deletes) describe
-    /// no table byte and are `Corruption` in a footer.
+    /// no table byte and are `Corruption` in a footer. Since 0.24 a table
+    /// also declares the value-file bits its `.vlog` uses (a dictionary,
+    /// groups); neither needs `CAP_EXTENDED_RECORDS`.
     pub const TABLE_CAPS: u64 = super::CAP_EXTENDED_RECORDS
         | super::CAP_MERGE_OPERANDS
         | super::CAP_RANGE_DELETES
-        | super::CAP_PREFIX_DELTA;
+        | super::CAP_PREFIX_DELTA
+        | super::CAP_VLOG_DICTIONARIES
+        | super::CAP_VLOG_GROUPS_PER_TABLE;
 }
+const _: () = assert!(sst_footer::TABLE_CAPS == 0x600F);
 
 const _: () = assert!(is_printable_ascii(&sst_footer::MAGIC));
 const _: () = assert!(sst_footer::SIZE == 96);
@@ -641,31 +731,77 @@ const _: () = assert!(
 /// in klog entries are absolute, so the first frame is at [`HEADER_LEN`].
 ///
 /// ```text
-///  0 magic "YOLODBVL" | 8 version u32 = 1 | 12 flags u32 (reserved, 0)
-/// 16 reserved [12] = 0 | 28 crc32c u32 over bytes 0..28
+///  0 magic "YOLODBVL" | 8 version u32 = 1 | 12 flags u32
+/// 16 dict_off u64 (flag 0x1, else 0) | 24 dict_len u32 (flag 0x1, else 0)
+/// 28 crc32c u32 over bytes 0..28
 /// ```
+///
+/// The frames that follow the header:
+///
+/// ```text
+/// value       crc32c(stored) u32 | codec u8 | stored_len u32 | stored            (9-byte header)
+/// dictionary  crc32c(dict) u32 | dict_len u32 | dict                             (8-byte header)
+/// group       crc32c(stored) u32 | codec u8 | stored_len u32 | raw_len u32 | stored  (13-byte header)
+/// ```
+///
+/// The header is written with flags 0 when the file is created, and a writer
+/// that wrote a dictionary or a group rewrites it in place when it finishes
+/// the file, before the `.vlog` fsync and before the klog footer exists.
 ///
 /// [`HEADER_LEN`]: vlog_header::HEADER_LEN
 pub mod vlog_header {
     pub const MAGIC: [u8; 8] = *b"YOLODBVL";
     pub const VERSION: u32 = 1;
     pub const HEADER_LEN: usize = 32;
-    /// **wavesdb** (step 2b): the file carries a trained zstd dictionary;
-    /// `dict_off u64` at 16 and `dict_len u32` at 24 locate its frame.
-    /// Registered; refused until step 2c.
+    /// The file holds exactly one trained zstd dictionary frame (RFC 8878
+    /// § 5); `dict_off u64` at 16 locates the frame (its CRC word) and
+    /// `dict_len u32` at 24 is the dictionary's length. wavesdb's shared blob
+    /// files since step 2b; per-table `.vlog` files under
+    /// [`CAP_VLOG_DICTIONARIES`](super::CAP_VLOG_DICTIONARIES) since 0.24.
     pub const FLAG_DICTIONARY: u32 = 0x1;
-    /// **wavesdb** (step 2b, `CAP_VLOG_GROUPING`): the file holds compression
-    /// group frames. Registered; refused until step 2c.
+    /// The file holds at least one compression group frame. wavesdb's shared
+    /// blob files (`CAP_VLOG_GROUPING`); per-table `.vlog` files under
+    /// [`CAP_VLOG_GROUPS_PER_TABLE`](super::CAP_VLOG_GROUPS_PER_TABLE) since
+    /// 0.24.
     pub const FLAG_GROUPED: u32 = 0x2;
-    /// The flags this binary decodes: none yet. A registered flag outside it
-    /// is `UnsupportedFormat`, like any other.
-    pub const KNOWN_FLAGS: u32 = 0;
+    /// The flags this binary decodes. Any other is `UnsupportedFormat`.
+    pub const KNOWN_FLAGS: u32 = FLAG_DICTIONARY | FLAG_GROUPED;
+    /// Offset of `dict_off u64`.
+    pub const DICT_OFF_AT: usize = 16;
+    /// Offset of `dict_len u32`.
+    pub const DICT_LEN_AT: usize = 24;
+    /// Offset of the header CRC (over bytes `0..CRC_AT`).
+    pub const CRC_AT: usize = 28;
+    /// The value frame header: `crc32c | codec | stored_len`.
+    pub const VALUE_FRAME_HDR: usize = 9;
+    /// The dictionary frame header: `crc32c(dict) | dict_len`.
+    pub const DICT_FRAME_HDR: usize = 8;
+    /// The group frame header: `crc32c | codec | stored_len | raw_len`.
+    pub const GROUP_FRAME_HDR: usize = 13;
+    /// The largest dictionary any writer embeds (both engines' bound).
+    pub const MAX_DICT_BYTES: u32 = 64 << 20;
+    /// The largest raw group any writer frames (both engines' bound).
+    pub const MAX_GROUP_BYTES: u32 = 64 << 20;
+    /// The RFC 8878 § 5 zstd dictionary magic `0xEC30A437`, as stored.
+    pub const ZSTD_DICT_MAGIC: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 }
 
 const _: () = assert!(vlog_header::FLAG_DICTIONARY == 0x1 && vlog_header::FLAG_GROUPED == 0x2);
+const _: () = assert!(vlog_header::KNOWN_FLAGS == 0x3);
 const _: () = assert!(
-    vlog_header::KNOWN_FLAGS & (vlog_header::FLAG_DICTIONARY | vlog_header::FLAG_GROUPED) == 0
+    vlog_header::DICT_OFF_AT + 8 == vlog_header::DICT_LEN_AT
+        && vlog_header::DICT_LEN_AT + 4 == vlog_header::CRC_AT
+        && vlog_header::CRC_AT + 4 == vlog_header::HEADER_LEN
 );
+const _: () = assert!(
+    vlog_header::VALUE_FRAME_HDR == 9
+        && vlog_header::DICT_FRAME_HDR == 8
+        && vlog_header::GROUP_FRAME_HDR == 13
+);
+const _: () = assert!(
+    vlog_header::MAX_DICT_BYTES == 1 << 26 && vlog_header::MAX_GROUP_BYTES == 1 << 26
+);
+const _: () = assert!(u32::from_le_bytes(vlog_header::ZSTD_DICT_MAGIC) == 0xEC30_A437);
 
 const _: () = assert!(is_printable_ascii(&vlog_header::MAGIC));
 const _: () = assert!(vlog_header::HEADER_LEN == 32);
@@ -739,16 +875,34 @@ pub mod cf_config {
         pub const TOMBSTONE_DENSITY_TRIGGER: u64 = 34;
         /// `tombstone_density_min_entries`, uvarint (plan C P4).
         pub const TOMBSTONE_DENSITY_MIN_ENTRIES: u64 = 35;
+        /// `vlog_dictionary_bytes`, uvarint ≤ 64 MiB (0.24, row V2): the
+        /// target size of a per-table `.vlog` dictionary. Non-zero turns
+        /// dictionaries on for the family and takes
+        /// [`CAP_VLOG_DICTIONARIES`](crate::format::CAP_VLOG_DICTIONARIES).
+        pub const VLOG_DICTIONARY_BYTES: u64 = 36;
+        /// `vlog_dictionary_train_bytes`, uvarint (0.24, row V2): the sample
+        /// budget a writer collects before training; 0 is the writer's
+        /// default.
+        pub const VLOG_DICTIONARY_TRAIN_BYTES: u64 = 37;
+        /// `vlog_group_bytes`, uvarint ≤ 64 MiB (0.24, row V2): the raw
+        /// target size of a compression group. Non-zero turns grouping on and
+        /// takes [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE).
+        pub const VLOG_GROUP_BYTES: u64 = 38;
         /// Highest tag this binary assigns a meaning to. A future reserved tag
         /// below it would be preserved like any unknown tag, which is why the
         /// encoder merges unknown tags into tag order rather than appending
         /// them.
-        pub const MAX_KNOWN: u64 = TOMBSTONE_DENSITY_MIN_ENTRIES;
+        pub const MAX_KNOWN: u64 = VLOG_GROUP_BYTES;
     }
 }
 
 const _: () = assert!(is_printable_ascii(&cf_config::MAGIC));
-const _: () = assert!(cf_config::tag::MAX_KNOWN == 35);
+const _: () = assert!(cf_config::tag::MAX_KNOWN == 38);
+const _: () = assert!(
+    cf_config::tag::VLOG_DICTIONARY_BYTES == 36
+        && cf_config::tag::VLOG_DICTIONARY_TRAIN_BYTES == 37
+        && cf_config::tag::VLOG_GROUP_BYTES == 38
+);
 const _: () = assert!(cf_config::tag::MERGE_OPERATOR_NAME == 32);
 const _: () = assert!(cf_config::tag::BLOOM_AUTO_ALLOCATE == 33);
 const _: () = assert!(cf_config::tag::TOMBSTONE_DENSITY_TRIGGER == 34);
@@ -772,9 +926,12 @@ pub mod codec {
     pub const DEFLATE: u8 = 5;
     /// A raw LZ4 block (`lz4_flex::compress`).
     pub const LZ4: u8 = 6;
-    /// Zstd with the value file's dictionary (**wavesdb**, step 2b): value
-    /// frames only, in a file whose header sets
-    /// [`vlog_header::FLAG_DICTIONARY`]. Refused until step 2c.
+    /// Zstd with the value file's dictionary: value and group frames only, in
+    /// a file whose header sets [`vlog_header::FLAG_DICTIONARY`] (wavesdb's
+    /// shared blob files since step 2b, per-table `.vlog` files under
+    /// [`CAP_VLOG_DICTIONARIES`](super::CAP_VLOG_DICTIONARIES) since 0.24).
+    /// Chosen per frame, never configured: in a klog block frame or a CF
+    /// config codec field it is `Corruption`.
     pub const ZSTD_DICT: u8 = 7;
     /// Brotli (**wavesdb**, plan C row S), in blocks and value frames.
     /// Refused until step 2c.
@@ -886,10 +1043,20 @@ pub fn check_point_kind(kind: u64) -> crate::error::Result<()> {
 /// `Corruption`, not `UnsupportedFormat`: modifiers are not capability-gated,
 /// so no writer — of any vintage — may set a bit outside [`modifiers::KNOWN`].
 pub fn check_modifiers(mods: u64) -> crate::error::Result<()> {
-    if mods & !modifiers::KNOWN != 0 {
+    check_modifiers_in(mods, false)
+}
+
+/// [`check_modifiers`] for an SSTable entry of a table that may (`grouped`)
+/// hold grouped values; the `HAS_VLOG` pairing is [`check_entry_flags_in`]'s.
+pub fn check_modifiers_in(mods: u64, grouped: bool) -> crate::error::Result<()> {
+    let known = if grouped {
+        modifiers::KNOWN_GROUPED
+    } else {
+        modifiers::KNOWN
+    };
+    if mods & !known != 0 {
         return Err(crate::error::OndaError::Corruption(format!(
-            "record modifiers {mods:#x} outside known mask {:#x}",
-            modifiers::KNOWN
+            "record modifiers {mods:#x} outside known mask {known:#x}"
         )));
     }
     Ok(())
@@ -971,7 +1138,7 @@ mod tests {
             (sst_footer::FLAG_BLOOM, sst_footer::FLAG_BTREE),
             (0x01, 0x02)
         );
-        assert_eq!(sst_footer::TABLE_CAPS, 0x0F);
+        assert_eq!(sst_footer::TABLE_CAPS, 0x600F);
         assert_eq!(&manifest_file::MAGIC, b"YOLODBMF");
         assert_eq!(manifest_file::VERSION, 1);
         assert_eq!(manifest_file::HEADER_LEN, 40);
@@ -1097,12 +1264,19 @@ mod tests {
             BLOOM_AUTO_ALLOCATE,
             TOMBSTONE_DENSITY_TRIGGER,
             TOMBSTONE_DENSITY_MIN_ENTRIES,
+            VLOG_DICTIONARY_BYTES,
+            VLOG_DICTIONARY_TRAIN_BYTES,
+            VLOG_GROUP_BYTES,
         ];
-        assert_eq!(tags.to_vec(), (1..=35).collect::<Vec<u64>>());
+        assert_eq!(tags.to_vec(), (1..=38).collect::<Vec<u64>>());
         assert_eq!(BLOOM_AUTO_ALLOCATE, 33);
         assert_eq!(TOMBSTONE_DENSITY_TRIGGER, 34);
         assert_eq!(TOMBSTONE_DENSITY_MIN_ENTRIES, 35);
-        assert_eq!(MAX_KNOWN, 35);
+        assert_eq!(
+            (VLOG_DICTIONARY_BYTES, VLOG_DICTIONARY_TRAIN_BYTES, VLOG_GROUP_BYTES),
+            (36, 37, 38)
+        );
+        assert_eq!(MAX_KNOWN, 38);
     }
 
     /// The capability word is a cross-engine contract (wavesdb is reconciled to
@@ -1119,13 +1293,20 @@ mod tests {
         assert_eq!(CAP_MANAGED_MODE, 0x80);
         assert_eq!(CAP_WAL_FLOOR, 0x800);
         assert_eq!(CAP_PREPARED_RANGE_DELETES, 0x1000);
+        assert_eq!(CAP_VLOG_DICTIONARIES, 0x2000);
+        assert_eq!(CAP_VLOG_GROUPS_PER_TABLE, 0x4000);
     }
 
     #[test]
-    fn known_caps_is_0x18ff() {
-        assert_eq!(KNOWN_CAPS, 0x18FF);
+    fn known_caps_is_0x78ff() {
+        assert_eq!(KNOWN_CAPS, 0x78FF);
         assert!(check_caps(KNOWN_CAPS).is_ok());
-        for unassigned in [1u64 << 8, 1 << 13] {
+        // What a 0.23 binary makes of a 0.24 word: refused at open.
+        for v2 in [CAP_VLOG_DICTIONARIES, CAP_VLOG_GROUPS_PER_TABLE] {
+            let err = check_caps_within(CAP_EXTENDED_RECORDS | v2, KNOWN_CAPS_0_23).unwrap_err();
+            assert_eq!(err.kind(), "unsupported_format");
+        }
+        for unassigned in [1u64 << 8, 1 << 15] {
             let err = check_caps(unassigned)
                 .expect_err("an unassigned capability bit must fail closed");
             assert_eq!(err.kind(), "unsupported_format");

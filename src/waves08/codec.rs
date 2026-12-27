@@ -1,9 +1,11 @@
-//! The codecs only wavesdb writes: brotli (codec 8), in data blocks and value
-//! frames, and zstd with a trained dictionary (codec 7), in the value frames
-//! of a blob file whose header carries one.
+//! The codecs only wavesdb writes in its native profile: brotli (codec 8),
+//! in data blocks and value frames. Codec 7 — zstd with the value file's own
+//! dictionary — is shared with the common profile since 0.24, so its
+//! dictionary loading and decoding live in [`crate::value_file`], which
+//! this module calls for a blob file's frames.
 //!
-//! They live here rather than in [`Compression`] because ondaDB never writes
-//! either: a variant there would be a codec every config, writer and
+//! Brotli lives here rather than in [`Compression`] because ondaDB never
+//! writes it: a variant there would be a codec every config, writer and
 //! `match` in the engine has to account for, for the sake of a read-only
 //! path. Every other codec id goes through [`Compression::from_codec_id`]
 //! unchanged.
@@ -14,12 +16,8 @@ use crate::config::Compression;
 use crate::error::{OndaError, Result};
 use crate::format::codec::{BROTLI, NONE, ZSTD_DICT};
 
-/// The largest dictionary any wavesdb writer embeds (`compress.MaxDictBytes`);
-/// it bounds the allocation a corrupt header can ask for.
-pub(crate) const MAX_DICT_BYTES: u32 = 64 << 20;
-
 /// A blob file's dictionary, prepared once for decoding.
-pub(crate) type Dict = zstd::dict::DecoderDictionary<'static>;
+pub(crate) type Dict = crate::value_file::Dict;
 
 fn corrupt(what: impl std::fmt::Display) -> OndaError {
     OndaError::Corruption(format!("wavesdb codec: {what}"))
@@ -51,9 +49,7 @@ pub(crate) fn decode(
         BROTLI => brotli(stored, raw_len)?,
         ZSTD_DICT => {
             let dict = dict.ok_or_else(|| corrupt("dictionary frame with no dictionary"))?;
-            zstd::bulk::Decompressor::with_prepared_dictionary(dict)
-                .and_then(|mut d| d.decompress(stored, raw_len))
-                .map_err(|e| corrupt(format!("zstd-dictionary frame: {e}")))?
+            crate::value_file::decode_with_dict(dict, stored, raw_len)?
         }
         other => crate::compress::decompress(Compression::from_codec_id(other)?, stored, raw_len)?,
     };
@@ -114,21 +110,11 @@ pub(crate) fn read_block(buf: &[u8]) -> Result<(Vec<u8>, Compression)> {
 }
 
 /// Prepare a dictionary frame's bytes (`crc32c(dict) u32 | dict_len u32 |
-/// dict`, wavesdb `decodeBlobDict`): the length must be the header's, and
-/// the checksum covers the dictionary.
+/// dict`, wavesdb `decodeBlobDict`): [`crate::value_file::load_dict`], which
+/// also holds the dictionary to RFC 8878 (magic, non-zero id, tables the
+/// decoder accepts).
 pub(crate) fn load_dict(frame: &[u8], want_len: u32) -> Result<Dict> {
-    if frame.len() < 8 {
-        return Err(corrupt("dictionary frame is truncated"));
-    }
-    let n = crate::encoding::read_u32(&frame[4..]);
-    if n != want_len || 8 + n as usize > frame.len() {
-        return Err(corrupt(format!("dictionary frame length {n}, header says {want_len}")));
-    }
-    let dict = &frame[8..8 + n as usize];
-    if crate::encoding::checksum(dict) != crate::encoding::read_u32(frame) {
-        return Err(corrupt("dictionary checksum mismatch"));
-    }
-    Ok(Dict::copy(dict))
+    crate::value_file::load_dict(frame, want_len)
 }
 
 #[cfg(test)]

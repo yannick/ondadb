@@ -105,6 +105,7 @@ fn options(extended: bool, prefix_delta: bool, bloom: bool) -> WriterOptions {
         restart_interval: 8,
         extended_entries: extended,
         prefix_delta,
+        vlog: Default::default(),
     }
 }
 

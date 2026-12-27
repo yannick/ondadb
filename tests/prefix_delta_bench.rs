@@ -86,6 +86,7 @@ fn writer_opts(interval: usize, block_size: usize, delta: bool) -> WriterOptions
         restart_interval: interval,
         extended_entries: false,
         prefix_delta: delta,
+        vlog: Default::default(),
     }
 }
 

@@ -18,7 +18,8 @@
 use std::sync::Arc;
 
 use super::{
-    cmp_internal, decode_delta_anchor, decode_delta_header, decode_entry, decode_entry_delta,
+    cmp_internal, decode_delta_anchor_in, decode_delta_header_in, decode_entry_delta_in,
+    decode_entry_in,
     restart_lower_bound, Block, DecEntry, Reader,
 };
 use crate::error::Result;
@@ -148,16 +149,18 @@ impl RunCursor {
         end: usize,
         bound: usize,
         bytewise: bool,
+        grouped: bool,
     ) -> Result<()> {
         self.reset();
         self.scratch.clear();
         if start < end {
             // Rule 2: every offset the restart array names is self-contained.
-            decode_delta_anchor(entries, start)?;
+            decode_delta_anchor_in(entries, start, grouped)?;
         }
         let mut off = start;
         while off < end {
-            let (entry, next) = decode_entry_delta(entries, off, &mut self.scratch, bytewise)?;
+            let (entry, next) =
+                decode_entry_delta_in(entries, off, &mut self.scratch, bytewise, grouped)?;
             self.starts.push(off as u32);
             self.seqs.push(entry.seq);
             if !self.overflowed {
@@ -276,7 +279,7 @@ impl SstIterator {
             let bytes = raw.bytes();
             let mut off = 0usize;
             while off < self.entries_len {
-                match decode_entry(bytes, self.r.entry_layout(), off) {
+                match decode_entry_in(bytes, self.r.entry_layout(), self.r.grouped(), off) {
                     Ok((_, next)) => {
                         self.offsets.push(off as u32);
                         off = next;
@@ -295,7 +298,7 @@ impl SstIterator {
 
     fn decode_at(&mut self, off: usize) {
         let raw = self.raw.as_ref().unwrap().bytes();
-        match decode_entry(raw, self.r.entry_layout(), off) {
+        match decode_entry_in(raw, self.r.entry_layout(), self.r.grouped(), off) {
             Ok((e, next)) => {
                 self.cur_pfx = key_prefix8(e.user_key(raw));
                 self.cur = Some(e);
@@ -402,7 +405,8 @@ impl SstIterator {
         let (mut lo, mut hi) = (0usize, self.offsets.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let (e, _) = decode_entry(bytes, self.r.entry_layout(), self.offsets[mid] as usize)
+            let at = self.offsets[mid] as usize;
+            let (e, _) = decode_entry_in(bytes, self.r.entry_layout(), self.r.grouped(), at)
                 .expect("load_block already decoded every offset in this block");
             if cmp_internal(&cmp, e.user_key(bytes), e.seq, user_key, seq).is_lt() {
                 lo = mid + 1;
@@ -527,10 +531,11 @@ impl SstIterator {
         let bound = MIN_RUN_ARENA_BYTES.max(2 * self.entries_len);
         let block = self.block_idx;
         let bytewise = self.bytewise;
+        let grouped = self.r.grouped();
         let entries = &self.raw.as_ref().unwrap().bytes()[..self.entries_len];
         match self
             .run
-            .materialize(block, r, entries, start, end, bound, bytewise)
+            .materialize(block, r, entries, start, end, bound, bytewise, grouped)
         {
             Ok(()) => true,
             Err(e) => {
@@ -545,7 +550,8 @@ impl SstIterator {
     /// holds, publishing it as the current entry.
     fn step_delta(&mut self, off: usize) {
         let entries = &self.raw.as_ref().unwrap().bytes()[..self.entries_len];
-        match decode_entry_delta(entries, off, &mut self.key_buf, self.bytewise) {
+        let grouped = self.r.grouped();
+        match decode_entry_delta_in(entries, off, &mut self.key_buf, self.bytewise, grouped) {
             Ok((e, next)) => {
                 self.cur_pfx = key_prefix8(&self.key_buf);
                 self.cur = Some(e);
@@ -574,7 +580,7 @@ impl SstIterator {
                 self.key_buf.clear();
                 self.key_buf.extend_from_slice(&self.run.keys[ks..ke]);
                 let entries = &self.raw.as_ref().unwrap().bytes()[..self.entries_len];
-                match decode_delta_header(entries, off) {
+                match decode_delta_header_in(entries, off, self.r.grouped()) {
                     Ok((e, next)) => {
                         self.cur_pfx = key_prefix8(&self.key_buf);
                         self.cur = Some(e);
@@ -667,7 +673,8 @@ impl SstIterator {
             let entries = &self.raw.as_ref().unwrap().bytes()[..self.entries_len];
             let restarts = &self.restarts;
             restart_lower_bound(count, |i| {
-                let (e, _) = decode_delta_anchor(entries, restarts[i] as usize)?;
+                let at = restarts[i] as usize;
+                let (e, _) = decode_delta_anchor_in(entries, at, self.r.grouped())?;
                 Ok(cmp_internal(&cmp, e.user_key(entries), e.seq, user_key, seq).is_lt())
             })
         };
@@ -873,6 +880,7 @@ mod tests {
             restart_interval,
             extended_entries: false,
             prefix_delta,
+            vlog: Default::default(),
         }
     }
 

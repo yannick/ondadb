@@ -78,6 +78,18 @@ impl Compression {
                     "codec id {id} is burned (0.9 LZ4 / wavesdb zstd) and never valid in epoch 1"
                 )))
             }
+            // Codec 7 is chosen per value or group frame, against the file's
+            // own dictionary, and never configured: no writer puts it in a
+            // klog block frame or a config codec field, so finding it where
+            // this function is asked is damage, not a newer format. The vlog
+            // frame decoders handle it before they get here.
+            codec::ZSTD_DICT => {
+                return Err(crate::error::OndaError::Corruption(
+                    "codec id 7 (zstd with the value file's dictionary) is valid only in a \
+                     value or group frame"
+                        .into(),
+                ))
+            }
             other => {
                 return Err(crate::error::OndaError::UnsupportedFormat(format!(
                     "codec id {other} is not implemented by this binary"
@@ -1154,6 +1166,38 @@ pub struct ColumnFamilyConfig {
     /// Must be either 0 or at least `klog_value_threshold` — nothing shorter
     /// than the threshold ever reaches the vlog.
     pub max_cached_vlog_value_bytes: usize,
+    /// Target size in bytes of the zstd dictionary each table's `.vlog`
+    /// embeds (0.24, row V2; TLV tag 36). `0` — the default — writes no
+    /// dictionary: dictionaries are off unless this is set (decided, D-V1),
+    /// because the capability they need is one-way and makes the directory
+    /// unreadable by every 0.23 binary.
+    ///
+    /// Non-zero takes [`CAP_VLOG_DICTIONARIES`](crate::format::CAP_VLOG_DICTIONARIES)
+    /// automatically when the family is created or altered. It applies only
+    /// to separated values whose codec is zstd: each flush or compaction
+    /// trains one dictionary from its first
+    /// [`vlog_dictionary_train_bytes`](Self::vlog_dictionary_train_bytes) of
+    /// such values and codes every later one against it (codec 7), and every
+    /// table the job writes after that carries its own copy. At most 64 MiB;
+    /// the dictionary is a per-table overhead, so a few KiB to 64 KiB is the
+    /// useful range. Alterable ([`ColumnFamilyTuning`](crate::ColumnFamilyTuning)).
+    pub vlog_dictionary_bytes: usize,
+    /// Sample budget, in raw value bytes, a flush or compaction collects
+    /// before it trains a dictionary (TLV tag 37). `0` — the default — is
+    /// 2 MiB. Values inside the budget are written before the dictionary
+    /// exists, with plain zstd. Alterable.
+    pub vlog_dictionary_train_bytes: usize,
+    /// Raw target size of a compression group in each table's `.vlog`
+    /// (0.24, row V2; TLV tag 38). `0` — the default — groups nothing.
+    ///
+    /// Non-zero takes [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE)
+    /// automatically when the family is created or altered. A separated value
+    /// of at most half this size is compressed together with its neighbours
+    /// in one group frame, which shrinks schema-sharing values further but
+    /// makes a point read of any member fetch and decompress the whole group
+    /// (`docs/performance.md` § Value-file dictionaries and groups). At most
+    /// 64 MiB. Alterable.
+    pub vlog_group_bytes: usize,
     /// The codec for every level — **only when
     /// [`compression_per_level`](Self::compression_per_level) is empty**,
     /// which it is not by default. Set `compression_per_level: Vec::new()`
@@ -1461,6 +1505,9 @@ impl Default for ColumnFamilyConfig {
             enable_prefix_delta_keys: false, // legacy full-key blocks
             block_restart_interval: crate::sst::RESTART_INTERVAL,
             max_cached_vlog_value_bytes: 0, // vlog value caching off
+            vlog_dictionary_bytes: 0,       // off (D-V1)
+            vlog_dictionary_train_bytes: 0, // the writer's default
+            vlog_group_bytes: 0,            // off
             compression: Compression::None,
             compression_per_level: vec![Compression::None, Compression::Lz4, Compression::Zstd],
             compression_rules: Vec::new(),
@@ -2084,6 +2131,19 @@ impl ColumnFamilyConfig {
                 self.max_cached_vlog_value_bytes, self.klog_value_threshold
             ));
         }
+        let max_extra = crate::format::vlog_header::MAX_DICT_BYTES as usize;
+        if self.vlog_dictionary_bytes > max_extra {
+            return Err(format!(
+                "vlog_dictionary_bytes ({}) exceeds the 64 MiB a value file may embed",
+                self.vlog_dictionary_bytes
+            ));
+        }
+        if self.vlog_group_bytes > crate::format::vlog_header::MAX_GROUP_BYTES as usize {
+            return Err(format!(
+                "vlog_group_bytes ({}) exceeds the 64 MiB a group may hold",
+                self.vlog_group_bytes
+            ));
+        }
         if self.l1_base_bytes == 0 {
             return Err("l1_base_bytes must be non-zero".to_string());
         }
@@ -2596,7 +2656,8 @@ mod tests {
             assert_eq!(Compression::from_codec_id(id).unwrap().codec_id(), id);
         }
         assert_eq!(Compression::from_codec_id(6).unwrap(), Compression::Lz4);
-        for id in [2u8, 4, 7, 8, 9, 255] {
+        assert_eq!(Compression::from_codec_id(7).unwrap_err().kind(), "corruption");
+        for id in [2u8, 4, 8, 9, 255] {
             assert_eq!(
                 Compression::from_codec_id(id).unwrap_err().kind(),
                 "unsupported_format",

@@ -293,6 +293,19 @@ pub(crate) fn encode(cfg: &ColumnFamilyConfig) -> Vec<u8> {
             cfg.tombstone_density_min_entries,
         );
     }
+    for (t, v, default) in [
+        (tag::VLOG_DICTIONARY_BYTES, cfg.vlog_dictionary_bytes, d.vlog_dictionary_bytes),
+        (
+            tag::VLOG_DICTIONARY_TRAIN_BYTES,
+            cfg.vlog_dictionary_train_bytes,
+            d.vlog_dictionary_train_bytes,
+        ),
+        (tag::VLOG_GROUP_BYTES, cfg.vlog_group_bytes, d.vlog_group_bytes),
+    ] {
+        if v != default {
+            put_uvar(&mut out, t, v as u64);
+        }
+    }
     // Preserved unknown entries, merged into tag order. They are not guaranteed
     // to sit above the known ones (a tag reserved below `MAX_KNOWN` is
     // preserved like any unknown one), and appending such a tag would write a
@@ -622,6 +635,22 @@ fn apply(cfg: &mut ColumnFamilyConfig, v: Val<'_>) -> Result<()> {
             cfg.tombstone_density_trigger = t;
         }
         tag::TOMBSTONE_DENSITY_MIN_ENTRIES => cfg.tombstone_density_min_entries = v.uvar()?,
+        // Tags 36 and 38 are bounded by the format (a dictionary and a group
+        // are at most 64 MiB); an encoder fed a validated config never wrote
+        // more.
+        tag::VLOG_DICTIONARY_BYTES => {
+            cfg.vlog_dictionary_bytes = v.usize()?;
+            if cfg.vlog_dictionary_bytes > crate::format::vlog_header::MAX_DICT_BYTES as usize {
+                return Err(v.bad("vlog_dictionary_bytes above 64 MiB"));
+            }
+        }
+        tag::VLOG_DICTIONARY_TRAIN_BYTES => cfg.vlog_dictionary_train_bytes = v.usize()?,
+        tag::VLOG_GROUP_BYTES => {
+            cfg.vlog_group_bytes = v.usize()?;
+            if cfg.vlog_group_bytes > crate::format::vlog_header::MAX_GROUP_BYTES as usize {
+                return Err(v.bad("vlog_group_bytes above 64 MiB"));
+            }
+        }
         // Unknown (including reserved-but-unimplemented): kept verbatim.
         t => cfg.unknown_config_tags.push((t, v.b.to_vec())),
     }
@@ -946,7 +975,6 @@ mod tests {
         for (t, v) in [
             (tag::COMPRESSION, vec![2u8]),
             (tag::COMPRESSION, vec![4]),
-            (tag::COMPRESSION, vec![7]),
             (tag::COMPRESSION_PER_LEVEL, vec![0, 8]),
             (tag::COMPRESSION_RULES, vec![1, 1, b'a', 2]),
             (tag::SYNC_MODE, vec![9]),
@@ -959,6 +987,17 @@ mod tests {
                 "unsupported_format",
                 "tag {t} value {v:?}"
             );
+        }
+        // Codec 7 is chosen per value frame and never configured: in any
+        // codec field of a config it is damage, not a newer format.
+        for (t, v) in [
+            (tag::COMPRESSION, vec![7u8]),
+            (tag::COMPRESSION_PER_LEVEL, vec![0, 7]),
+            (tag::COMPRESSION_RULES, vec![1, 1, b'a', 7]),
+        ] {
+            let mut b = header();
+            entry(&mut b, t, &v);
+            assert_eq!(decode(&b).unwrap_err().kind(), "corruption", "tag {t} value {v:?}");
         }
     }
 

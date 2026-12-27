@@ -64,6 +64,7 @@ use crate::config::{ColumnFamilyConfig, Compression};
 /// | `enable_prefix_delta_keys` | Tables written after the call; turning it on needs [`CAPS_PREFIX_DELTA_WRITE`](crate::format::CAPS_PREFIX_DELTA_WRITE) |
 /// | `max_cached_vlog_value_bytes` | Readers opened after the call; the call drops the family's cached readers |
 /// | `soft_pending_compaction_bytes`, `hard_pending_compaction_bytes` | The next commit; raising or disabling the hard limit wakes parked writers |
+/// | `vlog_dictionary_bytes`, `vlog_dictionary_train_bytes`, `vlog_group_bytes` | Jobs (flushes, compactions, ingestions) started after the call; turning a size on takes its capability bit first |
 ///
 /// A job that started before the call (a compaction, a flush, an ingestion's
 /// writer) finishes on the values it read when it started.
@@ -113,6 +114,18 @@ pub struct ColumnFamilyTuning {
     /// [`ColumnFamilyConfig::hard_pending_compaction_bytes`]; `0` disables the
     /// hard stop. Must not be below a non-zero soft limit.
     pub hard_pending_compaction_bytes: Option<u64>,
+    /// [`ColumnFamilyConfig::vlog_dictionary_bytes`]; at most 64 MiB. Turning
+    /// it on (non-zero) takes
+    /// [`CAP_VLOG_DICTIONARIES`](crate::format::CAP_VLOG_DICTIONARIES) first,
+    /// durably and for good. Turning it off stops new dictionaries; existing
+    /// tables stay readable, and compaction rewrites them without one.
+    pub vlog_dictionary_bytes: Option<usize>,
+    /// [`ColumnFamilyConfig::vlog_dictionary_train_bytes`].
+    pub vlog_dictionary_train_bytes: Option<usize>,
+    /// [`ColumnFamilyConfig::vlog_group_bytes`]; at most 64 MiB. Turning it on
+    /// takes [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE)
+    /// first, durably and for good. Turning it off stops new grouping.
+    pub vlog_group_bytes: Option<usize>,
 }
 
 impl ColumnFamilyTuning {
@@ -167,6 +180,24 @@ impl ColumnFamilyTuning {
     /// Set [`hard_pending_compaction_bytes`](Self::hard_pending_compaction_bytes).
     pub fn hard_pending_compaction_bytes(mut self, v: u64) -> Self {
         self.hard_pending_compaction_bytes = Some(v);
+        self
+    }
+
+    /// Set [`vlog_dictionary_bytes`](Self::vlog_dictionary_bytes).
+    pub fn vlog_dictionary_bytes(mut self, v: usize) -> Self {
+        self.vlog_dictionary_bytes = Some(v);
+        self
+    }
+
+    /// Set [`vlog_dictionary_train_bytes`](Self::vlog_dictionary_train_bytes).
+    pub fn vlog_dictionary_train_bytes(mut self, v: usize) -> Self {
+        self.vlog_dictionary_train_bytes = Some(v);
+        self
+    }
+
+    /// Set [`vlog_group_bytes`](Self::vlog_group_bytes).
+    pub fn vlog_group_bytes(mut self, v: usize) -> Self {
+        self.vlog_group_bytes = Some(v);
         self
     }
 
@@ -228,6 +259,15 @@ impl ColumnFamilyTuning {
         if current.hard_pending_compaction_bytes != desired.hard_pending_compaction_bytes {
             t.hard_pending_compaction_bytes = Some(desired.hard_pending_compaction_bytes);
         }
+        if current.vlog_dictionary_bytes != desired.vlog_dictionary_bytes {
+            t.vlog_dictionary_bytes = Some(desired.vlog_dictionary_bytes);
+        }
+        if current.vlog_dictionary_train_bytes != desired.vlog_dictionary_train_bytes {
+            t.vlog_dictionary_train_bytes = Some(desired.vlog_dictionary_train_bytes);
+        }
+        if current.vlog_group_bytes != desired.vlog_group_bytes {
+            t.vlog_group_bytes = Some(desired.vlog_group_bytes);
+        }
         (t, create_only_differences(current, desired))
     }
 
@@ -262,6 +302,15 @@ impl ColumnFamilyTuning {
         if let Some(v) = self.hard_pending_compaction_bytes {
             cfg.hard_pending_compaction_bytes = v;
         }
+        if let Some(v) = self.vlog_dictionary_bytes {
+            cfg.vlog_dictionary_bytes = v;
+        }
+        if let Some(v) = self.vlog_dictionary_train_bytes {
+            cfg.vlog_dictionary_train_bytes = v;
+        }
+        if let Some(v) = self.vlog_group_bytes {
+            cfg.vlog_group_bytes = v;
+        }
     }
 }
 
@@ -290,6 +339,9 @@ fn create_only_differences(a: &ColumnFamilyConfig, b: &ColumnFamilyConfig) -> Ve
         enable_prefix_delta_keys: _,
         block_restart_interval,
         max_cached_vlog_value_bytes: _,
+        vlog_dictionary_bytes: _,
+        vlog_dictionary_train_bytes: _,
+        vlog_group_bytes: _,
         compression: _,
         compression_per_level: _,
         compression_rules,
@@ -459,6 +511,9 @@ pub(crate) struct LiveTuning {
     pub(crate) max_cached_vlog_value_bytes: usize,
     pub(crate) soft_pending_compaction_bytes: u64,
     pub(crate) hard_pending_compaction_bytes: u64,
+    pub(crate) vlog_dictionary_bytes: usize,
+    pub(crate) vlog_dictionary_train_bytes: usize,
+    pub(crate) vlog_group_bytes: usize,
 }
 
 impl LiveTuning {
@@ -474,6 +529,9 @@ impl LiveTuning {
             max_cached_vlog_value_bytes: cfg.max_cached_vlog_value_bytes,
             soft_pending_compaction_bytes: cfg.soft_pending_compaction_bytes,
             hard_pending_compaction_bytes: cfg.hard_pending_compaction_bytes,
+            vlog_dictionary_bytes: cfg.vlog_dictionary_bytes,
+            vlog_dictionary_train_bytes: cfg.vlog_dictionary_train_bytes,
+            vlog_group_bytes: cfg.vlog_group_bytes,
         }
     }
 
@@ -489,6 +547,9 @@ impl LiveTuning {
         cfg.max_cached_vlog_value_bytes = self.max_cached_vlog_value_bytes;
         cfg.soft_pending_compaction_bytes = self.soft_pending_compaction_bytes;
         cfg.hard_pending_compaction_bytes = self.hard_pending_compaction_bytes;
+        cfg.vlog_dictionary_bytes = self.vlog_dictionary_bytes;
+        cfg.vlog_dictionary_train_bytes = self.vlog_dictionary_train_bytes;
+        cfg.vlog_group_bytes = self.vlog_group_bytes;
     }
 
     /// The codec for a table written into `level`, by
@@ -686,7 +747,9 @@ mod tests {
     /// and none of them goes through a family's `opts`.
     #[test]
     fn no_production_reader_of_an_alterable_field_reads_opts() {
-        const FIELDS: [&str; 9] = [
+        const FIELDS: [&str; 11] = [
+            "vlog_dictionary",
+            "vlog_group_bytes",
             "periodic_compaction_interval",
             "tombstone_density_trigger",
             "tombstone_density_min_entries",

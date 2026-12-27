@@ -1079,7 +1079,7 @@ mod tests {
             "unsupported_format"
         );
         let mut b = good.clone();
-        b[13] |= 0x20; // caps bit 13, the lowest unassigned above the known mask
+        b[13] |= 0x80; // caps bit 15, the lowest unassigned above the known mask
         assert_eq!(
             Manifest::decode(&resealed(b)).unwrap_err().kind(),
             "unsupported_format"

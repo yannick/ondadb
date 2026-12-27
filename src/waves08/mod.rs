@@ -61,8 +61,15 @@ use crate::manifest::{CfManifest, Manifest, SstMeta, WalLayout};
 /// profile gives the bit no meaning and no writer of either engine sets it
 /// beside `CAP_WAVES08_BODIES`. A catalog that does is refused like any bit
 /// this reader does not know (`UnsupportedFormat`), never guessed at.
+///
+/// Nor the 0.24 value-file bits 13 and 14 (`CAPS_VLOG_EXTRAS`): they are the
+/// common profile's per-table extras, and wavesdb's native profile keeps
+/// its dictionaries and groups under bits 8 and 9. Beside bit 10 in a catalog
+/// word they are `UnsupportedFormat`; in a footer word, `Corruption`
+/// ([`check_table_caps`]).
 pub const KNOWN_CAPS: u64 = (crate::format::KNOWN_CAPS
-    & !crate::format::CAP_PREPARED_RANGE_DELETES)
+    & !crate::format::CAP_PREPARED_RANGE_DELETES
+    & !crate::format::CAPS_VLOG_EXTRAS)
     | CAP_MANAGED_MODE
     | CAP_VLOG_GROUPING
     | CAP_VALUES_SHARED_BLOBS
@@ -85,6 +92,9 @@ pub const TABLE_CAPS: u64 = CAP_EXTENDED_RECORDS
 const RECORD_CAPS: u64 = CAP_MERGE_OPERANDS | CAP_RANGE_DELETES | CAP_PREFIX_DELTA;
 
 const _: () = assert!(KNOWN_CAPS == 0xFFF);
+// The 0.24 value-file bits are the common profile's: beside bit 10 they are
+// outside this mask, so a wavesdb catalog carrying one is `UnsupportedFormat`.
+const _: () = assert!(KNOWN_CAPS & crate::format::CAPS_VLOG_EXTRAS == 0);
 const _: () = assert!(TABLE_CAPS & !KNOWN_CAPS == 0);
 const _: () = assert!(
     TABLE_CAPS & (CAP_MANIFEST_EDITS | CAP_PERIODIC_AGE | CAP_TXN_DECISIONS | CAP_MANAGED_MODE)
@@ -108,6 +118,13 @@ pub fn check_dependencies(caps: u64) -> Result<()> {
 /// Check a table capability word the way wavesdb's `ValidTableCaps` does:
 /// an unknown bit is a newer format, a word no writer produces is corruption.
 pub fn check_table_caps(caps: u64) -> Result<()> {
+    // Checked before the known mask: the bits are known to this binary, and
+    // beside wavesdb's bodies they describe no table any writer produces.
+    if caps & crate::format::CAPS_VLOG_EXTRAS != 0 {
+        return Err(corrupt(format!(
+            "table capability word {caps:#x} declares common-profile value-file bits"
+        )));
+    }
     if caps & !KNOWN_CAPS != 0 {
         return Err(OndaError::UnsupportedFormat(format!(
             "wavesdb table capability word {caps:#x} outside known mask {KNOWN_CAPS:#x}"
@@ -393,5 +410,26 @@ impl<'a> Reader<'a> {
             return Err(corrupt(format!("{what} {n} exceeds the bytes left")));
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod vlog_extras_tests {
+    use super::*;
+
+    /// Bits 13 and 14 beside wavesdb's bodies: `UnsupportedFormat` in a
+    /// catalog word (outside the native mask), `Corruption` in a footer word.
+    #[test]
+    fn value_file_bits_beside_native_bodies() {
+        for bit in [
+            crate::format::CAP_VLOG_DICTIONARIES,
+            crate::format::CAP_VLOG_GROUPS_PER_TABLE,
+        ] {
+            let word = CAP_WAVES08_BODIES | bit;
+            let e = crate::format::check_caps_within(word, KNOWN_CAPS).unwrap_err();
+            assert_eq!(e.kind(), "unsupported_format");
+            let e = check_table_caps(word | CAP_VALUES_SHARED_BLOBS).unwrap_err();
+            assert_eq!(e.kind(), "corruption");
+        }
     }
 }

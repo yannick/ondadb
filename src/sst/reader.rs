@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    cmp_internal, decode_aux_sections, decode_delta_anchor, decode_entry, decode_entry_delta,
+    cmp_internal, decode_aux_sections, decode_delta_anchor_in, decode_entry_delta_in,
+    decode_entry_in,
     restart_lower_bound, validate_delta_restarts, vlog_path_for, Block, BlockHandle, EntryLayout,
     IndexEntry, SstIterator, VlogFrames, FOOTER_SIZE, VLOG_FRAME_HDR_LEN, VLOG_HEADER_LEN,
 };
@@ -44,9 +45,22 @@ pub struct Reader {
     /// The value-log frame layout: epoch 1's (a 32-byte file header, then
     /// possibly compressed frames), or one of 0.9's two.
     vlog: VlogFrames,
-    /// The epoch-1 vlog header has been validated (once per open reader, like
-    /// the block and frame checksums). Set only after a check passes.
-    vlog_header_ok: OnceLock<()>,
+    /// The epoch-1 vlog header, validated against the footer word (once per
+    /// open reader, like the block and frame checksums). Set only after a
+    /// check passes.
+    vlog_header: OnceLock<crate::value_file::Header>,
+    /// The vlog's dictionary, loaded and CRC-checked the first time a
+    /// codec-7 frame needs it (0.24, row V2). A load that fails is not
+    /// remembered, so every such frame reports it.
+    vlog_dict: OnceLock<Arc<crate::value_file::Dict>>,
+    /// This reader's process-unique id: the key of the per-thread
+    /// last-group slot ([`LAST_GROUP`]), which a dropped reader's successor
+    /// at the same address must never hit.
+    uid: u64,
+    /// The footer declares
+    /// [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE):
+    /// entries may carry the grouped flag. Table-level, like `entry_layout`.
+    grouped: bool,
     /// Data-block entry layout, resolved once from the footer's capability
     /// word. Table-level by construction, so every block of this file decodes
     /// the same way.
@@ -165,6 +179,25 @@ impl std::fmt::Debug for Reader {
 
 fn corrupt() -> OndaError {
     OndaError::Corruption("sst: corruption detected".into())
+}
+
+/// Source of [`Reader::uid`].
+static NEXT_READER_UID: AtomicU64 = AtomicU64::new(1);
+
+/// `(reader uid, frame offset, decompressed group)`.
+type LastGroup = Option<(u64, u64, Arc<[u8]>)>;
+
+thread_local! {
+    /// The last group frame this thread decompressed, keyed by
+    /// `(reader uid, frame offset)`. A scan reads a group's members in a
+    /// row, and this makes that one decompression per group even where the
+    /// block cache is off or will not admit — compaction's background
+    /// reads never admit, and without it would decompress a group once per
+    /// member. Per thread rather than per reader, so the memory it pins is
+    /// bounded by the threads reading groups (one group, at most 64 MiB, each),
+    /// not by the number of open tables.
+    static LAST_GROUP: std::cell::RefCell<LastGroup> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Slots in a reader's vlog CRC-verified set (see `Reader::vlog_verified`).
@@ -414,7 +447,10 @@ impl Reader {
             bloom: None,
             has_restarts: true,
             vlog: VlogFrames::Epoch1,
-            vlog_header_ok: OnceLock::new(),
+            vlog_header: OnceLock::new(),
+            vlog_dict: OnceLock::new(),
+            uid: NEXT_READER_UID.fetch_add(1, AtOrd::Relaxed),
+            grouped: false,
             entry_layout: EntryLayout::Base,
             prefix_delta: false,
             table_caps: 0,
@@ -487,6 +523,8 @@ impl Reader {
         }
         r.prefix_delta = footer.prefix_delta();
         r.table_caps = footer.caps;
+        r.grouped = profile == FormatProfile::Epoch1
+            && footer.caps & crate::format::CAP_VLOG_GROUPS_PER_TABLE != 0;
         r.aux_handle = footer.aux;
         if let Some(handle) = footer.aux.filter(|h| h.length > 0) {
             // Decoded at open, not lazily: an aux block naming a section this
@@ -833,6 +871,13 @@ impl Reader {
         self.bytewise
     }
 
+    /// Whether this table's entries may be grouped (footer bit 14): the
+    /// `grouped` argument of every entry decode of this table.
+    #[inline]
+    pub(crate) fn grouped(&self) -> bool {
+        self.grouped
+    }
+
     /// This table's range-tombstone fragments (1.2); empty for a point-only
     /// table.
     pub fn range_fragments(&self) -> &[crate::range_tombstone::Fragment] {
@@ -1167,9 +1212,9 @@ impl Reader {
         let lo = restart_lower_bound(restarts.len() / 4, |i| {
             let off = restart_off(i);
             let (entry, _) = if self.prefix_delta {
-                decode_delta_anchor(raw, off)?
+                decode_delta_anchor_in(raw, off, self.grouped)?
             } else {
-                decode_entry(raw, self.entry_layout, off)?
+                decode_entry_in(raw, self.entry_layout, self.grouped, off)?
             };
             Ok(cmp_internal(
                 &self.cmp,
@@ -1219,9 +1264,9 @@ impl Reader {
         let mut scratch = Vec::new();
         while offset < raw.len() {
             let (entry, next) = if self.prefix_delta {
-                decode_entry_delta(raw, offset, &mut scratch, self.bytewise)?
+                decode_entry_delta_in(raw, offset, &mut scratch, self.bytewise, self.grouped)?
             } else {
-                decode_entry(raw, self.entry_layout, offset)?
+                decode_entry_in(raw, self.entry_layout, self.grouped, offset)?
             };
             let entry_key: &[u8] = if self.prefix_delta {
                 &scratch
@@ -1338,9 +1383,11 @@ impl Reader {
         }
     }
 
-    /// Validate the epoch-1 vlog header once per open reader, and refuse a
-    /// frame offset that points into it. `header` reads the file's first
-    /// [`VLOG_HEADER_LEN`] bytes; it runs only until a check passes.
+    /// Validate the epoch-1 vlog header once per open reader — against this
+    /// table's footer word, which must declare every flag the header sets —
+    /// and refuse a frame offset that points into it. `header` reads the
+    /// file's first [`VLOG_HEADER_LEN`] bytes; it runs only until a check
+    /// passes.
     #[inline]
     fn check_vlog_frame_offset(
         &self,
@@ -1355,11 +1402,74 @@ impl Reader {
                 "sst: vlog offset {off} points into the vlog header"
             )));
         }
-        if self.vlog_header_ok.get().is_none() {
-            super::check_vlog_header(&header()?)?;
-            let _ = self.vlog_header_ok.set(());
+        if self.vlog_header.get().is_none() {
+            let h = super::check_vlog_header(&header()?, self.table_caps)?;
+            let _ = self.vlog_header.set(h);
         }
         Ok(())
+    }
+
+    /// The vlog header [`check_vlog_frame_offset`](Self::check_vlog_frame_offset)
+    /// validated, reading it through the file if no read has yet.
+    fn vlog_header(&self) -> Result<crate::value_file::Header> {
+        if let Some(h) = self.vlog_header.get() {
+            return Ok(*h);
+        }
+        let file = self.vlog_file()?;
+        self.check_vlog_frame_offset(VLOG_HEADER_LEN as u64, || {
+            let mut h = vec![0u8; VLOG_HEADER_LEN];
+            file.read_exact_at(&mut h, 0)?;
+            Ok(h)
+        })?;
+        self.vlog_header
+            .get()
+            .copied()
+            .ok_or_else(|| OndaError::Corruption("sst: vlog header unavailable".into()))
+    }
+
+    /// The vlog's dictionary, loaded once per open reader on the first
+    /// codec-7 frame: the header must announce one, its frame must lie
+    /// inside the file, and its length, CRC and RFC 8878 shape must check.
+    fn vlog_dictionary(&self) -> Result<Arc<crate::value_file::Dict>> {
+        if let Some(d) = self.vlog_dict.get() {
+            return Ok(d.clone());
+        }
+        let h = self.vlog_header()?;
+        if !h.has_dictionary() {
+            return Err(OndaError::Corruption(
+                "sst: a codec-7 frame in a vlog without a dictionary".into(),
+            ));
+        }
+        let file = self.vlog_file()?;
+        crate::value_file::check_dict_frame_bounds(&h, file.size()?)?;
+        let len = crate::format::vlog_header::DICT_FRAME_HDR + h.dict_len as usize;
+        crate::ioctrl::charge(&self.limiter, len as u64);
+        let mut frame = vec![0u8; len];
+        file.read_exact_at(&mut frame, h.dict_off)?;
+        let d = Arc::new(crate::value_file::load_dict(&frame, h.dict_len)?);
+        let _ = self.vlog_dict.set(d.clone());
+        Ok(d)
+    }
+
+    /// Decode a checksummed value-frame payload of codec id `codec` into
+    /// exactly `len` bytes appended to `out`. Codec 7 is decoded with the
+    /// file's dictionary and exists only in an epoch-1 vlog; every other id
+    /// goes through the profile's codec table.
+    fn decode_vlog_payload(
+        &self,
+        codec: u8,
+        payload: &[u8],
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if codec == crate::format::codec::ZSTD_DICT && self.vlog == VlogFrames::Epoch1 {
+            let dict = self.vlog_dictionary()?;
+            reserve_value(out, len)?;
+            let raw = crate::value_file::decode_with_dict(&dict, payload, len)?;
+            out.extend_from_slice(&raw);
+            return Ok(());
+        }
+        append_vlog_payload(self.profile.codec(codec)?, payload, len, out)
     }
 
     #[cfg(feature = "mmap-reads")]
@@ -1380,7 +1490,7 @@ impl Reader {
                 return Ok(false);
             };
             let want = read_u32(&header[0..4]);
-            let compression = self.profile.codec(header[4])?;
+            let codec = header[4];
             let payload_len = read_u32(&header[5..9]) as usize;
             if payload_len > len {
                 return Err(corrupt());
@@ -1391,8 +1501,9 @@ impl Reader {
             let Some(payload) = mmap.get(header_end..payload_end) else {
                 return Ok(false);
             };
+            // The checksum before the codec byte is trusted.
             self.verify_vlog_frame(off, payload, want)?;
-            append_vlog_payload(compression, payload, len, out)?;
+            self.decode_vlog_payload(codec, payload, len, out)?;
             return Ok(true);
         }
         // 0.9 "v1": `crc | raw value`, no codec byte.
@@ -1423,7 +1534,7 @@ impl Reader {
             let mut header = [0u8; VLOG_FRAME_HDR_LEN];
             file.read_exact_at(&mut header, off)?;
             let want = read_u32(&header[0..4]);
-            let compression = self.profile.codec(header[4])?;
+            let codec = header[4];
             let payload_len = read_u32(&header[5..9]) as usize;
             // Bound allocation before a corrupt header can request up to 4 GiB.
             // Writers store compressed bytes only when shorter than the raw
@@ -1433,8 +1544,9 @@ impl Reader {
             }
             let mut payload = vec![0u8; payload_len];
             file.read_exact_at(&mut payload, off + VLOG_FRAME_HDR_LEN as u64)?;
+            // The checksum before the codec byte is trusted.
             self.verify_vlog_frame(off, &payload, want)?;
-            return append_vlog_payload(compression, &payload, len, out);
+            return self.decode_vlog_payload(codec, &payload, len, out);
         }
         // 0.9 "v1": `crc | raw value`, no codec byte.
         let mut crc = [0u8; 4];
@@ -1450,10 +1562,113 @@ impl Reader {
         Ok(())
     }
 
+    /// Append the `len`-byte member at `in_group` of the group frame at `off`
+    /// to `out` (0.24, row V2). The vlog header must announce groups; the
+    /// group header is bounded, and the member checked against it, **before**
+    /// anything is decompressed; the frame's CRC is verified before its codec
+    /// byte is trusted. A decompressed group is kept (the last one per thread,
+    /// and in the block cache when the family caches vlog values of its size),
+    /// so a scan over a group's members decompresses it once.
+    fn read_grouped_into(
+        &self,
+        off: u64,
+        in_group: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.vlog != VlogFrames::Epoch1 {
+            return Err(OndaError::Corruption(
+                "sst: a grouped pointer outside an epoch-1 vlog".into(),
+            ));
+        }
+        let file = self.vlog_file()?;
+        self.check_vlog_frame_offset(off, || {
+            let mut h = vec![0u8; VLOG_HEADER_LEN];
+            file.read_exact_at(&mut h, 0)?;
+            Ok(h)
+        })?;
+        if !self.vlog_header()?.has_groups() {
+            return Err(OndaError::Corruption(
+                "sst: a grouped pointer into a vlog without groups".into(),
+            ));
+        }
+        let remembered = LAST_GROUP.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(uid, o, _)| *uid == self.uid && *o == off)
+                .map(|(_, _, g)| g.clone())
+        });
+        let admit = self.bc.admits_current_thread();
+        let group = match remembered {
+            Some(g) => g,
+            None => {
+                let cached = if self.vlog_cache_limit > 0 {
+                    if admit {
+                        self.bc.get(self.file_id, off, BlockDomain::Vlog)
+                    } else {
+                        self.bc.peek(self.file_id, off, BlockDomain::Vlog)
+                    }
+                } else {
+                    None
+                };
+                let g = match cached {
+                    Some(g) => {
+                        crate::perf::bump(|p| p.vlog_cache_hits += 1);
+                        g
+                    }
+                    None => self.load_group(&*file, off, in_group, len, admit)?,
+                };
+                LAST_GROUP.with(|slot| *slot.borrow_mut() = Some((self.uid, off, g.clone())));
+                g
+            }
+        };
+        crate::value_file::check_member(in_group, len, group.len() as u32)?;
+        let start = in_group as usize;
+        out.extend_from_slice(&group[start..start + len]);
+        Ok(())
+    }
+
+    /// Read, verify and decompress the group frame at `off`.
+    fn load_group(
+        &self,
+        file: &dyn ReadHandle,
+        off: u64,
+        in_group: u64,
+        len: usize,
+        admit: bool,
+    ) -> Result<Arc<[u8]>> {
+        let mut hdr = [0u8; crate::format::vlog_header::GROUP_FRAME_HDR];
+        file.read_exact_at(&mut hdr, off)?;
+        let g = crate::value_file::decode_group_header(&hdr)?;
+        // Before anything is read or decompressed: a pointer that drifted
+        // onto the wrong frame is caught here.
+        crate::value_file::check_member(in_group, len, g.raw_len)?;
+        crate::ioctrl::charge(&self.limiter, u64::from(g.stored_len) + hdr.len() as u64);
+        let mut stored = vec![0u8; g.stored_len as usize];
+        file.read_exact_at(&mut stored, off + hdr.len() as u64)?;
+        self.verify_vlog_frame(off, &stored, g.crc)?;
+        let mut raw = Vec::new();
+        self.decode_vlog_payload(g.codec, &stored, g.raw_len as usize, &mut raw)?;
+        crate::perf::bump(|p| {
+            p.vlog_reads += 1;
+            p.vlog_read_bytes += u64::from(g.raw_len);
+        });
+        let group: Arc<[u8]> = Arc::from(raw.into_boxed_slice());
+        if admit
+            && self.vlog_cache_limit > 0
+            && group.len() <= self.vlog_cache_limit
+            && self.bc.enabled()
+        {
+            self.bc.put(self.file_id, off, BlockDomain::Vlog, group.clone());
+        }
+        Ok(group)
+    }
+
     /// Append the separated value of entry `e` (decoded from `raw`) to
-    /// `out`: from this table's vlog, or — for a wavesdb table — from the
-    /// family blob file its pointer names. The one funnel every value read
-    /// takes, so no caller can read a blob pointer as a vlog offset.
+    /// `out`: from this table's vlog — a value frame, or a member of a group
+    /// frame — or, for a wavesdb table, from the family blob file its pointer
+    /// names. The one funnel every value read takes, so no caller can read a
+    /// blob pointer or a group pointer as a vlog offset.
     pub(crate) fn read_separated_into(
         &self,
         raw: &[u8],
@@ -1470,7 +1685,10 @@ impl Reader {
             };
             return blobs.read_into(&ctx, id, off, group, e.val_len, out);
         }
-        let _ = raw;
+        if let Some(at) = e.in_group(raw)? {
+            reserve_value(out, e.val_len)?;
+            return self.read_grouped_into(e.vlog_off, at, e.val_len, out);
+        }
         self.read_vlog_into(e.vlog_off, e.val_len as u64, out)
     }
 
@@ -1933,6 +2151,7 @@ mod tests {
                 restart_interval: 8,
                 extended_entries: false,
                 prefix_delta: false,
+                vlog: Default::default(),
             },
         )
         .unwrap();
@@ -2226,6 +2445,7 @@ mod tests {
             restart_interval,
             extended_entries: false,
             prefix_delta: true,
+            vlog: Default::default(),
         }
     }
 
@@ -2388,7 +2608,9 @@ mod tests {
         for (at, kind) in [
             (0usize, "corruption"),
             (8, "unsupported_format"),
-            (12, "unsupported_format"),
+            // Flag 0x1 is known since 0.24: without footer bit 13 (and with a
+            // zero dictionary offset) it is damage.
+            (12, "corruption"),
             (20, "corruption"),
             (29, "corruption"),
         ] {
@@ -2432,6 +2654,7 @@ mod tests {
                 restart_interval: 4,
                 extended_entries: false,
                 prefix_delta: false,
+                vlog: Default::default(),
             },
         )
         .unwrap();

@@ -2055,7 +2055,7 @@ fn the_capability_is_taken_by_the_first_prepared_range_delete_only() {
     let path = dir.path().to_str().unwrap().to_string();
     // What a release that predates bit 12 knows (0.20-0.22: `0x087F`). Bit 7,
     // managed mode, arrives in the same release and is never taken here.
-    let older = ondadb::format::KNOWN_CAPS
+    let older = ondadb::format::KNOWN_CAPS_0_23
         & !CAP_PREPARED_RANGE_DELETES
         & !ondadb::format::CAP_MANAGED_MODE;
     assert_eq!(older, 0x087F);

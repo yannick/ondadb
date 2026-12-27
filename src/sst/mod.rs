@@ -35,7 +35,7 @@ pub(crate) use iter::key_prefix8;
 pub use iter::SstIterator;
 pub(crate) use reader::BlockRef;
 pub use reader::Reader;
-pub use writer::{Writer, WriterOptions};
+pub use writer::{ValueFileOptions, Writer, WriterOptions};
 
 use crate::config::Compression;
 use crate::encoding::{
@@ -196,17 +196,30 @@ fn check_table_caps(caps: u64) -> Result<()> {
             "sst footer: capability word {caps:#x} declares wavesdb bodies in a database of ondaDB bodies"
         )));
     }
+    // The value-file bits of 0.24 are the common profile's per-table extras;
+    // beside wavesdb's shared-blob bit no writer produces them. Checked before
+    // the known mask, which would call bit 9 a newer format.
+    if caps & crate::format::CAPS_VLOG_EXTRAS != 0
+        && caps & crate::format::wavesdb_reserved::CAP_VALUES_SHARED_BLOBS != 0
+    {
+        return Err(OndaError::Corruption(format!(
+            "sst footer: capability word {caps:#x} declares per-table value-file bits \
+             beside shared blobs"
+        )));
+    }
     crate::format::check_caps(caps)?;
     if caps & !sst_footer::TABLE_CAPS != 0 {
         return Err(OndaError::Corruption(
             "sst footer: capability word names a database-level bit".into(),
         ));
     }
-    if caps & !crate::format::CAP_EXTENDED_RECORDS != 0
-        && caps & crate::format::CAP_EXTENDED_RECORDS == 0
-    {
+    let record_caps =
+        caps & !(crate::format::CAP_EXTENDED_RECORDS | crate::format::CAPS_VLOG_EXTRAS);
+    if record_caps != 0 && caps & crate::format::CAP_EXTENDED_RECORDS == 0 {
         // Merge operands, range fragments and prefix-delta blocks are all
         // defined over the kind-bearing entry; no writer declares one without it.
+        // The value-file bits are not: the base layout carries the grouped
+        // flag, and a dictionary touches only value frames.
         return Err(OndaError::Corruption(
             "sst footer: capability without CAP_EXTENDED_RECORDS".into(),
         ));
@@ -312,48 +325,31 @@ fn decode_footer_with(
     })
 }
 
-/// Encode the 32-byte epoch-1 value-log header ([`crate::format::vlog_header`]).
+/// Encode the 32-byte epoch-1 value-log header ([`crate::format::vlog_header`])
+/// a writer creates the file with: flags 0. A writer that later writes a
+/// dictionary or a group rewrites it when it seals the file.
 pub(crate) fn encode_vlog_header() -> [u8; VLOG_HEADER_LEN] {
-    use crate::format::vlog_header::*;
-    let mut b = [0u8; HEADER_LEN];
-    b[..8].copy_from_slice(&MAGIC);
-    put_u32(&mut b[8..], VERSION);
-    // flags (12..16) and reserved (16..28) are zero in epoch 1.
-    let crc = crate::encoding::checksum(&b[..28]);
-    put_u32(&mut b[28..], crc);
-    b
+    crate::value_file::encode_header(0, 0, 0)
 }
 
-/// Validate an epoch-1 value-log header: magic and CRC32-C (`Corruption`),
-/// version and flags (`UnsupportedFormat`), reserved bytes (`Corruption`).
-pub(crate) fn check_vlog_header(b: &[u8]) -> Result<()> {
-    use crate::format::vlog_header::*;
-    let corrupt = |what: &str| OndaError::Corruption(format!("vlog header: {what}"));
-    if b.len() < HEADER_LEN {
-        return Err(corrupt("file shorter than its header"));
+/// Validate a per-table value-log header against the footer word `caps` of
+/// the table that owns it: the header rules
+/// ([`crate::value_file::decode_header`]), then flag `0x1` without footer bit
+/// 13 or flag `0x2` without bit 14 is `Corruption` — the footer declares what
+/// the file's bytes use.
+pub(crate) fn check_vlog_header(b: &[u8], caps: u64) -> Result<crate::value_file::Header> {
+    let h = crate::value_file::decode_header(b)?;
+    if h.has_dictionary() && caps & crate::format::CAP_VLOG_DICTIONARIES == 0 {
+        return Err(OndaError::Corruption(
+            "vlog header: a dictionary in a table whose footer lacks CAP_VLOG_DICTIONARIES".into(),
+        ));
     }
-    if b[..8] != MAGIC {
-        return Err(corrupt("magic is not YOLODBVL"));
+    if h.has_groups() && caps & crate::format::CAP_VLOG_GROUPS_PER_TABLE == 0 {
+        return Err(OndaError::Corruption(
+            "vlog header: groups in a table whose footer lacks CAP_VLOG_GROUPS_PER_TABLE".into(),
+        ));
     }
-    let version = read_u32(&b[8..]);
-    if version != VERSION {
-        return Err(OndaError::UnsupportedFormat(format!(
-            "vlog header version {version} is not implemented by this binary"
-        )));
-    }
-    if read_u32(&b[28..]) != crate::encoding::checksum(&b[..28]) {
-        return Err(corrupt("checksum mismatch"));
-    }
-    let flags = read_u32(&b[12..]);
-    if flags & !KNOWN_FLAGS != 0 {
-        return Err(OndaError::UnsupportedFormat(format!(
-            "vlog header flags {flags:#x} are not implemented by this binary"
-        )));
-    }
-    if b[16..28].iter().any(|&x| x != 0) {
-        return Err(corrupt("reserved bytes are not zero"));
-    }
-    Ok(())
+    Ok(h)
 }
 
 /// Metadata describing a finished SSTable. `id` and paths are assigned by the
@@ -538,6 +534,23 @@ impl DecEntry {
     pub fn has_vlog(&self) -> bool {
         self.flags & flags::HAS_VLOG != 0
     }
+    /// The separated value is a member of the group frame at `vlog_off`
+    /// (0.24, row V2).
+    pub fn grouped(&self) -> bool {
+        self.flags & flags::VLOG_GROUPED != 0
+    }
+    /// A grouped entry's offset inside its group's payload, re-read from the
+    /// block `raw` it was decoded from (the uvarint after the 8-byte pointer;
+    /// the decoder already bounded it). `None` for any other entry.
+    pub fn in_group(&self, raw: &[u8]) -> Result<Option<u64>> {
+        if !self.grouped() {
+            return Ok(None);
+        }
+        raw.get(self.val_start + 8..)
+            .and_then(uvarint)
+            .map(|(v, _)| Some(v))
+            .ok_or_else(|| OndaError::Corruption("sst: malformed grouped pointer".into()))
+    }
     /// The entry's user key, borrowed from the block.
     ///
     /// Only valid when [`key_shared`](Self::key_shared) is zero: a delta entry
@@ -589,6 +602,7 @@ pub(crate) fn encode_entry(
     kind: u64,
     has_vlog: bool,
     vlog_off: u64,
+    in_group: Option<u64>,
 ) {
     let (tombstone, single_delete) = kind_to_point_flags(kind);
     crate::format::debug_check_entry_flags(tombstone, single_delete, has_vlog);
@@ -596,6 +610,9 @@ pub(crate) fn encode_entry(
     // Normalization may have cleared HAS_VLOG (a tombstone has no separated
     // value); the layout below must follow the byte that was actually written.
     let has_vlog = fl & flags::HAS_VLOG != 0;
+    // A grouped pointer exists only beside HAS_VLOG (0.24, row V2).
+    let in_group = in_group.filter(|_| has_vlog);
+    let fl = if in_group.is_some() { fl | flags::VLOG_GROUPED } else { fl };
     match layout {
         EntryLayout::Base => {
             // A base entry has nowhere to put a kind, so only the three point
@@ -612,7 +629,7 @@ pub(crate) fn encode_entry(
             // The modifier bits are the flag bits, so an extended entry and a
             // legacy entry describe the same thing with the same numbers; the
             // tombstone/single-delete distinction lives in the kind.
-            let mods = u64::from(fl) & crate::format::modifiers::KNOWN;
+            let mods = u64::from(fl) & crate::format::modifiers::KNOWN_GROUPED;
             append_uvarint(dst, kind);
             append_uvarint(dst, mods);
         }
@@ -626,18 +643,42 @@ pub(crate) fn encode_entry(
     dst.extend_from_slice(user_key);
     if has_vlog {
         append_u64(dst, vlog_off);
+        if let Some(at) = in_group {
+            append_uvarint(dst, at);
+        }
     } else {
         dst.extend_from_slice(value);
     }
 }
 
 /// Decode the entry at `raw[off..]` in `layout`, returning it and the offset
-/// just past it.
+/// just past it, for a table that holds no grouped values (see
+/// [`decode_entry_in`]).
+// Tests and the 0.9 decoders, which never see a grouped entry.
+#[allow(dead_code)]
 pub(crate) fn decode_entry(
     raw: &[u8],
     layout: EntryLayout,
     off: usize,
 ) -> Result<(DecEntry, usize)> {
+    decode_entry_in(raw, layout, false, off)
+}
+
+/// [`decode_entry`] for a table whose footer may declare
+/// [`CAP_VLOG_GROUPS_PER_TABLE`](crate::format::CAP_VLOG_GROUPS_PER_TABLE)
+/// (`grouped`). A grouped entry decodes with `vlog_off` = its group frame and
+/// [`flags::VLOG_GROUPED`] in `flags`; its in-group offset stays in the block
+/// right after the 8-byte pointer ([`DecEntry::in_group`]), which keeps
+/// `DecEntry` the size it was.
+pub(crate) fn decode_entry_in(
+    raw: &[u8],
+    layout: EntryLayout,
+    grouped: bool,
+    off: usize,
+) -> Result<(DecEntry, usize)> {
+    // A wavesdb block is normalized to its own pointer shape; the common
+    // grouped flag never appears in it.
+    let grouped = grouped && layout != EntryLayout::Waves08;
     let corrupt = || OndaError::Corruption("sst: malformed entry".into());
     if off >= raw.len() {
         return Err(corrupt());
@@ -645,7 +686,7 @@ pub(crate) fn decode_entry(
     let (fl, kind, mut p) = match layout {
         EntryLayout::Base => {
             let fl = raw[off];
-            crate::format::check_entry_flags(fl)?;
+            crate::format::check_entry_flags_in(fl, grouped)?;
             let kind = crate::format::point_kind(
                 fl & flags::TOMBSTONE != 0,
                 fl & flags::SINGLE_DELETE != 0,
@@ -659,7 +700,7 @@ pub(crate) fn decode_entry(
             crate::format::check_point_kind(kind)?;
             let mut p = off + n;
             let (mods, n) = uvarint(&raw[p..]).ok_or_else(corrupt)?;
-            crate::format::check_modifiers(mods)?;
+            crate::format::check_modifiers_in(mods, grouped)?;
             p += n;
             // The TTL/vlog bits are also folded back into a legacy flags byte:
             // every consumer of `DecEntry` reads that one representation for
@@ -673,7 +714,7 @@ pub(crate) fn decode_entry(
             if single_delete {
                 fl |= flags::SINGLE_DELETE;
             }
-            crate::format::check_entry_flags(fl)?;
+            crate::format::check_entry_flags_in(fl, grouped)?;
             // `check_kind` bounded it by MAX_ASSIGNABLE_KIND (63) above.
             (fl, kind as u8, p)
         }
@@ -711,7 +752,12 @@ pub(crate) fn decode_entry(
                 return Err(corrupt());
             }
             let off = crate::encoding::read_u64(&raw[p..]);
-            (p, vlen as usize, off, p + 8)
+            let mut next = p + 8;
+            if fl & flags::VLOG_GROUPED != 0 {
+                let (_, n) = uvarint(&raw[next..]).ok_or_else(corrupt)?;
+                next += n;
+            }
+            (p, vlen as usize, off, next)
         }
     } else {
         let vl = vlen as usize;
@@ -783,6 +829,7 @@ pub(crate) fn encode_entry_delta(
     kind: u64,
     has_vlog: bool,
     vlog_off: u64,
+    in_group: Option<u64>,
 ) -> usize {
     let (tombstone, single_delete) = kind_to_point_flags(kind);
     crate::format::debug_check_entry_flags(tombstone, single_delete, has_vlog);
@@ -790,7 +837,10 @@ pub(crate) fn encode_entry_delta(
     // Normalization may have cleared HAS_VLOG (a tombstone has no separated
     // value); the layout below must follow the bits that were actually written.
     let has_vlog = fl & flags::HAS_VLOG != 0;
-    let mods = u64::from(fl) & crate::format::modifiers::KNOWN;
+    // A grouped pointer exists only beside HAS_VLOG (0.24, row V2).
+    let in_group = in_group.filter(|_| has_vlog);
+    let fl = if in_group.is_some() { fl | flags::VLOG_GROUPED } else { fl };
+    let mods = u64::from(fl) & crate::format::modifiers::KNOWN_GROUPED;
     let shared = shared_prefix_len(prev_key, user_key);
     append_uvarint(dst, kind);
     append_uvarint(dst, mods);
@@ -804,6 +854,9 @@ pub(crate) fn encode_entry_delta(
     dst.extend_from_slice(&user_key[shared..]);
     if has_vlog {
         append_u64(dst, vlog_off);
+        if let Some(at) = in_group {
+            append_uvarint(dst, at);
+        }
     } else {
         dst.extend_from_slice(value);
     }
@@ -819,7 +872,18 @@ pub(crate) fn encode_entry_delta(
 /// entries region only (the restart trailer is already split off), which is
 /// what makes "an entry may not run past the last one" a bounds check rather
 /// than a separate rule.
+#[allow(dead_code)] // tests
 pub(crate) fn decode_delta_header(raw: &[u8], off: usize) -> Result<(DecEntry, usize)> {
+    decode_delta_header_in(raw, off, false)
+}
+
+/// [`decode_delta_header`] for a table that may hold grouped values
+/// (`grouped`, footer bit 14); see [`decode_entry_in`].
+pub(crate) fn decode_delta_header_in(
+    raw: &[u8],
+    off: usize,
+    grouped: bool,
+) -> Result<(DecEntry, usize)> {
     let corrupt = || OndaError::Corruption("sst: malformed delta entry".into());
     if off >= raw.len() {
         return Err(corrupt());
@@ -834,7 +898,7 @@ pub(crate) fn decode_delta_header(raw: &[u8], off: usize) -> Result<(DecEntry, u
     crate::format::check_point_kind(kind)?;
     let mut p = off + n;
     let (mods, n) = uvarint(&raw[p..]).ok_or_else(corrupt)?;
-    crate::format::check_modifiers(mods)?;
+    crate::format::check_modifiers_in(mods, grouped)?;
     p += n;
     // Folded back into the legacy flags byte, exactly as `decode_entry` does:
     // every consumer of `DecEntry` reads that one representation for TTL and
@@ -847,7 +911,7 @@ pub(crate) fn decode_delta_header(raw: &[u8], off: usize) -> Result<(DecEntry, u
     if single_delete {
         fl |= flags::SINGLE_DELETE;
     }
-    crate::format::check_entry_flags(fl)?;
+    crate::format::check_entry_flags_in(fl, grouped)?;
     let (shared, n) = uvarint(&raw[p..]).ok_or_else(corrupt)?;
     p += n;
     let (suffix_len, n) = uvarint(&raw[p..]).ok_or_else(corrupt)?;
@@ -875,7 +939,12 @@ pub(crate) fn decode_delta_header(raw: &[u8], off: usize) -> Result<(DecEntry, u
             return Err(corrupt());
         }
         let off = crate::encoding::read_u64(&raw[p..]);
-        (p, vlen as usize, off, p + 8)
+        let mut next = p + 8;
+        if fl & flags::VLOG_GROUPED != 0 {
+            let (_, n) = uvarint(&raw[next..]).ok_or_else(corrupt)?;
+            next += n;
+        }
+        (p, vlen as usize, off, next)
     } else {
         let vl = vlen as usize;
         if vl.checked_add(p).ok_or_else(corrupt)? > raw.len() {
@@ -907,8 +976,18 @@ pub(crate) fn decode_delta_header(raw: &[u8], off: usize) -> Result<(DecEntry, u
 /// anchor binary search run with no key materialization; a non-zero
 /// `shared_len` at an offset the restart array names is decoder validation
 /// rule 2 and is `Corruption`. [`DecEntry::user_key`] is valid on the result.
+#[allow(dead_code)] // tests
 pub(crate) fn decode_delta_anchor(raw: &[u8], off: usize) -> Result<(DecEntry, usize)> {
-    let (entry, next) = decode_delta_header(raw, off)?;
+    decode_delta_anchor_in(raw, off, false)
+}
+
+/// [`decode_delta_anchor`] for a table that may hold grouped values.
+pub(crate) fn decode_delta_anchor_in(
+    raw: &[u8],
+    off: usize,
+    grouped: bool,
+) -> Result<(DecEntry, usize)> {
+    let (entry, next) = decode_delta_header_in(raw, off, grouped)?;
     if entry.key_shared != 0 {
         return Err(OndaError::Corruption(
             "sst: restart anchor shares a key prefix".into(),
@@ -931,13 +1010,25 @@ pub(crate) fn decode_delta_anchor(raw: &[u8], off: usize) -> Result<(DecEntry, u
 /// skipped rather than approximated: ordering is the comparator's to define,
 /// and threading a `ComparatorRef` vtable call into the per-entry decode would
 /// cost every scan for a case the layer above already orders.
+#[allow(dead_code)] // tests
 pub(crate) fn decode_entry_delta(
     raw: &[u8],
     off: usize,
     key: &mut Vec<u8>,
     bytewise: bool,
 ) -> Result<(DecEntry, usize)> {
-    let (entry, next) = decode_delta_header(raw, off)?;
+    decode_entry_delta_in(raw, off, key, bytewise, false)
+}
+
+/// [`decode_entry_delta`] for a table that may hold grouped values.
+pub(crate) fn decode_entry_delta_in(
+    raw: &[u8],
+    off: usize,
+    key: &mut Vec<u8>,
+    bytewise: bool,
+    grouped: bool,
+) -> Result<(DecEntry, usize)> {
+    let (entry, next) = decode_delta_header_in(raw, off, grouped)?;
     // Rule 1, checked before the reconstruction memcpy.
     if entry.key_shared > key.len() {
         return Err(OndaError::Corruption(
@@ -1138,6 +1229,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         encode_entry(
             &mut buf,
@@ -1149,6 +1241,7 @@ mod tests {
             crate::format::KIND_SINGLE_DELETE,
             false,
             0,
+            None,
         );
         encode_entry(
             &mut buf,
@@ -1160,6 +1253,7 @@ mod tests {
             crate::format::KIND_PUT,
             true,
             64,
+            None,
         );
         seeds.push(buf);
 
@@ -1187,14 +1281,100 @@ mod tests {
         b
     }
 
-    /// `0x08` once named a `DELTA_SEQ` encoding that no writer ever produced;
-    /// it is reserved-unknown and must fail closed.
+    /// `0x08` (`VLOG_GROUPED`) fails closed in a table without footer bit 14,
+    /// and without `HAS_VLOG` in one with it.
     #[test]
     fn decode_entry_rejects_unknown_flag_bit() {
         let raw = raw_entry(0x08, b"k", b"v");
         let err = decode_entry(&raw, EntryLayout::Base, 0)
             .expect_err("unknown flag bit must be rejected");
         assert_eq!(err.kind(), "corruption");
+        let err = decode_entry_in(&raw, EntryLayout::Base, true, 0)
+            .expect_err("grouped without HAS_VLOG must be rejected");
+        assert_eq!(err.kind(), "corruption");
+    }
+
+    /// A grouped entry in every layout: the suffix is `vlog_off u64 |
+    /// in_group_off uvarint`, `vlog_off` names the group, the in-group offset
+    /// re-reads from the block, and the same bytes are `Corruption` to a
+    /// decoder of a table without bit 14.
+    #[test]
+    fn grouped_entries_round_trip_in_every_layout() {
+        for layout in [EntryLayout::Base, EntryLayout::Extended] {
+            let mut buf = Vec::new();
+            encode_entry(
+                &mut buf,
+                layout,
+                b"key",
+                &[7u8; 300],
+                9,
+                0,
+                crate::format::KIND_PUT,
+                true,
+                77,
+                Some(300_000),
+            );
+            let (e, next) = decode_entry_in(&buf, layout, true, 0).unwrap();
+            assert!(e.has_vlog() && e.grouped(), "{layout:?}");
+            assert_eq!((e.vlog_off, e.val_len, next), (77, 300, buf.len()));
+            assert_eq!(e.in_group(&buf).unwrap(), Some(300_000));
+            assert_eq!(next - e.val_start, 8 + 3, "8-byte pointer + uvarint");
+            assert!(decode_entry(&buf, layout, 0).is_err(), "{layout:?} without bit 14");
+        }
+        let mut buf = Vec::new();
+        encode_entry_delta(
+            &mut buf,
+            b"",
+            b"key",
+            &[7u8; 300],
+            9,
+            0,
+            crate::format::KIND_PUT,
+            true,
+            77,
+            Some(5),
+        );
+        let mut key = Vec::new();
+        let (e, next) = decode_entry_delta_in(&buf, 0, &mut key, true, true).unwrap();
+        assert!(e.grouped() && next == buf.len());
+        assert_eq!(e.in_group(&buf).unwrap(), Some(5));
+        assert!(decode_entry_delta(&buf, 0, &mut Vec::new(), true).is_err());
+        // A tombstone never carries a group, even when asked to.
+        let mut buf = Vec::new();
+        let del = crate::format::KIND_DELETE;
+        encode_entry(&mut buf, EntryLayout::Base, b"k", b"", 1, 0, del, false, 0, Some(3));
+        let (e, _) = decode_entry_in(&buf, EntryLayout::Base, true, 0).unwrap();
+        assert!(!e.grouped() && e.tombstone());
+    }
+
+    /// The vlog header against its table's footer word: flag 0x1 needs bit
+    /// 13, flag 0x2 bit 14 (`Corruption` otherwise); an unknown flag is
+    /// `UnsupportedFormat` whatever the word says.
+    #[test]
+    fn vlog_header_flags_need_their_footer_bits() {
+        use crate::format::{CAP_VLOG_DICTIONARIES as D, CAP_VLOG_GROUPS_PER_TABLE as G};
+        let dict = crate::value_file::encode_header(1, 32, 10);
+        let groups = crate::value_file::encode_header(2, 0, 0);
+        assert!(check_vlog_header(&dict, D).is_ok());
+        assert!(check_vlog_header(&groups, G).is_ok());
+        assert_eq!(check_vlog_header(&dict, G).unwrap_err().kind(), "corruption");
+        assert_eq!(check_vlog_header(&groups, D).unwrap_err().kind(), "corruption");
+        let unknown = crate::value_file::encode_header(4, 0, 0);
+        assert_eq!(check_vlog_header(&unknown, D | G).unwrap_err().kind(), "unsupported_format");
+        assert!(check_vlog_header(&encode_vlog_header(), 0).is_ok());
+    }
+
+    /// Footer words: bits 13 and 14 need no extended records, and either one
+    /// beside bit 9 or bit 10 is `Corruption`.
+    #[test]
+    fn footer_words_admit_the_value_file_bits() {
+        use crate::format::{CAP_VLOG_DICTIONARIES as D, CAP_VLOG_GROUPS_PER_TABLE as G};
+        for caps in [D, G, D | G, D | G | crate::format::CAP_EXTENDED_RECORDS] {
+            assert!(check_table_caps(caps).is_ok(), "{caps:#x}");
+        }
+        for caps in [D | (1 << 9), G | (1 << 9), D | (1 << 10), G | (1 << 10)] {
+            assert_eq!(check_table_caps(caps).unwrap_err().kind(), "corruption", "{caps:#x}");
+        }
     }
 
     /// `Writer::add` never separates a tombstone value, so this combination
@@ -1228,6 +1408,7 @@ mod tests {
             crate::format::KIND_PUT,
             true,
             0x1234,
+            None,
         );
         assert_eq!(buf[0], flags::HAS_VLOG);
         // A tombstone written with a vlog pointer would be rejected by the
@@ -1243,6 +1424,7 @@ mod tests {
             crate::format::KIND_SINGLE_DELETE,
             false,
             0,
+            None,
         );
         assert_eq!(buf[0], flags::TOMBSTONE | flags::SINGLE_DELETE);
         let (dec, next) = decode_entry(&buf, EntryLayout::Base, 0).unwrap();
@@ -1263,6 +1445,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         let mut out = prev.to_vec();
         let (dec, next) = decode_entry_delta(&buf, 0, &mut out, true).unwrap();
@@ -1312,6 +1495,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         // The predecessor is shorter than the recorded shared_len (6).
         let mut out = b"abc".to_vec();
@@ -1337,6 +1521,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         // Drop the value and part of the suffix.
         buf.truncate(buf.len() - 4);
@@ -1358,6 +1543,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         buf.truncate(buf.len() - 3);
         let mut out = b"ab".to_vec();
@@ -1380,6 +1566,7 @@ mod tests {
             crate::format::KIND_PUT,
             true,
             0x1234_5678_9abc_def0,
+            None,
         );
         let mut out = b"key0".to_vec();
         let (dec, next) = decode_entry_delta(&buf, 0, &mut out, true).unwrap();
@@ -1404,6 +1591,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         let mut out = b"zzz".to_vec();
         let err = decode_entry_delta(&buf, 0, &mut out, true).expect_err("descending keys");
@@ -1423,6 +1611,7 @@ mod tests {
             crate::format::KIND_PUT,
             false,
             0,
+            None,
         );
         let mut out = b"aaa".to_vec();
         assert!(decode_entry_delta(&buf, 0, &mut out, true).is_ok());
@@ -1467,6 +1656,7 @@ mod tests {
                 },
                 false,
                 0,
+                None,
             );
             prev = k;
         }
@@ -1517,6 +1707,7 @@ mod tests {
             crate::format::KIND_DELETE,
             true,
             7,
+            None,
         );
     }
 }
