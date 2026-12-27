@@ -611,6 +611,80 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// Apply a **group** of committed point batches — one per commit the
+    /// commit leader admitted, in sequence order — to the WAL and memtable.
+    ///
+    /// Each batch becomes its own frame, byte for byte the frame
+    /// [`apply_with_ranges`](Self::apply_with_ranges) would write for it alone
+    /// (one frame per committed batch, invariant 3), and the frames go to the
+    /// log in one write. The whole group holds **one writer slot**, so every
+    /// frame and every record lands in one generation and its memtable
+    /// (invariant 9), and the records are inserted only after the write
+    /// succeeded: a failed write installs nothing, and the caller publishes
+    /// the group's sequences as skipped, as a failed single commit is.
+    ///
+    /// Range deletes never come here: a commit holding one takes the
+    /// single-commit path.
+    pub(crate) fn apply_group(
+        self: &Arc<Self>,
+        batches: &[Vec<(u64, wal::RecordRef<'_>)>],
+    ) -> Result<()> {
+        self.enter_writer();
+        let (wal, mem) = {
+            let s = self.state.read();
+            (s.wal.clone(), s.mem.clone())
+        };
+        let res: Result<()> = (|| {
+            let Some(w) = &wal else {
+                return Err(crate::error::OndaError::ReadOnly("wal unavailable".into()));
+            };
+            // Every batch's id-prefixed keys in one scratch buffer.
+            let count: usize = batches.iter().map(Vec::len).sum();
+            let total: usize = batches
+                .iter()
+                .flatten()
+                .map(|(_, r)| 8 + r.key.len())
+                .sum();
+            let mut scratch = Vec::with_capacity(total);
+            for (id, r) in batches.iter().flatten() {
+                scratch.extend_from_slice(&id.to_be_bytes());
+                scratch.extend_from_slice(r.key);
+            }
+            let mut recs = Vec::with_capacity(count);
+            let mut at = 0usize;
+            for (_, r) in batches.iter().flatten() {
+                let end = at + 8 + r.key.len();
+                recs.push(wal::RecordRef {
+                    key: &scratch[at..end],
+                    ..*r
+                });
+                at = end;
+            }
+            let frame_bytes: usize = recs
+                .iter()
+                .map(|r| 32 + r.key.len() + r.value.len())
+                .sum();
+            let mut frames = Vec::with_capacity(frame_bytes);
+            let mut first = 0usize;
+            for batch in batches {
+                let these = &recs[first..first + batch.len()];
+                wal::encode_point_batch_into(&mut frames, wal::ENVELOPE_SCHEMA_UNIFIED, these);
+                first += batch.len();
+            }
+            w.append_frames(frames)?;
+            mem.put_batch(&recs);
+            Ok(())
+        })();
+        self.exit_writer();
+        res?;
+        if mem.approx_size() >= self.write_buffer_size as i64 {
+            // Not the group's error: it is durable in the segment it was
+            // written to, and a failed rotation has fail-stopped the database.
+            let _ = self.rotate(false);
+        }
+        Ok(())
+    }
+
     /// Apply an already-durable batch to the **memtable only**, each record at
     /// `start +` the ordinal its `seq` field carries (3.2).
     ///

@@ -161,11 +161,12 @@ the two unexamined candidates.
 
 | Lock | Guards | Held across |
 |---|---|---|
-| `DbInner::commit_mu` | **every** commit, at every isolation level (3.2 phase rule 5); before that, only Snapshot/Serializable validation + apply and any commit containing a range delete (1.2) | reservation check → conflict check → apply → publish → span-marker insert. In `commit_prepared` it additionally spans the **decision fsync**. A checkpoint's cut (`DbInner::cut_for_snapshot`) holds it across the seal of every memtable — one WAL segment close per memtable that holds writes, never the flushes — see § Checkpoint cut |
+| `DbInner::commit_queue` (Mutex, plus one Mutex+Condvar per waiting commit) | the group-commit queue (issue #62, `group_commit.rs`): pending jobs and the leading flag | one push, one take of the whole queue, or one leadership hand-off. A **leaf**: nothing is acquired under it, it is never taken with `commit_mu` held, and the leader takes `commit_mu` only after releasing it. A follower waits on its own slot holding no engine lock (only what its transaction already held — its snapshot pin, its 3.3 point locks — exactly as it held them while waiting for `commit_mu` before) |
+| `DbInner::commit_mu` | **every** commit, at every isolation level (3.2 phase rule 5); before that, only Snapshot/Serializable validation + apply and any commit containing a range delete (1.2) | reservation check → conflict check → apply → publish → span-marker insert; for a group-commit leader, all of that for every commit of its group, checks first, then one WAL write for the group (§ Group commit). In `commit_prepared` it additionally spans the **decision fsync**. A checkpoint's cut (`DbInner::cut_for_snapshot`) holds it across the seal of every memtable — one WAL segment close per memtable that holds writes, never the flushes — see § Checkpoint cut |
 | `DbInner::prepared` (Mutex) | the prepared-transaction reservation registry (3.2) | one hash probe on the commit path; the whole of `Txn::prepare`'s validate-and-register; the whole of `commit_prepared`/`abort_prepared` including their decision fsync. Taken **inside** `commit_mu`, never outside it on a write path, and never while `wal_gens` is held |
 | `DbInner::txn_locks` (Mutex + per-entry Condvars) | point locks held by pessimistic transactions (3.3) | one acquire, one release, or one mass wake. A **leaf** on the acquisition path: `acquire` parks holding nothing else, and a parked waiter holds the table mutex only between wake-ups. The one nesting is `commit_mu` → `txn_locks` (`Txn::prepare`'s lock-to-reservation conversion, and `commit`'s early returns, which call `release` under the guard); **never** the reverse |
 | `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: flush workers take it holding nothing, and the unlinking itself happens after it is dropped |
-| `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for the capacity reservation |
+| `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for a range commit's (blocking) capacity reservation; a grouped point commit's reservation is the non-blocking `try_reserve`, taken by the leader under `commit_mu` |
 | `ManagedState::discard_mu` (Mutex, `managed.rs`) | the discard floor's check-then-persist | the whole of `DB::set_discard_seq`: the monotonicity checks, the WAL sync that makes the last commit durable (`sync_admitted`), the live-reader check that turns readers away, the `catalog_txn_built` that makes the floor durable, and the store that exposes it. Taken holding nothing; **before** each family's and the unified store's `rot` → `state` (read) → the WAL stripe mutexes (the sync, one log at a time, all released before the next step), **before** `snapshots` (one critical section) and **before** `manifest_mu`, never after any of them. No commit, read or compaction path takes it — they read the floor as an atomic |
 | `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove, `alter_column_family` | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after. Also held by a checkpoint or backup from before its cut until the memtables it sealed are flushed (`DB::plan_snapshot`), so no family is created, dropped or cleared in between; it is then taken **before** `commit_mu`, and no commit path takes it |
 | `DbInner::enable_mu` | the capability word against concurrent `enable_capability` calls | one enable: staging → snapshot write → switch, taking `manifest_mu` under it. Also held by a checkpoint or backup, after `cf_lifecycle_mu` and before `commit_mu`, from before its cut until the cut's flushes are in (`DbInner::hold_capabilities`): those flushes read the live word. No commit, flush or compaction path takes it |
@@ -335,6 +336,11 @@ charges, and it cannot be lowered by moving the check: outside the lock it is a
 TOCTOU. Lowering it means shrinking the critical section — write intents or a
 second publication protocol — which is RV-M3's job, not 3.2's. This measurement
 is what turns RV-M3 from a deferred theoretical item into one with a price.
+
+Group commit (issue #62, § Group commit) since amortizes that serialization
+instead of shrinking it: the lock and everything inside it stay, but one
+acquisition and one WAL write serve a whole group of commits, and 8
+unbuffered single-op writers commit ~2× as fast as before it.
 
 **Latency (RV-M3, stated not hidden).** `commit_prepared` holds `commit_mu`
 across an fsync, inside a reserved-but-unpublished window, so `visible_seq`
@@ -594,6 +600,11 @@ Three rules, in the order they matter:
    the database behind one range writer, and could convoy against the pruner.
    The reservation is an RAII guard: unconsumed slots go back on every exit
    path, including a conflict, an apply failure and a panic.
+   Only a *range* commit waits for room. A point commit never does: it takes
+   `try_reserve`, which either succeeds at once or raises the overflow
+   watermark — so a group-commit leader takes it for each of its point commits
+   under `commit_mu`, after installing them, without waiting on anything
+   (§ Group commit).
 
 3. **A commit containing a range delete takes `commit_mu` even at
    ReadCommitted.** Point-only commits keep today's behavior exactly. This
@@ -1506,11 +1517,157 @@ crash loses nothing, since the page cache outlives the process. It is for data
 that can be rebuilt. `DB::table_sync_count` counts the tables that were synced;
 `tests/sst_sync.rs` pins who follows the option and who does not.
 
+## Group commit (`group_commit.rs`, `txn.rs` `run_commit_group`; issue #62)
+
+Every commit applies under `commit_mu` (3.2 phase rule 5), so before group
+commit eight threads doing single-op `DB::put` convoyed on that one lock, each
+paying a lock handoff and its own WAL `write` inside it, and aggregate
+throughput *fell* as threads were added. Group commit keeps the lock and the
+critical section's contents and amortizes them: commits queue in front of
+`commit_mu`, and one **leader** runs a whole queue of them inside one
+critical section, with one WAL write for the group. It is option 2 of the
+issue. Option 1 (WAL append and memtable insert outside the lock) is RV-M3's
+write-intent design and was not taken: it changes what a validator can see,
+where grouping changes nothing a validator sees.
+
+**Who goes through the queue.** Every allocating commit of point writes —
+`DB::put`/`delete`/`merge`, `Txn::commit` at every isolation level,
+pessimistic transactions included — in both layouts and every sync mode. Two
+kinds keep the single-commit path, which still takes `commit_mu` per commit:
+a commit holding a **range delete** (its span reservation blocks for room and
+must be taken before `commit_mu`; its overlap rules and the test-only commit
+park live there), and a **managed** commit (`commit_at`: its admission is an
+external order that grouping would add nothing to, and managed rule 6's one
+WAL stream is already its own path). Prepares, commit decisions, ingestion
+and attach are not commits of this kind and are untouched.
+
+**The queue** (`CommitQueue`). A committer that finds no leader takes the lead
+(`try_lead`) and runs its own commit **in place**, as a group of one — no
+move, no slot, nobody to wake: the uncontended path. One that finds a leader
+moves its transaction into a job, queues it, and waits on its own slot. A
+leader, once its own commit is done, takes the queue — oldest first, up to
+1 MiB of payload (`MAX_GROUP_BYTES`, always at least one commit: a group is
+published only when its last commit is installed, so grouping large commits
+would only delay each one's visibility) — runs it, hands each job back, and repeats while arrivals keep coming, for at most 32 groups
+or 200 µs; then it promotes the oldest waiter, so no thread commits other
+threads' work indefinitely and a `Full` leader, whose every group is an
+fsync, does not hold its own caller for dozens. A waiter polls its slot's
+flag briefly, then `yield_now`s for up to 200 µs, then parks on the slot's
+condvar (the flag is set under the slot mutex, so a parking waiter cannot
+miss its wake). The yield phase is what makes the queue work: a parked
+waiter costs the leader a wake syscall and returns late with its next
+commit, which keeps groups small — with a 64-spin-then-park policy more than
+half of all waiters parked and 8 writers ran at ~250k commits/s; yielding
+instead, ~370k. Yielding rather than spinning keeps a waiter from taking
+the core the leader needs on a machine with fewer idle cores than writers. A leader that panics marks its group's jobs abandoned (their owners get
+an error; the transactions were dropped by the unwind, which released their
+pins and locks) and passes leadership on, so the queue never wedges.
+
+**What the leader does, under one `commit_mu` acquisition** (`run_commit_group`):
+
+1. **Checks, per commit, in arrival order, in `commit_assigned`'s order**: the
+   reservation probe (`check_reservations`), write/read validation
+   (`validate_commit`), the span-index conflicts, then
+   `check_group_conflicts`. A commit that fails fails alone; the rest of the
+   group goes on.
+2. **One sequence block** for the accepted commits, each taking the next run
+   of it in arrival order.
+3. **Apply**: one frame per commit, encoded back to back into one buffer and
+   written with one `write` (`Wal::append_frames`) — under one writer slot in
+   the unified layout (`UnifiedStore::apply_group`), under one
+   `active_writers` count per family in the per-family layout
+   (`ColumnFamily::apply_commit_group`, one write per family). Records reach
+   the memtable only after the write succeeded.
+   Per-family write pacing (soft compaction debt) sleeps once per commit of
+   the group, as it slept once per commit before; the size-triggered
+   rotation check runs once per group, so a memtable may pass its size by up
+   to one group (at most 1 MiB of payload, `MAX_GROUP_BYTES`, beyond the
+   first commit).
+4. **Publish** the whole block, also on a failed apply.
+5. **Span markers** for each installed commit, still under `commit_mu`.
+
+The owner then sets its read-your-own-writes floor (thread-local, so it must
+be the owner), runs its commit hooks and releases its pins and locks — after
+`commit_mu`, as the single-commit path does.
+
+**Why it is safe, invariant by invariant.**
+
+- **Phase rule 5 (reservation check under `commit_mu`).** Each commit is
+  probed inside the same critical section that applies it; no `prepare` can
+  register between a probe and its apply, because `prepare` needs `commit_mu`.
+  The check is not moved, only batched.
+- **Conflict validation.** The leader validates the whole group before
+  installing any of it, so `peek_seq` cannot see an earlier member's write.
+  `check_group_conflicts` closes exactly that hole: every write the group has
+  accepted so far takes a sequence above everything visible, hence above any
+  member's read sequence, so a later validating member that writes one of
+  those keys (or, at `Serializable`, read one) is refused — the verdict
+  `peek_seq` would have given had the two commits run one after the other.
+  Span conflicts need nothing extra: no range delete is ever in a group, and a
+  point marker is never the newer side of a point writer's span check.
+  (`a_group_refuses_conflicts_with_its_own_earlier_members_alone`,
+  `snapshot_increments_never_lose_an_update`; both fail with the check
+  removed.)
+- **Invariant 3 (one frame per committed batch).** Each commit is its own
+  frame with its own header and CRC; the group buffer is a run of whole frames
+  and replay cannot tell it from frames appended one by one. A torn group
+  write drops a suffix of whole commits.
+- **Invariant 5 (gap-free visibility).** The block is published after the
+  whole group is installed, under `commit_mu`, by `publish_range`, which only
+  ever advances the gap-free cursor; refused commits reserved nothing. After N
+  single-record commits `visible_seq` has moved by exactly N
+  (`concurrent_commits_are_installed_published_and_durable`).
+- **Invariant 9 (rotation).** A group holds one writer slot / `active_writers`
+  count from before its write to after its last memtable insert, so all of it
+  lands in one generation and its memtable; rotation drains it like any
+  writer. Size-triggered rotation runs after the slot is released, still under
+  `commit_mu`, exactly as a single commit's does.
+- **Replay floor.** Unaffected: the floor moves only in a flush's catalog
+  edit, and a group's frames and records share one generation (above).
+- **Checkpoint cut (invariant 11).** The cut seals every memtable inside one
+  `commit_mu` critical section, and a group is applied inside one: the cut
+  sees all of a group or none of it, so the copy is still a prefix of commit
+  order.
+- **Per-family layout.** A multi-family commit is refused before it is queued,
+  as before. Families of one group are applied independently; a family whose
+  write fails fails only its own commits.
+- **Crash contract.** Group frames always go to **stripe 0**, one stream in
+  commit order (leaders are serialized by `commit_mu`, so the stripe buys no
+  concurrency). Under a WAL buffer a process crash therefore loses a suffix of
+  the grouped commits — per-thread stripes with their own buffers could lose
+  a thread's earlier commit and keep a later one another leader wrote
+  elsewhere. Without a buffer a commit is acknowledged only after the group
+  write returned, so a process crash loses no acknowledged commit. The crash
+  tests kill a child with `SIGKILL` mid-stream and check both
+  (`a_killed_process_recovers_a_prefix_per_writer_*`).
+- **A failed group write poisons** (`Wal::append_frames`): it may have landed
+  some of the group's frames whole, which would replay although their commits
+  were refused, and any later frame would sit behind a torn one. A single
+  commit's unbuffered append does not poison, as before.
+
+**Measured** (`tests/commit_scaling_bench.rs`; table in AGENTS.md § Known
+cost). Unbuffered, 8 single-op writers went from ~190k to ~375k commits/s
+(1.9-2.0×) and now beat one writer; with a 256 KiB WAL buffer, from ~345k to
+~555k (1.6×). What it cost: two writers never form a group (one is always
+the leader), so buffered they lose 24-30 % to the old lock handoff; a single
+writer pays 3-18 % buffered and 4-5 % unbuffered. With the buffer on, the
+leader's serial work (validation, encoding, memtable insert) is the limit
+and 8 writers stay below one; a parallel install phase — the leader writes
+the group's frames, each owner inserts its own records, the leader publishes
+when all are in, still under `commit_mu` — is the next step if that matters.
+
+Two tuning results are recorded so they are not re-tried blind: handing the
+lead to a lone waiter instead of serving it cost 25-45 % at two writers
+(each hand-off pays the next leader's notice latency), and a leader that
+keeps leading for up to 8-32 groups beat one that hands off after 1 or 2 by
+10-30 % at 4 and 8 writers.
+
 ## WAL concurrency
 
-Non-Full modes: each committing thread encodes its frame locally and appends
-it to its sticky stripe under that stripe's file mutex — no cross-thread
-coordination. Full mode: single stripe + group commit (leader drains
+Non-Full modes: a group-commit leader encodes its group's frames and appends
+them to stripe 0 in one write (§ Group commit); every other append (a range
+commit, a prepare, a decision) is encoded by its thread and goes to that
+thread's sticky stripe under the stripe's file mutex. Full mode: single stripe + group commit (leader drains
 `qstate.queue`, one write + one `sync_data`, wakes followers over bounded
 channels). `Wal::close` is idempotent and `&self` (callable through `Arc`).
 

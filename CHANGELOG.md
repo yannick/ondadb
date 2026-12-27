@@ -168,6 +168,45 @@ dictionaries, § Value-file groups; rationale in
   slice of a cached value (or tripping an assertion on a cached group). A
   cached value of the wrong length is `Corruption`, not a `debug_assert`.
 
+### Changed
+
+- **Concurrent commits are grouped: one `commit_mu` critical section and one
+  WAL write for many commits (#62).** Every commit has applied under
+  `commit_mu` since 3.2 (phase rule 5), WAL `write` included, so concurrent
+  single-op `DB::put`s convoyed on it and aggregate throughput *fell* as
+  writers were added (marekvs measured 139k ops/s at 1 thread, 54-65k at 8,
+  under `SyncMode::Interval`). Now a committer that finds the lock free runs
+  its commit in place; one that finds a leader queues it, and the leader runs
+  every queued commit inside one critical section: the same checks in the
+  same order per commit (reservation probe, validation, span conflicts), one
+  sequence block, one frame per commit with all frames in one write, one
+  publish. A commit that fails its checks fails alone. A validating commit
+  is also checked against the writes of the commits ahead of it in its group,
+  which are not installed yet when it is validated
+  (`Txn::check_group_conflicts`). Every allocating commit of point writes
+  takes this path, in both layouts and every sync mode (under `Full` a group
+  shares one fsync); range-delete and managed (`commit_at`) commits keep the
+  single-commit path. Grouped frames always go to the WAL's first stripe, one
+  stream in commit order, so a process crash under a WAL buffer loses a
+  suffix of the grouped commits rather than an arbitrary subset; a failed
+  group write poisons the database. Nothing on disk changes. The invariant-by-
+  invariant argument is in `docs/concurrency-and-safety.md` § Group commit.
+  Measured with `tests/commit_scaling_bench.rs` (ignored; N threads × single-op
+  `DB::put`, 100 B values, `SyncMode::Interval`), medians of 5 interleaved runs
+  against 0.23.6 on a RAM disk (table in AGENTS.md § Known cost): 8 writers
+  went from ~190k to ~375k commits/s unbuffered (1.9-2.0×, and now above one
+  writer's ~305k) and from ~345k to ~555k with a 256 KiB WAL buffer (1.6×).
+  Measured costs: two writers cannot form groups and lose 24-30 % with the
+  buffer on; one writer pays 3-18 % buffered, 4-5 % unbuffered. Tests:
+  `tests/group_commit.rs` (concurrency across layouts, sync modes and buffer
+  settings; a reserved key failing only its own commits; `Snapshot`
+  increments losing no update; four `SIGKILL` crash tests checking a per-writer
+  prefix and, unbuffered, every acknowledged commit),
+  `txn::tests::a_group_refuses_conflicts_with_its_own_earlier_members_alone`,
+  `group_commit::tests`. `tests/surrealkv_suite.rs`'s
+  `zero_length_wal_replays_as_empty` now pins the single stream: emptying the
+  other stripes loses nothing, emptying the first loses its commits.
+
 ## 0.23.7 — 2026-12-27
 
 ### Fixed

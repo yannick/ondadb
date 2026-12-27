@@ -76,6 +76,7 @@ pub mod entity;
 pub mod error;
 pub(crate) mod excise;
 pub mod format;
+pub(crate) mod group_commit;
 pub mod ingest;
 pub mod ioctrl;
 pub mod iterator;

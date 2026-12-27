@@ -338,6 +338,12 @@ pub struct DbInner {
     /// conversion and on `commit`'s early-return paths; never the reverse.
     pub(crate) txn_locks: crate::txn_lock::LockTable,
     pub(crate) commit_mu: Mutex<()>,
+    /// The leader/follower queue in front of `commit_mu` (issue #62): an
+    /// allocating commit without a range delete enqueues here, and one leader
+    /// runs every queued commit inside a single `commit_mu` critical section
+    /// (`txn.rs`, `run_commit_group`). Its mutex is a leaf: nothing is
+    /// acquired under it, and it is never taken with `commit_mu` held.
+    pub(crate) commit_queue: crate::group_commit::CommitQueue<crate::txn::GroupJob>,
     /// Committed-span index (1.2), or `None` when the build never needs one.
     ///
     /// Its lock sits immediately **after** `commit_mu` and **before**
@@ -2942,6 +2948,7 @@ fn build_db_inner(
         txn_ids: AtomicU64::new(1),
         txn_locks: crate::txn_lock::LockTable::new(),
         commit_mu: Mutex::new(()),
+        commit_queue: Default::default(),
         span_index: span_index.clone(),
         prepared: Mutex::new(crate::prepared::PreparedRegistry::new(
             opts.max_prepared_bytes,

@@ -1101,30 +1101,60 @@ fn frame_payload_len(schema: Option<u64>, recs: &[EnvelopeRecord<'_>]) -> usize 
 /// write side and reverted: on macOS/APFS positional writes to one file
 /// serialize in the kernel anyway and lose the O_APPEND fast path.)
 fn encode_frame(schema: Option<u64>, recs: &[EnvelopeRecord<'_>]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_SIZE + frame_payload_len(schema, recs));
+    encode_frame_into(&mut buf, schema, recs);
+    buf
+}
+
+/// [`encode_frame`], appending the frame to `dst` — the group-commit leader
+/// encodes every commit of a group back to back into one buffer, so the group
+/// costs one `write`. Each frame keeps its own header and CRC: the buffer is a
+/// run of whole, independent frames, and replay cannot tell it from the same
+/// frames written one call at a time (invariant 3).
+fn encode_frame_into(dst: &mut Vec<u8>, schema: Option<u64>, recs: &[EnvelopeRecord<'_>]) {
     let body = frame_payload_len(schema, recs);
-    let mut buf = Vec::with_capacity(HEADER_SIZE + body);
-    buf.extend_from_slice(&[0u8; HEADER_SIZE]);
+    let at = dst.len();
+    dst.reserve(HEADER_SIZE + body);
+    dst.extend_from_slice(&[0u8; HEADER_SIZE]);
     match schema {
         None => {
             for r in recs {
-                encode_record_body(&mut buf, legacy_point(r));
+                encode_record_body(dst, legacy_point(r));
             }
         }
         Some(schema) => {
-            buf.push(ENVELOPE_TAG);
-            append_uvarint(&mut buf, schema);
-            append_uvarint(&mut buf, recs.len() as u64);
+            dst.push(ENVELOPE_TAG);
+            append_uvarint(dst, schema);
+            append_uvarint(dst, recs.len() as u64);
             for r in recs {
-                encode_envelope_record(&mut buf, *r);
+                encode_envelope_record(dst, *r);
             }
         }
     }
-    debug_assert_eq!(buf.len(), HEADER_SIZE + body, "frame size precompute");
-    let payload_len = (buf.len() - HEADER_SIZE) as u32;
-    let crc = checksum(&buf[HEADER_SIZE..]);
-    put_u32(&mut buf[0..], payload_len);
-    put_u32(&mut buf[4..], crc);
-    buf
+    debug_assert_eq!(dst.len() - at, HEADER_SIZE + body, "frame size precompute");
+    let payload_len = (dst.len() - at - HEADER_SIZE) as u32;
+    let crc = checksum(&dst[at + HEADER_SIZE..]);
+    put_u32(&mut dst[at..], payload_len);
+    put_u32(&mut dst[at + 4..], crc);
+}
+
+/// Append one committed point batch to `dst` as ONE frame, in the form the
+/// single-commit paths choose for it: the legacy record stream when every
+/// record is a point kind, else an envelope under `envelope_schema`
+/// ([`ENVELOPE_SCHEMA_PER_CF`] or [`ENVELOPE_SCHEMA_UNIFIED`]). The choice is
+/// per batch, exactly as `apply_commit_with_ranges` and `apply_with_ranges`
+/// make it, so a grouped commit writes the bytes it would have written alone.
+pub(crate) fn encode_point_batch_into(
+    dst: &mut Vec<u8>,
+    envelope_schema: u64,
+    recs: &[RecordRef<'_>],
+) {
+    let schema = if recs.iter().all(|r| crate::format::is_point_kind(r.kind)) {
+        None
+    } else {
+        Some(envelope_schema)
+    };
+    encode_frame_into(dst, schema, &point_envelope(recs));
 }
 
 struct QueueState {
@@ -1580,46 +1610,51 @@ impl Wal {
         )
     }
 
+    /// Durably write a run of whole frames — one per commit of a group the
+    /// commit leader assembled (`Txn`'s group commit) — in one `write`, or one
+    /// buffer append, under `SyncMode::Full` one write and one fsync.
+    ///
+    /// The frames are independent (each its own header and CRC), so replay
+    /// after a crash that tears the write sees a prefix of whole commits and
+    /// then a torn one, exactly as for frames appended one by one.
+    ///
+    /// Unlike a single frame's append, a failure **poisons** the database:
+    /// the write may have landed some of the group's frames whole before it
+    /// failed, and those would replay after a restart although their commits
+    /// were refused, and any later append would sit behind a torn frame that
+    /// ends the stripe's replay. Fail-stop is the only state that stays
+    /// honest.
+    pub(crate) fn append_frames(&self, frames: Vec<u8>) -> Result<()> {
+        let res = if self.shared.sync == SyncMode::Full {
+            // `flush_group` poisons an fsync failure itself; a write failure
+            // is poisoned below like any other.
+            self.submit_frame(frames)
+        } else {
+            // Always stripe 0: every group is written by a leader holding
+            // `commit_mu`, so groups never contend for a stripe, and one
+            // stream keeps them in commit order. Under a write buffer that
+            // is what makes a process crash lose a *suffix* of the grouped
+            // commits — per-thread stripes, each with its own buffer, could
+            // lose one thread's earlier commit and keep its later one, which
+            // a different leader wrote to another stripe.
+            self.write_to_stripe(0, &frames)
+        };
+        if let Err(error) = &res {
+            self.shared
+                .poison(format!("wal group append failed: {error}"));
+        }
+        res
+    }
+
     /// Durably write one already-framed batch.
     fn submit_frame(&self, buf: Vec<u8>) -> Result<()> {
-        // Group commit exists to amortize the fsync under `SyncMode::Full`.
-        // Without a per-commit fsync there is nothing to batch: write directly
-        // to this thread's stripe file, so concurrent committers don't convoy
-        // on a single file mutex.
+        // The WAL-level queue below exists to amortize the fsync under
+        // `SyncMode::Full`. Without a per-commit fsync there is nothing to
+        // batch here: write directly to this thread's stripe file. (Commits
+        // are grouped one level up, by the commit leader, before they reach
+        // the WAL — see `Wal::append_frames`.)
         if self.shared.sync != SyncMode::Full {
-            let stripe = my_stripe(self.shared.files.len());
-            let mut guard = self.shared.files[stripe].lock();
-            let st = match guard.as_mut() {
-                Some(st) => st,
-                None => return Err(OndaError::InvalidDb("wal closed".into())),
-            };
-            let cap = self.shared.buf_cap;
-            if cap == 0 {
-                st.file.write_all(&buf)?;
-                self.shared.writes.fetch_add(1, Ordering::Relaxed);
-            } else {
-                // Whole frames only: flush what is there before a frame that
-                // would overflow it, so the buffer never holds a frame head.
-                if !st.buf.is_empty() && st.buf.len() + buf.len() > cap {
-                    self.shared.flush_stripe(st)?;
-                }
-                if buf.len() >= cap {
-                    // Too big to coalesce: the copy would buy nothing.
-                    st.file.write_all(&buf)?;
-                    self.shared.writes.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    st.buf.extend_from_slice(&buf);
-                    self.shared.buffered.store(true, Ordering::Relaxed);
-                }
-            }
-            if self.shared.sync == SyncMode::Interval {
-                self.shared.dirty.store(true, Ordering::Relaxed);
-            }
-            drop(guard);
-            self.shared
-                .size
-                .fetch_add(buf.len() as i64, Ordering::Relaxed);
-            return Ok(());
+            return self.write_to_stripe(my_stripe(self.shared.files.len()), &buf);
         }
 
         let (tx, rx) = bounded::<i32>(1);
@@ -1659,6 +1694,43 @@ impl Wal {
         }
         let code = rx.recv().unwrap_or(-4);
         code_to_result(code)
+    }
+
+    /// Append whole frames to stripe `stripe` (non-`Full` modes): one
+    /// `write`, or a copy into the stripe's buffer.
+    fn write_to_stripe(&self, stripe: usize, buf: &[u8]) -> Result<()> {
+        let mut guard = self.shared.files[stripe].lock();
+        let st = match guard.as_mut() {
+            Some(st) => st,
+            None => return Err(OndaError::InvalidDb("wal closed".into())),
+        };
+        let cap = self.shared.buf_cap;
+        if cap == 0 {
+            st.file.write_all(buf)?;
+            self.shared.writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Whole frames only: flush what is there before frames that
+            // would overflow it, so the buffer never holds a frame head.
+            if !st.buf.is_empty() && st.buf.len() + buf.len() > cap {
+                self.shared.flush_stripe(st)?;
+            }
+            if buf.len() >= cap {
+                // Too big to coalesce: the copy would buy nothing.
+                st.file.write_all(buf)?;
+                self.shared.writes.fetch_add(1, Ordering::Relaxed);
+            } else {
+                st.buf.extend_from_slice(buf);
+                self.shared.buffered.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.shared.sync == SyncMode::Interval {
+            self.shared.dirty.store(true, Ordering::Relaxed);
+        }
+        drop(guard);
+        self.shared
+            .size
+            .fetch_add(buf.len() as i64, Ordering::Relaxed);
+        Ok(())
     }
 
     fn flush_group(&self, batch: &[WalReq]) -> i32 {

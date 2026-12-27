@@ -293,6 +293,7 @@ vintage produces it; an assigned kind this binary does not implement is
 | Delete-only excise (1.2) | `excise.rs` | Retires a whole table by catalog edit without reading it |
 | Prepared transactions (3.2) | `prepared.rs`, `txn.rs`, `db.rs` | Unified layout only. A prepare may hold range deletes (`CAP_PREPARED_RANGE_DELETES`): spans are reserved in `prepared.rs` (`CfSpans`), probed through `Txn::reservation_hit`, installed by `unified.rs` (`insert_at`) at first sequence + ordinal |
 | Pessimistic locking (3.3) | `txn_lock.rs`, `txn.rs`, `db.rs` | Opt-in per transaction (`DB::begin_pessimistic`); point locks only, wait-die, and a snapshot refresh on grant that costs `Snapshot` its read-skew guarantee |
+| Group commit (issue #62) | `group_commit.rs` (`CommitQueue`, `LeadToken`), `txn.rs` (`commit_grouped`, `run_commit_group`, `check_group_conflicts`), `unified.rs` (`apply_group`), `column_family.rs` (`apply_commit_group`), `wal.rs` (`append_frames`) | Every allocating commit of point writes; range-delete and managed commits keep the single-commit path. One leader runs a queue of commits in one `commit_mu` critical section with one WAL write (stripe 0); see the Known-cost paragraph below and `docs/concurrency-and-safety.md` § Group commit. Tests: `tests/group_commit.rs` (including `SIGKILL` crash tests), `txn::tests::a_group_refuses_conflicts_with_its_own_earlier_members_alone`; bench: `tests/commit_scaling_bench.rs` |
 | Managed sequence mode | `managed.rs`, `txn.rs` (`commit_at`, `commit_assigned`), `snapshot.rs` (`snapshot_at`), `manifest_edit.rs` (`SetManagedState`) | The caller assigns every commit sequence; see the section below. Tests: `tests/managed_mode.rs`, `tests/epoch1_managed_corpus.rs` |
 | Prefix-delta blocks (2.1) | `sst/mod.rs` (`encode_entry_delta`) | |
 | Value-file dictionaries and groups (0.24, row V2) | `value_file.rs` (header, dictionary frame, codec 7, group header, `VlogDictionary` trainer), `sst/writer.rs` (`write_separated`, `adopt_dictionary`, `add_to_group`, the header rewrite in `finish`), `sst/reader.rs` (`read_grouped_into`, `vlog_dictionary`), `sst/mod.rs` (`check_vlog_header`, `decode_entry_in` and the other `*_in` decoders), `column_family.rs` (`value_file_opts`) | Shared with `waves08::blob`, never behind the `waves08` feature. The `.vlog` is sealed (group closed, header rewritten, fsynced) before the klog footer exists. One trainer per flush or compaction job; every table carries its own dictionary copy. Values are copied by compaction, never their pointers. An entry decoder of a table whose footer has bit 14 must be the `*_in(.., grouped = true)` form: the plain ones refuse `0x08`. Tests: `tests/vlog_extras.rs` (every error-table row), `tests/epoch1_vlog_corpus.rs` over `tests/fixtures/epoch1-vlog/` (wavesdb vendors it) |
@@ -382,12 +383,45 @@ Tests: `tests/composition.rs` (`pinned_generation_replay_*`,
 `a_commit_decision_below_the_floor_installs_nothing`,
 `a_checkpoint_appends_at_its_floor`).
 
-**Known cost, measured:** rule 5 is free for a single writer but costs **~3×
+**Known cost, measured:** rule 5 is free for a single writer but cost **~3×
 write throughput at 8 concurrent writers** (`bench-results/3.2/2026-08-30/`),
 because `commit_mu` is held across the whole apply and the three low isolation
 levels never took it before. Do not "fix" this by moving the reservation check
 outside the lock — that is the TOCTOU the rule exists to close. Shrinking the
 critical section is RV-M3's job.
+
+**Group commit (issue #62) amortizes the lock instead of shrinking it.** An
+allocating point commit runs in place when nobody leads, and otherwise queues
+for a leader that runs a whole group of commits inside one `commit_mu`
+critical section — every check of every commit still under the lock, in the
+same order — with one WAL write for the group (`group_commit.rs`,
+`Txn::commit_grouped`, `run_commit_group`; `docs/concurrency-and-safety.md` §
+Group commit). Three rules bind later changes: a new commit-time check goes
+into `run_commit_group` as well as `commit_assigned`, in the same position; a
+validating check that reads the store must also look at the writes of the
+commits ahead of it in the group (`Txn::check_group_conflicts` does this for
+`peek_seq`), because none of the group is installed while it is validated;
+and grouped frames go to stripe 0 only (one stream in commit order). Single-op
+`DB::put`, 100 B values, `SyncMode::Interval`, medians of 5 runs interleaved
+with 0.23.6 (`tests/commit_scaling_bench.rs`, release, `unsafe-fastpath`, on a
+RAM disk because sibling sessions saturated the SSD; ops/s, before → after):
+
+| layout, WAL buffer | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| per-CF, off | 326k → 312k | 226k → 273k | 200k → 312k | 198k → **381k** (1.92×) |
+| unified, off | 316k → 300k | 223k → 274k | 189k → 309k | 184k → **371k** (2.02×) |
+| per-CF, 256 KiB | 1468k → 1197k | 1077k → 756k | 532k → 652k | 347k → **548k** (1.58×) |
+| unified, 256 KiB | 1242k → 1206k | 961k → 728k | 468k → 672k | 339k → **565k** (1.67×) |
+
+Unbuffered, 8 writers now commit ~2× as fast and faster than one writer. Two
+costs remain, both measured: two writers cannot form groups (one always
+waits, so the leader runs the other's commit with cold caches), so with the
+buffer on they lose 24-30 %; and a single writer pays 3-18 % on the
+buffered path (per-CF worst; 4-5 % unbuffered), which is pure CPU: ~50-150 ns
+of queue and bookkeeping per commit on a path that takes ~0.8 µs. With the buffer on the leader's serial work — validation, encoding,
+memtable insert — is the limit, so throughput still falls from 1 to 8
+writers; lifting that needs the inserts out of the serial section (RV-M3, or
+a parallel install phase inside the group), not more grouping.
 
 **Managed sequence mode is implemented** (`Options::managed_mode`,
 `CAP_MANAGED_MODE`, `managed.rs`) and is no longer a non-goal: the caller

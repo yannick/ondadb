@@ -322,9 +322,8 @@ fn crash_writer_helper() {
         return; // normal test runs skip this
     };
     let (db, cf) = open(std::path::Path::new(&dir));
-    // Write from 4 threads so all 4 WAL stripes carry data (stripe choice is
-    // per-thread) — the corruption tests damage one stripe and assert the
-    // others survive.
+    // Write from 4 threads, so commits are grouped (group commit puts every
+    // grouped commit in the first stripe; see `zero_length_wal_replays_as_empty`).
     std::thread::scope(|s| {
         for t in 0..4u32 {
             let (db, cf) = (&db, &cf);
@@ -431,26 +430,40 @@ fn wal_middle_corruption_reopens_cleanly() {
 
 /// A zero-length WAL file (created but never written) must replay as empty
 /// (surrealkv `test_zero_length_segment_file`).
+///
+/// Group commit writes every grouped commit to a segment's first stripe, one
+/// stream in commit order (`docs/concurrency-and-safety.md` § Group commit),
+/// so the other stripes hold only their header: emptying them loses nothing,
+/// and emptying the first loses every commit in it — the database still
+/// opens and takes writes either way.
 #[test]
 fn zero_length_wal_replays_as_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    run_crash_writer(dir.path());
-
-    let wal = wal_files(dir.path()).remove(0);
-    std::fs::write(&wal, b"").unwrap(); // truncate to zero
-
-    let (db, cf) = open(dir.path());
-    // Keys from the truncated file are gone; the rest must still resolve.
-    let mut survivors = 0;
-    for i in 0..500u32 {
-        if db.get(&cf, format!("k{i:04}").as_bytes()).is_ok() {
-            survivors += 1;
+    let survivors = |db: &DB, cf: &Arc<ColumnFamily>| {
+        (0..500u32)
+            .filter(|i| db.get(cf, format!("k{i:04}").as_bytes()).is_ok())
+            .count()
+    };
+    for empty_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        run_crash_writer(dir.path());
+        let wals = wal_files(dir.path());
+        let (first, rest) = wals.split_first().unwrap();
+        assert!(!rest.is_empty(), "a non-Full WAL is striped");
+        let emptied: Vec<&std::path::PathBuf> = if empty_first {
+            vec![first]
+        } else {
+            rest.iter().collect()
+        };
+        for wal in emptied {
+            std::fs::write(wal, b"").unwrap(); // truncate to zero
         }
+        let (db, cf) = open(dir.path());
+        let expected = if empty_first { 0 } else { 500 };
+        assert_eq!(survivors(&db, &cf), expected, "empty_first={empty_first}");
+        db.put(&cf, b"after", b"1", ZERO).unwrap();
+        assert_eq!(db.get(&cf, b"after").unwrap(), b"1");
+        db.close().unwrap();
     }
-    assert!(survivors > 0, "other WAL stripes must still replay");
-    db.put(&cf, b"after", b"1", ZERO).unwrap();
-    assert_eq!(db.get(&cf, b"after").unwrap(), b"1");
-    db.close().unwrap();
 }
 
 // --------------------------------------------------- stress: transaction_tests.rs

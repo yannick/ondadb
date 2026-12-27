@@ -107,6 +107,28 @@ is a protocol change, not a refactor.
 **Effort:** 4–6 weeks. Do A1 first and re-measure; A1 may make A3 unnecessary
 for every workload anyone actually runs.
 
+### A5. Group commit — *implemented (issue #62)*
+
+Keep `commit_mu`, keep everything inside it, and run many commits per
+acquisition: committers queue in front of the lock, one leader runs the
+queue's commits inside one critical section — the same checks in the same
+order, then one sequence block, one WAL write for the group, one publish —
+and the followers wait for their commit to come back finished
+(`group_commit.rs`, `txn.rs` `run_commit_group`). No validation rule moves,
+so no proof beyond "each commit is checked under `commit_mu` before its
+apply" is needed, plus one new rule: a validating commit is checked against
+the writes of the commits earlier in its own group, which `peek_seq` cannot
+see yet (`Txn::check_group_conflicts`). The argument, invariant by invariant,
+is in `docs/concurrency-and-safety.md` § Group commit.
+
+It recovers the regression for live-2PC databases too, which A1 cannot, and
+it amortizes the per-commit WAL `write` that the pre-3.2 path paid
+concurrently. It does not help a workload whose commits genuinely conflict
+(their validation is still serial) — that is still A3's. Range-delete and
+managed commits keep the single-commit path. Measured in
+`tests/commit_scaling_bench.rs`; numbers in the CHANGELOG entry and AGENTS.md
+§ Known cost.
+
 ### A4. Shard `commit_mu` — *considered and not recommended*
 
 Per-CF sharding is trivial and buys nothing for the measured case, which is a
