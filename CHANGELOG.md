@@ -168,6 +168,8 @@ dictionaries, § Value-file groups; rationale in
   slice of a cached value (or tripping an assertion on a cached group). A
   cached value of the wrong length is `Corruption`, not a `debug_assert`.
 
+Group commit for contended writers (#62), engine-internal (no format change):
+
 ### Changed
 
 - **Contended commits are grouped: one `commit_mu` critical section and one
@@ -193,9 +195,20 @@ dictionaries, § Value-file groups; rationale in
     the commits rather than an arbitrary subset. The other stripe files are
     still created and replayed, for directories written before; nothing on
     disk changes format.
-  - A failed group write poisons the database; so does a group whose
-    install unwinds, which is then not published (its frames replay whole
-    at the next open).
+  - **Any failed or partial WAL frame write now poisons the database** —
+    a single commit's, a group's, a prepare's or a decision's, in every
+    sync mode (before, only a buffered flush or an fsync did): with every
+    append in one stream, a commit acknowledged behind a torn frame would be
+    lost at the next open. A group whose install unwinds poisons too, and is
+    not published (its frames replay whole at the next open).
+  - **Every write path re-checks poison after taking `commit_mu`** — the
+    single-commit path, `Txn::prepare`, `commit_prepared`, `abort_prepared`,
+    an empty managed commit — not only before: a writer that waited on the
+    lock while the commit ahead of it failed would otherwise append behind
+    its torn frame, or install above its unpublished block, and return `Ok`.
+    Tests: `txn::tests::every_write_path_rechecks_poison_under_commit_mu`,
+    `tests/group_commit.rs` `a_torn_wal_append_fail_stops_the_database`
+    (`DB::arm_wal_torn_write_for_tests`, debug builds).
   - Measured with `tests/commit_scaling_bench.rs` (ignored; N threads ×
     single-op `DB::put`, 100 B values, `SyncMode::Interval`), medians of 5
     runs interleaved with 0.23.7 on a RAM disk (table in AGENTS.md § Known

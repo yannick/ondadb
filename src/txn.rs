@@ -2313,6 +2313,13 @@ impl Txn {
                 // external order assigned it to this (empty) transaction.
                 let db = self.db.clone();
                 let guard = db.commit_mu.lock();
+                // Fail-stop again under the lock (see below): even an empty
+                // commit consumes its sequence.
+                if let Err(error) = db.poison.check() {
+                    drop(guard);
+                    self.release();
+                    return Err(error);
+                }
                 if let Err(error) = db.check_admission(seq, self.read_seq) {
                     drop(guard);
                     self.release();
@@ -2411,6 +2418,17 @@ impl Txn {
         // `docs/plans/phase-3-transactions/plan.md` for the latency contract
         // this makes worse, deliberately.
         let _guard = db.commit_mu.lock();
+        // Fail-stop, checked again now that the lock is held: the database
+        // can be poisoned while a commit waits here — a group ahead of it
+        // tore its WAL append, or unwound mid-install leaving its block
+        // unpublished — and a commit that went on would append behind the
+        // torn frame (lost at replay) or install above the gap, and return
+        // `Ok`. Every write path re-checks after taking `commit_mu`.
+        if let Err(error) = db.poison.check() {
+            drop(_guard);
+            self.release();
+            return Err(error);
+        }
         // Managed admission (`commit_mu` is the admission lock): checked
         // first, so a sequence that is not next in line is refused before any
         // conflict check can read as a verdict on the transaction.
@@ -2838,6 +2856,8 @@ impl Txn {
         let bytes = crate::db::prepared_bytes(self.buf.len(), prepared.order.len());
 
         let _guard = self.db.commit_mu.lock();
+        // Fail-stop, checked again under the lock (see `commit_assigned`).
+        self.db.poison.check()?;
         // A drop or clear marks its family retiring under this lock, in the
         // critical section that found no prepare naming it; this is the other
         // half. From here to the registration the answer cannot change.
@@ -4059,6 +4079,110 @@ mod tests {
             assert!(db.get(&cf, b"elsewhere").is_err());
             drop(jobs);
             db.close().unwrap();
+        }
+    }
+
+    /// Run `op` on another thread while this one holds `commit_mu`, and poison
+    /// the database once `op` has had ample time to block on the lock — the
+    /// state a commit is in when the group ahead of it tears its WAL append or
+    /// unwinds mid-install. Returns what `op` returned. (If `op` had not reached
+    /// the lock yet, its first poison check refuses it anyway: the test can
+    /// only pass spuriously, never fail spuriously.)
+    fn poisoned_while_waiting_for_commit_mu(
+        db: &DB,
+        op: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<()> {
+        let guard = db.inner.commit_mu.lock();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(op);
+            std::thread::sleep(Duration::from_millis(200));
+            db.inner
+                .poison
+                .set("simulated failure of the commit group ahead".into());
+            drop(guard);
+            handle.join().unwrap()
+        })
+    }
+
+    fn assert_poisoned(what: &str, result: Result<()>) {
+        assert!(
+            matches!(result, Err(OndaError::Poisoned(_))),
+            "{what}: a write that waited on commit_mu while the database was poisoned must \
+             be refused, got {result:?}"
+        );
+    }
+
+    /// Every write path re-checks the fail-stop flag after it takes `commit_mu`:
+    /// the database can be poisoned while a writer waits for the lock (a group
+    /// ahead of it tore its WAL append, or unwound mid-install with its block
+    /// unpublished), and a writer that went on would append behind the torn
+    /// frame, or install above the unpublished block, and return `Ok`.
+    #[test]
+    fn every_write_path_rechecks_poison_under_commit_mu() {
+        let open = |unified: bool, managed: bool, caps: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = Options::new(dir.path().to_str().unwrap());
+            opts.unified_memtable = unified;
+            opts.managed_mode = managed;
+            let db = DB::open(opts).unwrap();
+            if caps != 0 {
+                db.enable_format_capabilities(caps).unwrap();
+            }
+            let cf = db
+                .create_column_family("c", ColumnFamilyConfig::default())
+                .unwrap();
+            (dir, db, cf)
+        };
+        for unified in [false, true] {
+            let layout = if unified { "unified" } else { "per-cf" };
+
+            let (_dir, db, cf) = open(unified, false, 0);
+            let result = poisoned_while_waiting_for_commit_mu(&db, || {
+                db.put(&cf, b"k", b"v", Duration::ZERO)
+            });
+            assert_poisoned(&format!("{layout} put"), result);
+            assert!(db.get(&cf, b"k").is_err(), "{layout} put installed nothing");
+
+            let (_dir, db, cf) = open(unified, false, crate::format::CAP_RANGE_DELETES);
+            let result = poisoned_while_waiting_for_commit_mu(&db, || {
+                db.delete_range(&cf, b"a", b"z")
+            });
+            assert_poisoned(&format!("{layout} delete_range"), result);
+        }
+
+        // Prepared transactions (unified layout only).
+        let id = [9u8; 16];
+        let (_dir, db, cf) = open(true, false, crate::format::CAP_TXN_DECISIONS);
+        let mut t = db.begin();
+        t.put(&cf, b"p", b"v", Duration::ZERO).unwrap();
+        let result = poisoned_while_waiting_for_commit_mu(&db, move || t.prepare(&id).map(|_| ()));
+        assert_poisoned("prepare", result);
+
+        for commit in [true, false] {
+            let (_dir, db, cf) = open(true, false, crate::format::CAP_TXN_DECISIONS);
+            let mut t = db.begin();
+            t.put(&cf, b"p", b"v", Duration::ZERO).unwrap();
+            t.prepare(&id).unwrap();
+            let result = poisoned_while_waiting_for_commit_mu(&db, || {
+                if commit {
+                    db.commit_prepared(&id)
+                } else {
+                    db.abort_prepared(&id)
+                }
+            });
+            assert_poisoned(if commit { "commit_prepared" } else { "abort_prepared" }, result);
+        }
+
+        // Managed commits, with records and empty (which consumes its sequence).
+        for empty in [false, true] {
+            let (_dir, db, cf) = open(true, true, 0);
+            let mut t = db.begin_with_isolation(IsolationLevel::Snapshot);
+            if !empty {
+                t.put(&cf, b"m", b"v", Duration::ZERO).unwrap();
+            }
+            let result = poisoned_while_waiting_for_commit_mu(&db, move || t.commit_at(5));
+            assert_poisoned(if empty { "empty commit_at" } else { "commit_at" }, result);
+            assert_eq!(db.inner.visible_seq(), 0, "a refused managed commit consumes nothing");
         }
     }
 }

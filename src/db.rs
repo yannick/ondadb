@@ -4520,6 +4520,11 @@ impl DB {
         };
 
         let guard = db.commit_mu.lock();
+        // Fail-stop, checked again under the lock: the database can be
+        // poisoned while this waits (a commit group ahead tore its WAL append
+        // or unwound mid-install), and a decision appended behind a torn frame
+        // is lost at replay.
+        db.poison.check()?;
         // The registry lock is held across the decision fsync, deliberately. A
         // resolve-then-write order would leave a failed decision with the
         // reservation already gone — a same-process retry would then find the
@@ -4624,6 +4629,8 @@ impl DB {
             ));
         };
         let guard = db.commit_mu.lock();
+        // Fail-stop, checked again under the lock (see `commit_prepared`).
+        db.poison.check()?;
         let mut reg = db.prepared.lock();
         if reg.get(id).is_none() {
             let retry = reg.is_retiring(id);
@@ -4699,6 +4706,19 @@ impl DB {
     /// (`park == false`) or sleep forever (`park == true`), to test a failure
     /// and a crash in the middle of a group's install phase. One shot; debug
     /// builds only.
+    /// Make the next WAL frame write for `cf`'s commits land only `bytes`
+    /// bytes and then fail — a write a full disk cut short, leaving a torn
+    /// frame at the tail. One shot; debug builds only.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn arm_wal_torn_write_for_tests(&self, cf: &Arc<ColumnFamily>, bytes: usize) {
+        let wal = match &self.inner.unified {
+            Some(unified) => unified.wal_handle().0,
+            None => cf.current_wal(),
+        };
+        wal.expect("a writable database has a WAL").arm_torn_write(bytes);
+    }
+
     #[doc(hidden)]
     #[cfg(debug_assertions)]
     pub fn arm_group_install_fault_for_tests(&self, key: &[u8], park: bool) {
@@ -4808,6 +4828,7 @@ impl DB {
             .clone()
             .ok_or_else(|| OndaError::InvalidArgs("unified layout only".into()))?;
         let guard = db.commit_mu.lock();
+        db.poison.check()?;
         let reg = db.prepared.lock();
         let entry = reg.get(id).ok_or(OndaError::NotFound)?;
         let n = entry.writes.len() as u64;

@@ -402,8 +402,10 @@ into `run_commit_group` as well as `commit_assigned`, in the same position; a
 validating check that reads the store must also look at the writes of the
 commits ahead of it in the group (`Txn::check_group_conflicts` does this for
 `peek_seq`), because none of the group is installed while it is validated;
-every non-`Full` WAL append goes to stripe 0 (one stream in commit order);
-and a group whose install unwinds is not published and poisons the database.
+every non-`Full` WAL append goes to stripe 0 (one stream in commit order),
+so any failed frame write poisons the database and every write path
+re-checks poison after taking `commit_mu`; and a group whose install unwinds
+is not published and poisons the database.
 Single-op `DB::put`, 100 B values, `SyncMode::Interval`, medians of 5 runs
 interleaved with 0.23.7 (`tests/commit_scaling_bench.rs`, release,
 `unsafe-fastpath`, on a RAM disk because sibling sessions saturated the SSD;

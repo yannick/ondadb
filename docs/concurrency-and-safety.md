@@ -12,10 +12,21 @@ documented contract here and a strong measured justification.
 After a failed fsync the kernel may have dropped the dirty pages it could not
 persist, so retrying can silently lose already-acknowledged data. Any
 durability failure — WAL fsync (group commit, interval thread, manual
-`sync_wal`), a background flush, or a manifest persist — trips one DB-wide
-flag. From then on every `Txn::commit` / `apply_commit` fails with
-`OndaError::Poisoned` (reads keep working); `DB::poisoned()` reports the first
-failure's reason. The only recovery is reopening the database. Exception: a
+`sync_wal`), a failed or partial WAL frame write (any append: commit, group,
+prepare, decision — every append goes to one stream, so a torn frame would
+end replay before every later one), a group-commit install that unwinds, a
+background flush, or a manifest persist — trips one DB-wide flag. From then
+on every write fails with `OndaError::Poisoned` (reads keep working);
+`DB::poisoned()` reports the first failure's reason.
+
+**Every write path checks the flag again after it takes `commit_mu`** (the
+single-commit path, the group leader, `Txn::prepare`, `commit_prepared`,
+`abort_prepared`, an empty managed commit), not only before: the database
+can be poisoned while a writer waits for the lock — a group ahead of it tore
+its append, or unwound with its block unpublished — and a writer that went
+on would append behind the torn frame, or install above the unpublished
+block, and return `Ok` (`txn::tests::every_write_path_rechecks_poison_under_commit_mu`,
+`a_torn_wal_append_fail_stops_the_database`). The only recovery is reopening the database. Exception: a
 flush that fails because its CF was dropped/cleared mid-flight does not poison
 (the failure is expected — its directory is gone).
 
@@ -1664,10 +1675,12 @@ hand-back, insert and report, and that round trip costs far more than the
   prefix and, unbuffered, every acknowledged commit
   (`a_killed_process_recovers_a_prefix_per_writer_*`,
   `a_kill_mid_install_recovers_a_prefix_per_writer_*`).
-- **A failed group write poisons** (`Wal::append_frames`): it may have landed
-  some of the group's frames whole, which would replay although their commits
-  were refused, and any later frame would sit behind a torn one. A single
-  commit's unbuffered append does not poison, as before.
+- **A failed WAL write poisons** — a group's or any single append's
+  (`Shared::write_frames`): it may have landed some frames whole, which would
+  replay although their commits were refused, and every later frame would
+  sit behind a torn one. And every write path re-checks the flag after it
+  takes `commit_mu` (§ Fail-stop poisoning), so no commit that waited behind
+  the failure appends after it.
 
 **Measured** (`tests/commit_scaling_bench.rs`; table in AGENTS.md § Known
 cost; data in `bench-results/group-commit/2026-12-27/`). Against 0.23.7, no

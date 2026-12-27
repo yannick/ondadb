@@ -44,7 +44,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -1292,6 +1292,10 @@ struct Shared {
     /// DB-wide counter of successful physical `sync_data` calls; survives WAL
     /// rotation because the DB owns the `Arc`. `None` for standalone WALs.
     syncs: Mutex<Option<Arc<AtomicU64>>>,
+    /// Test-only fault: the next frame write lands only this many bytes and
+    /// then fails (`usize::MAX`: off). Debug builds only.
+    #[cfg(debug_assertions)]
+    torn_write: AtomicUsize,
 }
 
 impl Shared {
@@ -1309,6 +1313,30 @@ impl Shared {
             self.poison(format!("wal buffered write failed: {e}"));
             e.into()
         })
+    }
+
+    /// `file.write_all(buf)` for whole frames, **poisoning the database if
+    /// it fails**: a failed write may have landed part of a frame, and every
+    /// append goes to one stream, so every later frame — any commit, prepare
+    /// or decision, from any thread — would sit behind a torn one that ends
+    /// replay, and be lost at the next open although acknowledged. Through
+    /// the test-only torn-write fault (debug builds).
+    fn write_frames(&self, file: &mut File, buf: &[u8]) -> std::io::Result<()> {
+        let res = (|| {
+            #[cfg(debug_assertions)]
+            {
+                let torn = self.torn_write.swap(usize::MAX, Ordering::SeqCst);
+                if torn != usize::MAX {
+                    file.write_all(&buf[..torn.min(buf.len())])?;
+                    return Err(std::io::Error::other("injected torn WAL write"));
+                }
+            }
+            file.write_all(buf)
+        })();
+        if let Err(e) = &res {
+            self.poison(format!("wal write failed: {e}"));
+        }
+        res
     }
 
     fn count_sync(&self) {
@@ -1471,6 +1499,8 @@ impl Wal {
             }),
             poison: Mutex::new(None),
             syncs: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            torn_write: AtomicUsize::new(usize::MAX),
         });
         let (mut stop_tx, mut bg) = (None, None);
         if mode == SyncMode::Interval || buf_cap > 0 {
@@ -1624,26 +1654,17 @@ impl Wal {
     /// after a crash that tears the write sees a prefix of whole commits and
     /// then a torn one, exactly as for frames appended one by one.
     ///
-    /// Unlike a single frame's append, a failure **poisons** the database:
-    /// the write may have landed some of the group's frames whole before it
-    /// failed, and those would replay after a restart although their commits
-    /// were refused, and any later append would sit behind a torn frame that
-    /// ends the stripe's replay. Fail-stop is the only state that stays
-    /// honest.
+    /// A failed write **poisons** the database, as any failed frame write
+    /// does (`Shared::write_frames`): it may have landed some of the group's
+    /// frames whole, which would replay although their commits were refused,
+    /// and any later append would sit behind a torn frame that ends replay.
     pub(crate) fn append_frames(&self, frames: Vec<u8>) -> Result<()> {
-        let res = if self.shared.sync == SyncMode::Full {
-            // `flush_group` poisons an fsync failure itself; a write failure
-            // is poisoned below like any other.
+        if self.shared.sync == SyncMode::Full {
             self.submit_frame(frames)
         } else {
             // Stripe 0, like every append (see [`WAL_STRIPES`]).
             self.write_to_stripe(0, &frames)
-        };
-        if let Err(error) = &res {
-            self.shared
-                .poison(format!("wal group append failed: {error}"));
         }
-        res
     }
 
     /// Durably write one already-framed batch.
@@ -1707,7 +1728,7 @@ impl Wal {
         };
         let cap = self.shared.buf_cap;
         if cap == 0 {
-            st.file.write_all(buf)?;
+            self.shared.write_frames(&mut st.file, buf)?;
             self.shared.writes.fetch_add(1, Ordering::Relaxed);
         } else {
             // Whole frames only: flush what is there before frames that
@@ -1717,7 +1738,7 @@ impl Wal {
             }
             if buf.len() >= cap {
                 // Too big to coalesce: the copy would buy nothing.
-                st.file.write_all(buf)?;
+                self.shared.write_frames(&mut st.file, buf)?;
                 self.shared.writes.fetch_add(1, Ordering::Relaxed);
             } else {
                 st.buf.extend_from_slice(buf);
@@ -1743,7 +1764,7 @@ impl Wal {
             None => return -10, // closed
         };
         for req in batch {
-            if let Err(e) = f.write_all(&req.buf) {
+            if let Err(e) = self.shared.write_frames(f, &req.buf) {
                 return OndaError::from(e).code();
             }
         }
@@ -1796,6 +1817,13 @@ impl Wal {
     /// on an unbuffered WAL.
     pub fn flush_buffer(&self) -> Result<()> {
         flush_buffers(&self.shared)
+    }
+
+    /// Make the next frame write land only `bytes` bytes and then fail, as a
+    /// write cut short by a full disk would. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub(crate) fn arm_torn_write(&self, bytes: usize) {
+        self.shared.torn_write.store(bytes, Ordering::SeqCst);
     }
 
     /// Logical size in bytes: every frame appended, including frames still

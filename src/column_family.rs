@@ -1728,6 +1728,12 @@ impl ColumnFamily {
         Ok(())
     }
 
+    /// The WAL this family's commits append to now (per-family layout).
+    #[cfg(debug_assertions)]
+    pub(crate) fn current_wal(&self) -> Option<Arc<Wal>> {
+        self.state.read().wal.clone()
+    }
+
     /// Start writing a **group** of committed point batches to this family —
     /// the commits of one leader's group that write here, in sequence order.
     ///

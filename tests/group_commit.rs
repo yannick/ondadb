@@ -557,3 +557,42 @@ fn an_install_that_unwinds_poisons_and_publishes_nothing() {
         db.put(&cf, b"after", b"reopen", Duration::ZERO).unwrap();
     }
 }
+
+/// A WAL append cut short — a torn frame at the tail of the one stream every
+/// commit appends to — fail-stops the database: replay ends at a torn frame,
+/// so any commit acknowledged after it would be lost at the next open. Single
+/// commits (one writer, so the single-commit path) in both layouts, through
+/// both write paths (`None`: straight to stripe 0; `Full`: the fsync queue).
+/// Debug builds only (the fault hook).
+#[cfg(debug_assertions)]
+#[test]
+fn a_torn_wal_append_fail_stops_the_database() {
+    for (unified, layout) in layouts() {
+        for sync in [SyncMode::None, SyncMode::Full] {
+            let what = format!("{layout} {sync:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap().to_string();
+            {
+                let db = DB::open(options(&path, unified, 0, sync)).unwrap();
+                let cf = db.create_column_family("c", family_config(sync)).unwrap();
+                db.put(&cf, b"before", b"1", Duration::ZERO).unwrap();
+                db.arm_wal_torn_write_for_tests(&cf, 5);
+                assert!(
+                    db.put(&cf, b"torn", b"2", Duration::ZERO).is_err(),
+                    "{what}: the torn append fails its commit"
+                );
+                let after = db.put(&cf, b"after", b"3", Duration::ZERO);
+                assert!(
+                    matches!(after, Err(OndaError::Poisoned(_))),
+                    "{what}: a commit behind a torn frame must not be acknowledged, got {after:?}"
+                );
+                drop(cf);
+            }
+            let db = DB::open(options(&path, unified, 0, sync)).unwrap();
+            let cf = db.get_column_family("c").unwrap();
+            assert_eq!(db.get(&cf, b"before").unwrap(), b"1", "{what}");
+            assert!(db.get(&cf, b"torn").is_err(), "{what}: a torn frame does not replay");
+            db.put(&cf, b"reopened", b"4", Duration::ZERO).unwrap();
+        }
+    }
+}
