@@ -67,6 +67,25 @@ entries below cite).
   the generations naming them are unlinked; the prepare is refused with
   `Exists` (`tests/prepared_orphan_reuse.rs`, a child-process crash test;
   `prepared::tests::an_orphan_decision_holds_its_id_until_its_generation_goes`).
+  Recovery also no longer pairs a prepare with a decision in an older
+  generation than its own, which is never its decision: a directory an older
+  binary left with a reused id recovers the new prepare undecided, with its
+  own writeset (`tests/fixtures/prepared-reused-id/`, written by `6f300a6`).
+  A pair's earlier decisions and any decision older than its id's prepare
+  keep the id spent until their generations go.
+
+- **A retried `commit_prepared` of an aborted transaction, or `abort_prepared`
+  of a committed one, now fails with `Conflict`** instead of answering `Ok`.
+  The retiring set remembers each id's outcome, in the process that decided
+  and after a reopen; the same verb again is still `Ok`
+  (`a_retry_is_answered_by_the_outcome_across_a_reopen`).
+
+- **The WAL-generation sweep is linear in its tombstones.** It runs under
+  `wal_gens` from `commit_prepared` and `abort_prepared`, which hold
+  `commit_mu`; finding the retirable generation and the ids a retirement
+  frees rescanned every tombstone per tombstone, so 100,000 resolved pairs
+  took 21 s to sweep in a debug build and stalled every writer
+  (`prepared::tests::the_sweep_is_linear_in_its_tombstones`).
 
 - **A point read could return a version a range delete had removed.** A
   compaction's first output owned its fragments from the job span's lower

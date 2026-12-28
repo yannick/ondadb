@@ -90,6 +90,21 @@ fn orphan_reuse_crash_helper() {
             std::fs::write(format!("{path}.outcome"), outcome).unwrap();
             die(db)
         }
+        // One prepare committed and one aborted, both still on disk (a third,
+        // undecided, keeps every generation), for the retry answers after a
+        // reopen.
+        "outcomes" => {
+            db.enable_format_capabilities(ondadb::format::CAP_TXN_DECISIONS)
+                .unwrap();
+            for n in [3u8, 4, 5] {
+                let mut t = db.begin();
+                t.put(&a, &[b'o', n], b"v", Duration::ZERO).unwrap();
+                t.prepare(&id(n)).unwrap();
+            }
+            db.commit_prepared(&id(3)).unwrap();
+            db.abort_prepared(&id(4)).unwrap();
+            die(db)
+        }
         other => panic!("unknown step {other}"),
     }
 }
@@ -143,4 +158,101 @@ fn an_orphan_decisions_id_cannot_be_prepared_again_after_a_reopen() {
         Err(e) => panic!("re-preparing X once its decision is gone: {e:?}"),
     }
     drop(db);
+}
+
+/// Copy the frozen directory `name` under `tests/fixtures/` to a fresh one.
+fn copy_fixture(name: &str) -> (tempfile::TempDir, String) {
+    fn copy(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    copy(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name).join("db"),
+        &path,
+    );
+    let path = path.to_str().unwrap().to_string();
+    (dir, path)
+}
+
+/// A directory an older binary left: X committed, its prepare's generation
+/// retired, and X prepared again after a crash and left undecided — so X's
+/// old decision is in an older generation than its new prepare
+/// (`tests/fixtures/prepared-reused-id/`). The new prepare is recovered
+/// undecided with its own writeset, not decided by the old decision (which
+/// lost it) and not refused; committing it applies the second writeset.
+#[test]
+fn a_directory_an_older_binary_left_with_a_reused_id_recovers_it_undecided() {
+    let (_dir, path) = copy_fixture("prepared-reused-id");
+    let db = DB::open(opts(&path)).unwrap();
+    let a = family(&db);
+    let mut undecided: Vec<[u8; 16]> = db.list_prepared().iter().map(|p| p.id).collect();
+    undecided.sort();
+    assert_eq!(undecided, vec![id(1), id(2)], "X's second prepare and Y, undecided");
+    assert_eq!(db.get(&a, b"x").unwrap(), b"first");
+    db.commit_prepared(&id(1)).unwrap();
+    assert_eq!(db.get(&a, b"x").unwrap(), b"second");
+    db.commit_prepared(&id(2)).unwrap();
+    db.close().unwrap();
+    let db = DB::open(opts(&path)).unwrap();
+    let a = family(&db);
+    assert_eq!(db.get(&a, b"x").unwrap(), b"second");
+    assert!(db.list_prepared().is_empty());
+    db.close().unwrap();
+}
+
+/// A coordinator's retry is answered by the outcome: the same verb again is
+/// `Ok`, the other one `Conflict` — never `Ok` for what did not happen — in
+/// the process that decided, and after a crash and reopen while the
+/// decisions' generations are still on disk.
+#[test]
+fn a_retry_is_answered_by_the_outcome_across_a_reopen() {
+    let check = |db: &DB, when: &str| {
+        db.commit_prepared(&id(3)).unwrap_or_else(|e| panic!("{when}: commit again: {e:?}"));
+        db.abort_prepared(&id(4)).unwrap_or_else(|e| panic!("{when}: abort again: {e:?}"));
+        assert!(
+            matches!(db.abort_prepared(&id(3)), Err(OndaError::Conflict(_))),
+            "{when}: aborting a committed prepare"
+        );
+        assert!(
+            matches!(db.commit_prepared(&id(4)), Err(OndaError::Conflict(_))),
+            "{when}: committing an aborted prepare"
+        );
+        assert!(matches!(db.commit_prepared(&id(9)), Err(OndaError::NotFound)));
+    };
+    // In process.
+    let live = tempfile::tempdir().unwrap();
+    let live_path = live.path().join("db");
+    let db = DB::open(opts(live_path.to_str().unwrap())).unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_TXN_DECISIONS)
+        .unwrap();
+    let a = family(&db);
+    for n in [3u8, 4] {
+        let mut t = db.begin();
+        t.put(&a, &[b'o', n], b"v", Duration::ZERO).unwrap();
+        t.prepare(&id(n)).unwrap();
+    }
+    db.commit_prepared(&id(3)).unwrap();
+    db.abort_prepared(&id(4)).unwrap();
+    check(&db, "in process");
+    db.close().unwrap();
+
+    // After a crash.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let path = path.to_str().unwrap();
+    run(path, "outcomes");
+    let db = DB::open(opts(path)).unwrap();
+    check(&db, "after a reopen");
+    db.abort_prepared(&id(5)).unwrap();
+    db.close().unwrap();
 }
