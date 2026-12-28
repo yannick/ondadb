@@ -323,7 +323,12 @@ pub fn open_read_only(mut opts: crate::Options) -> Result<crate::DB> {
     let catalog = recover_catalog(&dir)?;
     opts.migrate_to_unified = false;
     opts.unified_memtable = catalog.wal_layout == WalLayout::Unified;
-    crate::DB::open_with_format(opts, crate::format::FormatProfile::Waves08, None)
+    crate::DB::open_with_format(
+        opts,
+        crate::format::FormatProfile::Waves08,
+        None,
+        crate::db::OverlapCheck::Refuse,
+    )
 }
 
 /// Whether `dir` holds a wavesdb database: an epoch-1 `MANIFEST` whose

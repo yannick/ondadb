@@ -4549,8 +4549,19 @@ impl ColumnFamily {
             .levels
             .last_mut()
             .expect("at least one level always exists");
+        let id = handle.meta.id;
         bottom.push(handle);
         bottom.sort_by(|a, b| cmp.compare(&a.meta.min_key, &b.meta.min_key));
+        // The caller placed it here because its span meets no bottom table
+        // (`bottom_overlaps`, the staged spans beside it): a level >= 1 stays
+        // span-disjoint, as `install_compaction_outputs` checks for a job.
+        debug_assert!(
+            crate::compaction::overlapping_runs(&cmp, bottom)
+                .iter()
+                .flatten()
+                .all(|t| t.meta.id != id),
+            "an attached table's span meets another bottom table"
+        );
     }
 
     /// Replace the bottom-level tables with these ids by `replacements` (same

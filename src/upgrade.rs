@@ -1299,6 +1299,9 @@ mod rebuild {
             verify_opts,
             crate::format::FormatProfile::Epoch1,
             Some(up_lock.clone()),
+            // The rebuild is the source one for one, overlapping levels
+            // included; the open after the swap repairs them.
+            crate::db::OverlapCheck::Defer,
         )?;
         let got = vdb.inner.visible_seq();
         if got < built.manifest.global_seq {
@@ -1772,6 +1775,126 @@ mod tests {
             1,
             "something was created beside the database"
         );
+    }
+
+    /// Every key and value of family `name`, as a fresh transaction scans it.
+    #[cfg(feature = "legacy-onda")]
+    fn scan_all(db: &DB, name: &str) -> Rows {
+        let cf = db.get_column_family(name).unwrap();
+        let txn = db.begin();
+        let mut it = txn.new_iterator(&cf);
+        it.seek_to_first();
+        let mut out = Vec::new();
+        while it.valid() {
+            out.push((it.key().to_vec(), it.value().to_vec()));
+            it.next();
+        }
+        assert!(it.err().is_none(), "{name}: {:?}", it.err());
+        out
+    }
+
+    /// A 0.9 directory whose level 1 holds two tables over the same keys —
+    /// what the stale-compaction race fixed in 0.20.1 left (a job merged
+    /// tables another job had already merged and installed its output beside
+    /// the first one's): `alpha`'s only table, and a copy of it under a new
+    /// id, at level 1.
+    #[cfg(feature = "legacy-onda")]
+    fn duplicated_level_fixture(dir: &Path) {
+        copy_fixture("db-percf", dir);
+        let cf_dir = dir.join("cf-alpha");
+        let mut copy_id = 0;
+        rewrite_legacy_manifest(dir, |m| {
+            let cf = m.cfs.iter_mut().find(|c| c.name == "alpha").unwrap();
+            assert_eq!(cf.sstables.len(), 1, "the fixture's alpha holds one table");
+            cf.sstables[0].level = 1;
+            let mut copy = cf.sstables[0].clone();
+            copy_id = m.next_file_id.max(100);
+            m.next_file_id = copy_id + 1;
+            copy.id = copy_id;
+            cf.sstables.push(copy);
+        });
+        let id = {
+            let m = crate::legacy_onda::manifest::decode(
+                &std::fs::read(crate::manifest::manifest_path(dir)).unwrap(),
+            )
+            .unwrap();
+            m.cfs.iter().find(|c| c.name == "alpha").unwrap().sstables[0].id
+        };
+        for ext in ["klog", "vlog"] {
+            std::fs::copy(cf_dir.join(format!("{id}.{ext}")), cf_dir.join(format!("{copy_id}.{ext}")))
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "legacy-onda")]
+    type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// What the fixture reads with its level as 0.9.1 wrote it.
+    #[cfg(feature = "legacy-onda")]
+    fn percf_reads() -> Vec<(String, Rows)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db");
+        copy_fixture("db-percf", &dir);
+        let mut opts = Options::new(dir.to_str().unwrap());
+        opts.format_upgrade = crate::config::FormatUpgrade::ReadOnlyLegacy;
+        let db = DB::open(opts).unwrap();
+        ["alpha", "beta"]
+            .iter()
+            .map(|cf| (cf.to_string(), scan_all(&db, cf)))
+            .collect()
+    }
+
+    /// A public read-only open of a 0.9 directory with a span-overlapping
+    /// level refuses it and names the upgrade as the repair; the upgrade
+    /// itself (`Auto`) opens its source and verifies its rebuild through
+    /// read-only opens that do not refuse, and the read-write open after the
+    /// swap repairs the level: every level >= 1 is then disjoint and every
+    /// read is what the fixture reads without the duplicate.
+    #[cfg(feature = "legacy-onda")]
+    #[test]
+    fn a_09_directory_with_an_overlapping_level_upgrades_and_is_repaired() {
+        let want = percf_reads();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db");
+        duplicated_level_fixture(&dir);
+
+        let mut ro = Options::new(dir.to_str().unwrap());
+        ro.format_upgrade = crate::config::FormatUpgrade::ReadOnlyLegacy;
+        let before = tree(&dir);
+        let err = DB::open(ro.clone()).map(|_| ()).expect_err("a span-overlapping level was served");
+        assert_eq!(err.kind(), "corruption", "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("level 1") && msg.contains("`yolodb upgrade`"), "{msg}");
+        assert_eq!(tree(&dir), before, "the refusal wrote");
+        // A read-only open under Auto is the same public read-only open.
+        let mut auto_ro = Options::new(dir.to_str().unwrap());
+        auto_ro.read_only = true;
+        assert_eq!(DB::open(auto_ro).map(|_| ()).unwrap_err().kind(), "corruption");
+
+        let db = DB::open(Options::new(dir.to_str().unwrap())).unwrap();
+        assert!(db.last_format_upgrade().is_some(), "the directory was not upgraded");
+        for cf in ["alpha", "beta"] {
+            let handle = db.get_column_family(cf).unwrap();
+            assert!(
+                crate::compaction::describe_overlapping_level(&handle).is_none(),
+                "{cf}: a level still overlaps"
+            );
+        }
+        for (cf, rows) in &want {
+            assert_eq!(&scan_all(&db, cf), rows, "{cf}");
+            let handle = db.get_column_family(cf).unwrap();
+            for (k, v) in rows {
+                assert_eq!(&db.get(&handle, k).unwrap(), v, "{cf}: get");
+            }
+        }
+        db.close().unwrap();
+        // Repaired durably: an epoch-1 read-only open accepts it.
+        let mut ro = Options::new(dir.to_str().unwrap());
+        ro.read_only = true;
+        let db = DB::open(ro).unwrap();
+        for (cf, rows) in &want {
+            assert_eq!(&scan_all(&db, cf), rows, "{cf} reopened");
+        }
     }
 
     /// A table on a named tier (or an object store) is step-2 work: refused

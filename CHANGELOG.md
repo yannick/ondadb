@@ -11,6 +11,28 @@ entries below cite).
 
 ### Fixed
 
+- **A directory wavesdb wrote could be read with deleted keys back.** wavesdb
+  in compat mode before 0.24 kept a compaction's range fragment whole in one
+  output while later tables of the level lay inside its span; a point read
+  looks for a covering fragment only in the table to the key's left, so the
+  keys under the rest of the fragment came back. Every open now checks that
+  each level >= 1 is span-disjoint, from the catalog alone: a read-only open
+  refuses a directory that is not as `Corruption`, and a read-write open
+  repairs it first, compacting each overlapping run into its own level at
+  retention floor 0, which drops nothing (`tests/span_overlap_repair.rs`,
+  over a directory wavesdb `adce57c` wrote). A directory of wavesdb's own
+  bodies opens read-only only, so one with such a level is refused until
+  wavesdb itself repairs it. A run holding a foreign mount, which is never
+  rewritten, keeps the mount and moves its other tables to L0. A table with
+  no points now ends its span at its last fragment end, exclusive, even where
+  its `max_key` equals that end, so such a table beside one starting there is
+  not taken for an overlap. ondaDB before 0.20.1 could leave such a level too
+  (two overlapping tables from its stale-compaction race), in 0.9 directories
+  as well: the format upgrade reads its source and verifies its rebuild
+  without the refusal, and the read-write open after the swap repairs it
+  (`upgrade::tests::a_09_directory_with_an_overlapping_level_upgrades_and_is_repaired`);
+  a read-only open of a 0.9 directory refuses it and names the upgrade.
+
 - **Data loss: a part moved away and back while a deletion was still queued
   lost its files.** A table keeps its id across a part move and every tier
   names its files by id, so a part moved off a tier and back (or off the

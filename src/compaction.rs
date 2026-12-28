@@ -2148,6 +2148,7 @@ impl FrozenJob {
         cf: &Arc<ColumnFamily>,
         target: usize,
         inputs: &[Arc<SstHandle>],
+        repair: bool,
     ) -> Result<FrozenJob> {
         // One snapshot of the predicate for the whole job: retention, partition
         // cutting and the output filter policy must all agree on whether this
@@ -2158,10 +2159,16 @@ impl FrozenJob {
         // without a snapshot (`DbInner::retention_floor`). Everything below
         // that keys off `oldest_snapshot` — version collapse, tombstone and
         // fragment drops, folding, the filter — inherits it.
-        let oldest_snapshot = db.retention_floor();
+        //
+        // A repair (`repair_overlapping_levels`) re-cuts tables and must not
+        // change a read, so it runs at floor 0, where no rule drops a version,
+        // a tombstone or a fragment above sequence 0, and it neither folds nor
+        // filters.
+        let oldest_snapshot = if repair { 0 } else { db.retention_floor() };
         let now = now_nanos();
         let merge_fold = cf
             .merge_op()
+            .filter(|_| !repair)
             .filter(|_| db.opts.enable_merge_folding)
             .filter(|_| !inputs.iter().any(|t| is_foreign_mount(db, &t.meta)))
             .cloned();
@@ -2187,7 +2194,7 @@ impl FrozenJob {
             } else {
                 None
             },
-            filter: cf.compaction_filter(),
+            filter: if repair { None } else { cf.compaction_filter() },
             merge_fold,
             cancel: std::sync::atomic::AtomicBool::new(false),
             ranges: collect_input_ranges(inputs)?,
@@ -2956,11 +2963,20 @@ fn install_compaction_outputs(
             // A level >= 1 is one sorted run of span-disjoint tables: point
             // reads binary-search it and consult only the table to a key's
             // left for covering fragments. A job that left a table out of its
-            // targets would break that here, durably.
+            // targets would break that here, durably. The job answers for its
+            // own outputs: an open repairs a level run by run
+            // (`repair_overlapping_levels`), so another run may still overlap
+            // while one is installed.
             debug_assert!(
-                target == 0
-                    || level_spans_are_disjoint(cmp, updated[target].iter().map(|t| &t.meta)),
-                "compaction left level {target} with overlapping table spans"
+                target == 0 || {
+                    let output_ids: std::collections::HashSet<u64> =
+                        new_handles.iter().map(|t| t.meta.id).collect();
+                    overlapping_runs(cmp, &updated[target])
+                        .iter()
+                        .flatten()
+                        .all(|t| !output_ids.contains(&t.meta.id))
+                },
+                "compaction left level {target} with an output whose span meets another table"
             );
             updated
         },
@@ -2968,23 +2984,199 @@ fn install_compaction_outputs(
     );
 }
 
-/// Whether tables, sorted by `min_key`, have pairwise disjoint spans (points
-/// and range fragments; a fragment `end` is exclusive) in that order.
-fn level_spans_are_disjoint<'a>(cmp: &ComparatorRef, tables: impl Iterator<Item = &'a SstMeta>) -> bool {
-    let mut previous: Option<&SstMeta> = None;
-    for meta in tables {
-        if let Some(prev) = previous {
-            let o = cmp.compare(meta.span_min(cmp), prev.span_max(cmp));
-            let overlaps = if prev.span_max_is_exclusive(cmp) { o.is_lt() } else { o.is_le() };
-            if overlaps {
-                return false;
-            }
-        }
-        previous = Some(meta);
-    }
-    true
+/// The runs of one level >= 1 whose spans meet: each maximal group of two or
+/// more tables in which, sorted by span start, every table's span meets the
+/// union of the spans before it (points and range fragments; a span that ends
+/// at a fragment's `end` excludes it). Empty for a well-formed level.
+///
+/// A run is closed over spans: no table outside it meets any table in it, so
+/// a compaction of exactly a run, whose outputs stay inside the run's span,
+/// leaves every other table of the level alone and meets none of them.
+/// Needs only the catalog.
+pub(crate) fn overlapping_runs(cmp: &ComparatorRef, tables: &[Arc<SstHandle>]) -> Vec<Vec<Arc<SstHandle>>> {
+    overlapping_runs_of(cmp, tables, |t| &t.meta)
 }
 
+/// [`overlapping_runs`] over anything that has an [`SstMeta`].
+fn overlapping_runs_of<T: Clone>(cmp: &ComparatorRef, tables: &[T], meta_of: impl Fn(&T) -> &SstMeta) -> Vec<Vec<T>> {
+    let mut sorted: Vec<&T> = tables.iter().collect();
+    sorted.sort_by(|a, b| cmp.compare(meta_of(a).span_min(cmp), meta_of(b).span_min(cmp)));
+    let mut runs = Vec::new();
+    let mut run: Vec<T> = Vec::new();
+    // The run's span end so far, and whether it is exclusive.
+    let mut end: Option<(&[u8], bool)> = None;
+    for table in sorted {
+        let meta = meta_of(table);
+        let meets = end.is_some_and(|(end, exclusive)| {
+            let o = cmp.compare(meta.span_min(cmp), end);
+            if exclusive { o.is_lt() } else { o.is_le() }
+        });
+        if !meets {
+            if run.len() > 1 {
+                runs.push(std::mem::take(&mut run));
+            }
+            run.clear();
+            end = None;
+        }
+        let (hi, exclusive) = (meta.span_max(cmp), meta.span_max_is_exclusive(cmp));
+        end = Some(match end {
+            Some((cur, cur_excl)) => match cmp.compare(hi, cur) {
+                std::cmp::Ordering::Greater => (hi, exclusive),
+                std::cmp::Ordering::Equal => (cur, cur_excl && exclusive),
+                std::cmp::Ordering::Less => (cur, cur_excl),
+            },
+            None => (hi, exclusive),
+        });
+        run.push(table.clone());
+    }
+    if run.len() > 1 {
+        runs.push(run);
+    }
+    runs
+}
+
+/// Move every table of `run` but `run[keep]` from `level` to the oldest end
+/// of L0, in one catalog edit and without rewriting a byte: the repair of an
+/// overlapping run that holds a foreign mount, which cannot be rewritten.
+/// The tables keep their ids and files, so nothing is retired.
+fn demote_to_l0(
+    db: &Arc<DbInner>,
+    cf: &Arc<ColumnFamily>,
+    level: usize,
+    run: &[Arc<SstHandle>],
+    keep: usize,
+) -> Result<()> {
+    let moved: Vec<Arc<SstHandle>> = run
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != keep)
+        .map(|(_, t)| t.clone())
+        .collect();
+    crate::util::log_warn(&format!(
+        "column family {:?}: level {level}: tables whose spans overlap include the foreign \
+         mount {}, which is never rewritten; moving the other {} (ids {:?}) to L0",
+        cf.name(),
+        run[keep].meta.id,
+        moved.len(),
+        moved.iter().map(|t| t.meta.id).collect::<Vec<_>>()
+    ));
+    let ids: std::collections::HashSet<u64> = moved.iter().map(|t| t.meta.id).collect();
+    let demoted: Vec<Arc<SstHandle>> = moved
+        .iter()
+        .map(|t| {
+            let mut meta = t.meta.clone();
+            meta.level = 0;
+            cf.handle_for(meta)
+        })
+        .collect();
+    let mut edit = crate::manifest_edit::VersionEdit::default();
+    edit.push(crate::manifest_edit::Op::RemoveTables {
+        cf: cf.name().to_string(),
+        ids: moved.iter().map(|t| t.meta.id).collect(),
+    });
+    for handle in &demoted {
+        edit.push(crate::manifest_edit::Op::AddTable {
+            cf: cf.name().to_string(),
+            meta: handle.meta.clone(),
+        });
+    }
+    // No rollback: this runs inside an open, and an open that fails here
+    // drops the in-memory catalog with it.
+    db.catalog_txn(edit, |p| {
+        cf.update_levels(
+            |levels| {
+                let mut next: Vec<Vec<Arc<SstHandle>>> = levels
+                    .iter()
+                    .map(|tables| tables.iter().filter(|t| !ids.contains(&t.meta.id)).cloned().collect())
+                    .collect();
+                // L0 is newest first; these are older than anything flushed
+                // after them, so they go last, newest of them first.
+                let mut oldest_last = demoted.clone();
+                oldest_last.sort_by_key(|t| std::cmp::Reverse(t.meta.top_seq()));
+                next[0].extend(oldest_last);
+                next
+            },
+            p,
+        )
+    })
+}
+
+/// Where the first level >= 1 of `cf` whose tables' spans meet is, as a
+/// message naming the level, the tables and the repair; `None` for a family
+/// every level of which is span-disjoint.
+pub(crate) fn describe_overlapping_level(cf: &ColumnFamily) -> Option<String> {
+    let cmp = cf.cmp();
+    cf.with_levels(|levels| {
+        levels.iter().enumerate().skip(1).find_map(|(level, tables)| {
+            let runs = overlapping_runs(&cmp, tables);
+            let run = runs.first()?;
+            let ids: Vec<String> = run.iter().map(|t| t.meta.id.to_string()).collect();
+            Some(format!(
+                "column family {:?}: level {level} holds tables whose spans overlap \
+                 (ids {}; {} such run(s) in the level), which a reader of the level \
+                 cannot rely on (wavesdb in compat mode before 0.24 kept a range \
+                 fragment past the tables after it; ondaDB before 0.20.1 could install \
+                 a stale compaction's output beside a newer one)",
+                cf.name(),
+                ids.join(", "),
+                runs.len()
+            ))
+        })
+    })
+}
+
+/// Repair every level >= 1 of `cf` whose tables' spans meet (yoloDB epoch 1
+/// § Where fragments come from: a level >= 1 is span-disjoint, and a
+/// directory a writer left otherwise is repaired at a read-write open).
+///
+/// Each overlapping run is rewritten into its own level by one compaction at
+/// retention floor 0 (`FrozenJob::new`'s `repair`): its outputs are clipped
+/// to the intervals they own, so the level comes out span-disjoint, and the
+/// job drops, folds and filters nothing, so no read changes. The outputs
+/// stay inside the run's span, which no other table of the level meets.
+/// Returns how many runs it rewrote.
+///
+/// Runs at open, after recovery and before the workers start, so nothing
+/// else compacts; it still takes `compact_mu` and the whole keyspace's range
+/// lock, as the manual sweep does.
+pub(crate) fn repair_overlapping_levels(db: &Arc<DbInner>, cf: &Arc<ColumnFamily>) -> Result<usize> {
+    let cmp = cf.cmp();
+    let _mu = cf.compact_mu.lock();
+    let _range = cf
+        .range_locks
+        .acquire_blocking(crate::range_lock::KeyRange::all());
+    let mut repaired = 0;
+    let levels = cf.with_levels(|levels| levels.len());
+    for level in 1..levels {
+        // One run at a time, each read from the live level: a repair
+        // replaces its run's tables, never another run's.
+        loop {
+            let run = cf.with_levels(|levels| overlapping_runs(&cmp, &levels[level]).into_iter().next());
+            let Some(run) = run else { break };
+            if let Some(keep) = run.iter().position(|t| is_foreign_mount(db, &t.meta)) {
+                // A foreign mount is never rewritten, and a table's points
+                // inside the mount's span cannot be clipped away. So the
+                // mount keeps its place and every other table of the run
+                // moves to L0, which allows overlap: reads compare sequences
+                // across L0 and the levels (invariant 12), and compaction
+                // pushes them down again where no mount is in the way.
+                demote_to_l0(db, cf, level, &run, keep)?;
+                repaired += 1;
+                continue;
+            }
+            crate::util::log_warn(&format!(
+                "column family {:?}: level {level}: re-cutting {} tables whose spans overlap \
+                 (ids {:?})",
+                cf.name(),
+                run.len(),
+                run.iter().map(|t| t.meta.id).collect::<Vec<_>>()
+            ));
+            compact_inputs_inner(db, cf, level, level, run, false, true)?;
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
+}
 /// Undo [`install_compaction_outputs`] after a failed snapshot write.
 ///
 /// Reachable only as `catalog_txn`'s rollback closure, and therefore only on the
@@ -3071,7 +3263,7 @@ pub(crate) fn compact_inputs(
     target: usize,
     inputs: Vec<Arc<SstHandle>>,
 ) -> Result<()> {
-    compact_inputs_inner(db, cf, level, target, inputs, false)
+    compact_inputs_inner(db, cf, level, target, inputs, false, false)
 }
 
 /// [`compact_inputs`] for the job classes 0.8 allows to run in parallel spans:
@@ -3086,7 +3278,7 @@ pub(crate) fn compact_inputs_spanned(
     target: usize,
     inputs: Vec<Arc<SstHandle>>,
 ) -> Result<()> {
-    compact_inputs_inner(db, cf, level, target, inputs, true)
+    compact_inputs_inner(db, cf, level, target, inputs, true, false)
 }
 
 fn compact_inputs_inner(
@@ -3096,6 +3288,7 @@ fn compact_inputs_inner(
     target: usize,
     inputs: Vec<Arc<SstHandle>>,
     spans_allowed: bool,
+    repair: bool,
 ) -> Result<()> {
     let cmp = cf.cmp();
     debug_assert!(target == level || target == level + 1);
@@ -3103,7 +3296,7 @@ fn compact_inputs_inner(
         return Ok(());
     }
 
-    let frozen = FrozenJob::new(db, cf, target, &inputs)?;
+    let frozen = FrozenJob::new(db, cf, target, &inputs, repair)?;
     // Spans, permits and boundaries are all settled before any merge starts;
     // nothing below re-reads configuration or level shape.
     let mut permits = db
@@ -3167,6 +3360,20 @@ fn compact_inputs_inner(
     // `CAP_PERIODIC_AGE` was enabled and installed after it takes its age
     // there (`DbInner::stamp_for_install`), and the handles published are the
     // ones the edit describes.
+    // Fail closed, in release builds too: an output whose span meets a
+    // table of its level the job did not take would leave the level
+    // overlapping, where a point read consults only the table to a key's
+    // left for covering fragments. Nothing is installed, and the outputs go.
+    if target > 0 {
+        if let Err(error) = check_outputs_disjoint(cf, &cmp, target, &inputs, &new_handles) {
+            for meta in &outputs {
+                let klog = cf.klog_path(meta.id);
+                db.remove_sst_file(&klog, meta.klog_size);
+                db.remove_sst_file(&crate::sst::vlog_path_for(&klog), meta.vlog_size);
+            }
+            return Err(error);
+        }
+    }
     let new_handles = std::cell::RefCell::new(new_handles);
     #[cfg(debug_assertions)]
     crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::CompactionBeforeInstall);
@@ -3206,6 +3413,42 @@ fn compact_inputs_inner(
     // Step 5: obsolete inputs are retired only after the edit's fsync.
     retire_tables(db, cf, &inputs);
     Ok(())
+}
+
+/// Whether the outputs of a job into `target` meet no table of that level
+/// outside the job's inputs. A target table a picker left out, or an
+/// output that kept a fragment past the job span, would make the level
+/// overlap durably; this refuses the install instead, as the job's
+/// `Corruption` error, rather than rely on a debug assertion. Concurrent jobs hold disjoint range locks, so a table
+/// one of them installs in between cannot meet these outputs either.
+fn check_outputs_disjoint(
+    cf: &Arc<ColumnFamily>,
+    cmp: &ComparatorRef,
+    target: usize,
+    inputs: &[Arc<SstHandle>],
+    outputs: &[Arc<SstHandle>],
+) -> Result<()> {
+    let input_ids: std::collections::HashSet<u64> = inputs.iter().map(|t| t.meta.id).collect();
+    let output_ids: std::collections::HashSet<u64> = outputs.iter().map(|t| t.meta.id).collect();
+    let mut level: Vec<Arc<SstHandle>> = cf.with_levels(|levels| {
+        levels
+            .get(target)
+            .map(|tables| tables.iter().filter(|t| !input_ids.contains(&t.meta.id)).cloned().collect())
+            .unwrap_or_default()
+    });
+    level.extend(outputs.iter().cloned());
+    match overlapping_runs(cmp, &level)
+        .into_iter()
+        .find(|run| run.iter().any(|t| output_ids.contains(&t.meta.id)))
+    {
+        None => Ok(()),
+        Some(run) => Err(crate::error::OndaError::Corruption(format!(
+            "column family {:?}: a compaction into level {target} would leave tables whose \
+             spans overlap (ids {:?}); not installed",
+            cf.name(),
+            run.iter().map(|t| t.meta.id).collect::<Vec<_>>()
+        ))),
+    }
 }
 
 /// Outputs across every span, concatenated in span order, must be sorted and
@@ -3363,6 +3606,54 @@ mod fixture;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    /// One table's catalog entry for [`overlapping_runs_of`]: points
+    /// `[min, max]` (none when `entries` is 0) and fragments `[rmin, rmax)`.
+    fn span_meta(id: u64, min: &str, max: &str, entries: u64, range: Option<(&str, &str)>) -> crate::manifest::SstMeta {
+        crate::manifest::SstMeta {
+            id,
+            min_key: min.as_bytes().to_vec(),
+            max_key: max.as_bytes().to_vec(),
+            num_entries: entries,
+            range_count: u64::from(range.is_some()),
+            range_min_key: range.map(|(lo, _)| lo.as_bytes().to_vec()),
+            range_max_key: range.map(|(_, hi)| hi.as_bytes().to_vec()),
+            ..crate::manifest::SstMeta::default()
+        }
+    }
+
+    fn run_ids(tables: &[crate::manifest::SstMeta]) -> Vec<Vec<u64>> {
+        let cmp: crate::comparator::ComparatorRef = crate::comparator::default_comparator();
+        super::overlapping_runs_of(&cmp, tables, |m| m)
+            .into_iter()
+            .map(|run| run.iter().map(|m| m.id).collect())
+            .collect()
+    }
+
+    /// A fragment `end` is exclusive wherever the catalog puts it. A table
+    /// without points spans `[b, m)` whether its `max_key` is its first
+    /// `start` (as ondaDB pins it) or its last `end` (as another writer may
+    /// set it), so a table starting at `m` beside it does not overlap it;
+    /// a table whose last *point* is `m` does.
+    #[test]
+    fn a_range_only_tables_span_ends_before_its_last_end() {
+        for max in ["b", "m"] {
+            let level = [span_meta(1, "b", max, 0, Some(("b", "m"))), span_meta(2, "m", "q", 3, None)];
+            assert!(run_ids(&level).is_empty(), "max_key {max:?}: {:?}", run_ids(&level));
+        }
+        let level = [span_meta(1, "b", "c", 2, Some(("b", "m"))), span_meta(2, "m", "q", 3, None)];
+        assert!(run_ids(&level).is_empty(), "a point table whose fragments end where the next begins");
+        let level = [span_meta(1, "b", "m", 2, None), span_meta(2, "m", "q", 3, None)];
+        assert_eq!(run_ids(&level), vec![vec![1, 2]], "a shared point key");
+        let level = [
+            span_meta(1, "b", "c", 2, Some(("b", "y"))),
+            span_meta(2, "d", "f", 2, None),
+            span_meta(3, "x", "z", 2, None),
+            span_meta(4, "z1", "z2", 2, None),
+        ];
+        assert_eq!(run_ids(&level), vec![vec![1, 2, 3]], "a fragment over the tables after it");
+    }
+
 
     use std::ops::Bound;
 
@@ -4580,7 +4871,7 @@ mod tests {
             .unwrap();
         // Level 0 is this family's bottom, so the job is partition-cutting.
         let inputs = vec![handle(&cf, 1, 0, b"a/1", b"b/9", 100, 0)];
-        let frozen = FrozenJob::new(&db.inner, &cf, 0, &inputs).unwrap();
+        let frozen = FrozenJob::new(&db.inner, &cf, 0, &inputs, false).unwrap();
         let partitioner = frozen
             .partitioner
             .clone()

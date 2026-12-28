@@ -981,6 +981,28 @@ key's left (`ColumnFamily::gap_owner`); for a key below a level's first table
 that is no table, so a first output reaching down from its first key hid the
 key from scans while gets returned the older version underneath.
 
+**A level ≥ 1 is span-disjoint, and an open enforces it** (spec `epoch1.md`
+§ Where fragments come from). A table's span is its points and fragments
+together (`SstMeta::span_min`/`span_max`, a fragment `end` exclusive), and the
+tables of every level ≥ 1 have pairwise disjoint spans. wavesdb in compat
+mode before 0.24 did not clip, so a directory it wrote can hold a table whose
+fragment reaches over the tables after it. Every open checks each level ≥ 1
+from the catalog alone (`compaction::overlapping_runs`). A read-only open
+refuses such a directory as `Corruption` naming the level (except the format
+upgrade's own opens of its 0.9 source and of the rebuild it verifies,
+`OverlapCheck::Defer`: the read-write open after the swap repairs); a read-write open
+repairs it before it serves anything or starts a worker
+(`compaction::repair_overlapping_levels`): each overlapping run, closed over
+spans, is compacted into its own level at retention floor 0, without folding
+or the filter, so it drops nothing and only re-cuts. A run that holds a foreign mount
+(`attach_part_by_ref`), which is never rewritten, keeps the mount in place and
+moves its other tables to L0 by catalog edit alone (`demote_to_l0`): L0
+allows overlap and reads compare sequences across it. A table without points
+ends its span at its last fragment `end`, exclusive, whatever its `max_key`
+says (`SstMeta::span_max_is_exclusive`). Tests:
+`tests/span_overlap_repair.rs`, over `tests/fixtures/wavesdb-span-overlap/`,
+which wavesdb `adce57c` wrote.
+
 **A bottom job that cuts on partitions clips at partition regions too**
 (yoloDB 0.24, spec `semantics.md` § Partitions and parts). Owned intervals
 alone reach past a partition: the gap before the next output's first key

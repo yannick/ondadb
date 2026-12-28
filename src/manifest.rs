@@ -191,18 +191,24 @@ impl SstMeta {
     ///
     /// Inclusive, like [`max_key`](Self::max_key): a fragment's `end` is
     /// exclusive, so the last key it can cover is strictly below it and
-    /// `range_max_key` is a safe inclusive upper bound.
+    /// `range_max_key` is a safe inclusive upper bound. A table without
+    /// points ends at its last fragment's `end`, whatever its `max_key`
+    /// says: ondaDB pins a fragments-only table's `max_key` to its first
+    /// `start`, and another writer may set it to the last `end`.
     pub fn span_max<'a>(&'a self, cmp: &crate::comparator::ComparatorRef) -> &'a [u8] {
         match &self.range_max_key {
-            Some(k) if cmp.compare(k, &self.max_key).is_gt() => k,
+            Some(k) if self.num_entries == 0 || cmp.compare(k, &self.max_key).is_gt() => k,
             _ => &self.max_key,
         }
     }
 
     /// Whether [`span_max`](Self::span_max) is a fragment `end`, which no key
-    /// of the table reaches (exclusive), rather than its last point key.
+    /// of the table reaches (exclusive), rather than its last point key. A
+    /// table without points has no last point key, so its span always ends
+    /// at a fragment `end`, even where its `max_key` equals that end.
     pub fn span_max_is_exclusive(&self, cmp: &crate::comparator::ComparatorRef) -> bool {
-        matches!(&self.range_max_key, Some(k) if cmp.compare(k, &self.max_key).is_gt())
+        matches!(&self.range_max_key,
+            Some(k) if self.num_entries == 0 || cmp.compare(k, &self.max_key).is_gt())
     }
 
     /// Does this table's **span** (points plus fragments) contain `key`?
