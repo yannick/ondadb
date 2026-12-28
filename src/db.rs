@@ -4561,10 +4561,20 @@ impl DB {
         // compaction rewrites the family's tables and no part operation runs
         // on it (detach, attach: they take range locks); the family already
         // takes no commit and has no flush in flight.
-        let _no_compaction = old.compact_mu.lock();
-        let _no_parts = old
-            .range_locks
-            .acquire_blocking(crate::range_lock::KeyRange::all());
+        // Both locks are taken together or not at all, so the clear waits for
+        // a compaction or part operation already running (it holds one of
+        // them, and may hold the other) rather than holding one while the
+        // other's holder needs it; it waits as `begin_retire` waits.
+        let (_no_compaction, _no_parts) = loop {
+            if let Some(mu) = old.compact_mu.try_lock() {
+                if let Some(range) = old.range_locks.try_acquire(crate::range_lock::KeyRange::all()) {
+                    break (mu, range);
+                }
+            }
+            #[cfg(debug_assertions)]
+            crate::db::cf_park::note_retire_waiting(&old);
+            std::thread::sleep(Duration::from_millis(1));
+        };
         let witness = crate::clear_journal::Witness::of(
             self.inner.unified.is_some(),
             old.id(),
