@@ -469,6 +469,13 @@ struct Txn {
 #[derive(Debug, Default)]
 pub(crate) struct Prepares {
     txns: Vec<Txn>,
+    /// Decisions whose prepare frame no surviving generation carries: a
+    /// prepare's generation is retired before its decision's, and a later
+    /// undecided prepare can keep the decision's on disk, or a crash can fall
+    /// between the two unlinks (yolodb-format epoch1.md § Kinds 16–18). A
+    /// no-op but for the watermark a commit raises; the ids are kept only so a
+    /// prepare read *after* its decision is still refused.
+    orphans: Vec<(Vec<u8>, Decision)>,
     /// The generation [`replay`] is reading, stamped on each decision.
     generation: u64,
 }
@@ -495,6 +502,13 @@ impl Prepares {
                         "prepared transaction {show:?} is prepared twice"
                     )));
                 }
+                if self.orphans.iter().any(|(o, _)| *o == id) {
+                    // Not an orphan after all: decided before it was prepared,
+                    // which no writer does.
+                    return Err(corrupt(format!(
+                        "prepared transaction {show:?} is decided before it is prepared"
+                    )));
+                }
                 let body =
                     if rec.kind == KIND_PREPARE {
                         Body::Batch(decode_batch(&rec.value).map_err(|e| {
@@ -516,11 +530,14 @@ impl Prepares {
                 } else {
                     Decision::Abort
                 };
-                let t = self.find(&id).ok_or_else(|| {
-                    corrupt(format!(
-                        "a decision names {show:?}, which this log never prepared"
-                    ))
-                })?;
+                let Some(t) = self.find(&id) else {
+                    // An orphan decision: its prepare's generation is gone.
+                    // Its records reached a table with the flush that let that
+                    // generation go, so it installs nothing; a commit still
+                    // raises the watermark (finish).
+                    self.orphans.push((id, want));
+                    return Ok(());
+                };
                 let conflicting = matches!(
                     (t.decision, want),
                     (Some(Decision::Abort), Decision::Commit(_))
@@ -559,7 +576,17 @@ impl Prepares {
         wal_floor: u64,
     ) -> Result<(Vec<ReplayRecord>, u64)> {
         let mut out = Vec::new();
-        let mut max_seq = 0;
+        // An orphan commit names no records, but its sequences were published:
+        // the watermark covers them, as the common profile's replay does.
+        let mut max_seq = self
+            .orphans
+            .iter()
+            .filter_map(|(_, d)| match d {
+                Decision::Commit(seq) => Some(*seq),
+                Decision::Abort => None,
+            })
+            .max()
+            .unwrap_or(0);
         for t in self.txns {
             let Some(Decision::Commit(commit_seq)) = t.decision else {
                 continue;
@@ -1252,6 +1279,41 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
     }
+    /// A decision whose prepare frame is gone (its generation retired first) is
+    /// a no-op: nothing installs, nothing stays undecided, and a commit's
+    /// sequence still counts toward the watermark; an abort's adds nothing.
+    #[test]
+    fn an_orphan_decision_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = [
+            header(LAYOUT_WAVES08_UNIFIED, 3),
+            control(KIND_COMMIT_DECISION, b"gone-c", b"", 77),
+            control(KIND_ABORT_DECISION, b"gone-a", b"", 0),
+        ]
+        .concat();
+        let p = write(dir.path(), "unified-wal-3.log", &seg);
+        let mut txns = Prepares::default();
+        let (data, _) = collect(&p, Layout::Unified, 3, ALL, Some(&mut txns)).unwrap();
+        assert!(data.is_empty());
+        assert_eq!(txns.undecided(), 0);
+        let (recs, max) = txns.finish(|_| None, 0).unwrap();
+        assert!(recs.is_empty(), "an orphan decision installs nothing");
+        assert_eq!(max, 77, "the orphan commit raises the watermark");
+
+        // An orphan abort alone raises nothing.
+        let seg = [
+            header(LAYOUT_WAVES08_UNIFIED, 3),
+            control(KIND_ABORT_DECISION, b"gone-a", b"", 0),
+        ]
+        .concat();
+        let p = write(dir.path(), "unified-wal-3.log", &seg);
+        let mut txns = Prepares::default();
+        collect(&p, Layout::Unified, 3, ALL, Some(&mut txns)).unwrap();
+        let (recs, max) = txns.finish(|_| None, 0).unwrap();
+        assert!(recs.is_empty());
+        assert_eq!(max, 0);
+    }
+
     #[test]
     fn prepares_resolve_by_their_decisions() {
         let dir = tempfile::tempdir().unwrap();
@@ -1309,10 +1371,13 @@ mod tests {
             matches!(&recs[2], ReplayRecord::RangeDelete { start, end, seq: 40 } if *start == pk(y, b"b") && *end == pk(y, b"d"))
         );
 
-        // A decision for a prepare the log never holds, a double prepare, a
+        // A decision read before its own prepare, a double prepare, a
         // contradicting decision and a damaged body are corruption.
         let cases = [
-            vec![control(KIND_COMMIT_DECISION, b"t9", b"", 5)],
+            vec![
+                control(KIND_COMMIT_DECISION, b"t9", b"", 5),
+                control(KIND_PREPARE, b"t9", &committed, 0),
+            ],
             vec![
                 control(KIND_PREPARE, b"t1", &committed, 0),
                 control(KIND_PREPARE, b"t1", &committed, 0),
