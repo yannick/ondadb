@@ -391,3 +391,76 @@ fn a_managed_fixture_reads_at_every_retained_sequence() {
     opts.managed_mode = true;
     assert_eq!(ondadb::DB::open(opts).map(|_| ()).unwrap_err().kind(), "invalid_args");
 }
+
+/// A decision whose prepare frame no surviving generation carries is a no-op
+/// in wavesdb's native profile too (yolodb-format epoch1.md § Kinds 16–18): a
+/// prepare's generation is retired before its decision's, so a later undecided
+/// prepare, or a crash between the two unlinks, leaves one. The
+/// `unified-prepared` fixture gets a later generation holding an orphan commit
+/// and an orphan abort, as wavesdb's own frames: the read-only open succeeds,
+/// every family scans exactly as wavesdb read it back, and the orphan commit's
+/// sequence raises the recovered watermark.
+#[cfg(feature = "waves08")]
+#[test]
+fn an_orphan_decision_is_a_no_op() {
+    use ondadb::encoding::{append_u32, append_uvarint, checksum};
+    use ondadb::format::wal_segment::{HEADER_LEN, LAYOUT_WAVES08_UNIFIED, MAGIC, VERSION};
+    let control = |kind: u64, id: &[u8], seq: u64| -> Vec<u8> {
+        // wavesdb's envelope frame (marker 0xff, schema 1) of one extended
+        // record: kind, no modifiers, family 0, the id as key, no value.
+        let mut p = vec![0xffu8];
+        for v in [1, 1, 0, kind, 0, 0, id.len() as u64] {
+            append_uvarint(&mut p, v);
+        }
+        p.extend_from_slice(id);
+        append_uvarint(&mut p, 0);
+        append_uvarint(&mut p, seq);
+        let mut f = Vec::new();
+        append_u32(&mut f, p.len() as u32);
+        append_u32(&mut f, checksum(&p));
+        f.extend_from_slice(&p);
+        f
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    copy_dir(&fixture_root().join("unified-prepared").join("db"), &dir);
+    let mut seg = vec![0u8; HEADER_LEN];
+    seg[..8].copy_from_slice(&MAGIC);
+    seg[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    seg[12] = LAYOUT_WAVES08_UNIFIED;
+    seg[16..24].copy_from_slice(&2u64.to_le_bytes());
+    let crc = checksum(&seg[..28]);
+    seg[28..].copy_from_slice(&crc.to_le_bytes());
+    const ORPHAN_COMMIT_SEQ: u64 = 1_000_000;
+    seg.extend(control(ondadb::format::KIND_COMMIT_DECISION, b"orphan-commit", ORPHAN_COMMIT_SEQ));
+    seg.extend(control(ondadb::format::KIND_ABORT_DECISION, b"orphan-abort", 0));
+    std::fs::write(dir.join("unified-wal-2.log"), &seg).unwrap();
+
+    let expected: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture_root().join("unified-prepared").join("expected.json")).unwrap(),
+    )
+    .unwrap();
+    let db = open_read_only(&dir).unwrap_or_else(|e| panic!("the orphan decisions refused the open: {e:?}"));
+    for (cf_name, want) in expected.as_object().unwrap() {
+        let cf = db.get_column_family(cf_name).unwrap();
+        let snap = db.snapshot();
+        let mut it = snap.new_iterator(&cf);
+        it.seek_to_first();
+        let mut h = Sha256::new();
+        let mut rows = 0u64;
+        while it.valid() {
+            h.update(format!("{}={}\n", hex(it.key()), hex(it.value())));
+            rows += 1;
+            it.next();
+        }
+        assert!(it.err().is_none(), "{cf_name}: {:?}", it.err());
+        assert_eq!(rows, want["rows"].as_u64().unwrap(), "{cf_name}: rows");
+        assert_eq!(hex(&h.finalize()), want["sha256"].as_str().unwrap(), "{cf_name}: digest");
+    }
+    assert!(
+        db.visible_seq() >= ORPHAN_COMMIT_SEQ,
+        "the orphan commit did not raise the watermark: {}",
+        db.visible_seq()
+    );
+    db.close().unwrap();
+}

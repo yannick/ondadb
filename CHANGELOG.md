@@ -322,6 +322,18 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   and without the edit log.
   As before, a clear removes the family's `detached/` parts, as a drop does
   (test: `parts::clear_removes_the_detached_part_directory`).
+- **A read-only open of a native wavesdb directory no longer refuses a
+  decision whose prepare frame is gone.** wavesdb retires a prepare's WAL
+  generation before its decision's, so a later undecided prepare, or a crash
+  between the two unlinks, leaves such a decision, and `waves08` replay
+  (`Prepares::fold`) refused the directory as `Corruption` ("a decision names
+  …, which this log never prepared"). It is now a no-op, as in the common
+  profile (yolodb-format `epoch1.md` § Kinds 16–18): a commit raises the
+  recovered watermark and an abort does nothing. A decision read before its
+  own prepare is still `Corruption`. Tests:
+  `wavesdb_epoch1_fixtures::an_orphan_decision_is_a_no_op` (the
+  `unified-prepared` fixture with a later generation of an orphan commit and
+  abort, read-only open and scan) and `waves08::wal::tests::an_orphan_decision_is_a_no_op`.
 
 ### Added
 
