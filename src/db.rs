@@ -3683,14 +3683,42 @@ fn finish_open(
     receivers: WorkerReceivers,
 ) -> Result<()> {
     if inner.opts.read_only {
-        return Ok(());
+        // A level >= 1 whose spans meet would be read wrong (a point read
+        // consults the table to a key's left for covering fragments), and a
+        // read-only open may not repair it: refuse it instead.
+        return refuse_overlapping_levels(inner);
     }
     ensure_instance_nonce(inner)?;
     ensure_wal_floor(inner)?;
     // The sweep must run after recovery and before workers, so no move races
     // the manifest-as-source-of-truth cleanup.
     sweep_move_orphans(inner, manifest);
+    // Before any read or write is served and before a worker could compact.
+    repair_overlapping_levels(inner)?;
     spawn_workers(inner, receivers.flush, receivers.compact);
+    Ok(())
+}
+
+/// Refuse a directory one of whose families has a level >= 1 whose tables'
+/// spans meet (`compaction::overlapping_runs`): yoloDB epoch 1 requires every
+/// level >= 1 to be span-disjoint, and a read-only open cannot repair it.
+fn refuse_overlapping_levels(inner: &Arc<DbInner>) -> Result<()> {
+    let cfs: Vec<Arc<ColumnFamily>> = inner.cfs.read().values().cloned().collect();
+    for cf in &cfs {
+        if let Some(message) = crate::compaction::describe_overlapping_level(cf) {
+            return Err(OndaError::Corruption(message));
+        }
+    }
+    Ok(())
+}
+
+/// Repair every family's span-overlapping levels
+/// ([`crate::compaction::repair_overlapping_levels`]) at a read-write open.
+fn repair_overlapping_levels(inner: &Arc<DbInner>) -> Result<()> {
+    let cfs: Vec<Arc<ColumnFamily>> = inner.cfs.read().values().cloned().collect();
+    for cf in &cfs {
+        crate::compaction::repair_overlapping_levels(inner, cf)?;
+    }
     Ok(())
 }
 
