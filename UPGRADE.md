@@ -366,6 +366,11 @@ New APIs; nothing existing changed signature:
   - A directory holding a `MANIFEST` and no marker refuses the freeze with
     `Exists`.
 
+- **Moves write a local destination through `<name>.move-tmp`**, renamed into
+  place, and a deletion that was queued before a part moved back no longer
+  takes the moved-back copy. A crash can leave a `.move-tmp` file; the next
+  read-write open removes it.
+
 ### Checkpoints and backups (D-Q1)
 
 - **No copy carries the instance nonce any more**: local checkpoints,
@@ -402,6 +407,87 @@ New APIs; nothing existing changed signature:
 of a family with a large memtable therefore takes longer. Commits to the
 family that arrive during the clear fail with `NotFound`, as through a stale
 handle.
+
+A clear also takes the family's detached parts with it across a crash
+(ondaDB #94; yoloDB `epoch1.md` § A clear's detached parts, yolodb-format #50
+and #52). Before its edit it renames `<cfdir>/detached` to
+`detached.clearing-<witness>`, and the next read-write open either removes
+that journal (the clear committed) or renames it back (it did not), so a
+reopen holds the cleared family without its parts or the old family with
+them, never both. What to check:
+
+- **Part operations racing a clear are refused.** A `detach_part`,
+  `attach_part`, `attach_part_by_ref` or ingestion that waited for a clear
+  finds the family retiring and fails with `NotFound`, as through a stale
+  handle; retry it against the new incarnation if you meant to.
+- **A `detached.clearing-*` directory is the engine's.** Do not remove or
+  rename it by hand. Two of them in one family, or one that would be renamed
+  back beside a live `detached/`, is `Corruption` at open. A read-only open
+  leaves it alone.
+- **Settle a crashed clear with 0.24 before rolling back.** An older binary
+  does not know the journal: after a crash inside a clear it neither removes
+  the parts nor puts them back. Open the directory read-write once with 0.24
+  (or with wavesdb 0.24, which resolves the same journal) first.
+- A drop still removes its directory, `detached/` included, after its edit;
+  a crash in between leaves an unowned directory on disk. That is a known
+  gap, storage only.
+
+### Range deletes, partitions and comparators
+
+- **A partitioned family whose comparator is not bytewise refuses range
+  deletes, in both directions.** `delete_range` on such a family is
+  `InvalidArgs`, and so is adding a partition rule to a family that already
+  holds range tombstones. Its partitions have no byte bounds a fragment could
+  carry, so a stamped part could otherwise carry fragments past its partition.
+  Bytewise families are unaffected.
+- **A stamped table's range fragments lie in its partition.** Compaction now
+  clips fragments at partition regions, and pieces outside an output's
+  points go to fragments-only tables of their own region. Through 0.23, a
+  part detached while a snapshot or a discard floor kept a fragment at the
+  bottom could carry it past its partition and delete keys of the database it
+  was attached to. Parts exported by 0.23 under those conditions should be
+  re-exported from 0.24.
+- **Point reads no longer return a version a range delete removed** below a
+  level's first table: such fragments now get a fragments-only table.
+- **Every level ≥ 1 must be span-disjoint, fragments included** (yoloDB
+  epoch1.md, the spec rule from yolodb-format #47). A level that breaks it
+  (wavesdb's compat writer before 0.24 could produce one) is repaired by the
+  next read-write open, before it serves anything, and refused as
+  `Corruption` by a read-only open, which writes nothing (ondaDB #92). Open
+  such a directory read-write once with 0.24 before serving it read-only.
+  - A 0.9 directory with such a level (ondaDB before 0.20.1 could leave one)
+    still upgrades: the upgrade reads and verifies without the check, and the
+    read-write open after the swap repairs it. A read-only open of the 0.9
+    directory refuses it and names the upgrade.
+  - A directory of wavesdb's own bodies opens read-only only, so one with
+    such a level is refused until wavesdb 0.24 repairs it.
+  - A run that holds a foreign mount keeps the mount; the repair moves the
+    run's other tables to L0.
+
+### Prepared transactions
+
+A prepared-transaction id now stays spent for as long as any decision naming
+it is still in a WAL generation on disk, in the process that decided it and
+after a reopen (ondaDB #93). Three answers change:
+
+| Call | Through 0.23 | 0.24 |
+|---|---|---|
+| `Txn::prepare` of an id decided before a reopen, its decision still on disk | accepted; the next recovery could pair it with the old decision and lose it | `Exists` |
+| `commit_prepared` / `abort_prepared` retried after a reopen, same verb as the decision | `NotFound` | `Ok` |
+| the opposite verb (`commit_prepared` of an aborted id, `abort_prepared` of a committed one) | `Ok` in-process, `NotFound` after a reopen | `Conflict` |
+
+Once every generation naming the id is unlinked, it is free again and both
+calls answer `NotFound`, as before. A coordinator that reused ids quickly
+should either use fresh ids or treat `Exists` as "still settling". A
+directory an older binary left with a reused id recovers the newer prepare
+undecided, with its own writeset.
+
+### Reading wavesdb directories
+
+A read-only open of a native wavesdb directory no longer refuses a decision
+whose prepare frame is gone, which wavesdb leaves when it retires a prepare's
+WAL generation before its decision's. It is a no-op, as in the common
+profile.
 
 ## Range deletes in the unified layout (0.23.0)
 
