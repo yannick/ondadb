@@ -1044,6 +1044,25 @@ Ordering obligations:
 
 FIFO is the queue's discipline but not a correctness requirement: file ids are
 never reused, so no retirement can depend on an earlier one having run.
+
+**Paths are reused, by part moves.** A table keeps its id across a move and
+every tier names its files by id, so a part moved away and back is written to
+the paths its first move's source deletion names, and that deletion may still
+be queued (paused, or behind the worker). Every deferred deletion therefore
+checks two things when it runs, not when it is queued:
+
+- **`MoveClaims`**: a move claims each destination path before writing it,
+  and a deletion skips a path claimed after the deletion was queued. This is
+  what protects an object on a remote tier, which has no identity to compare.
+  Claims are dropped once no queued deletion predates them.
+- **Identity**: a local deletion records the file's (device, inode) when it is
+  queued and skips another file under the name. A move writes a local
+  destination to `<name>.move-tmp` and renames it into place, so a re-created
+  path is always another inode; it never truncates a file a reader or a queued
+  deletion still names.
+
+Either guard alone keeps a local file; both are kept so a remote object and a
+local file each have one that does not depend on the other.
 ### Compaction span workers and their permit pool (0.8)
 
 `Options::max_subcompactions` (default `1`) lets **one** compaction job split

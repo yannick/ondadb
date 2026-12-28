@@ -143,6 +143,111 @@ struct PublishState {
 /// is the documented floor.
 pub const DELETE_METADATA_BYTES: u64 = 4096;
 
+/// Which paths part moves have written to, and when.
+///
+/// File ids are never reused, but a table keeps its id across a part move and
+/// every tier names its files by id: a part moved away and moved back is
+/// written to exactly the path its first move's source deletion names. That
+/// deletion is queued at the first move's commit and runs later — when a
+/// deletion pause (checkpoint, backup, detach, export, freeze) ends, or when
+/// the pacing worker reaches it — and used to unlink the live copy then.
+///
+/// A move claims every destination path before it writes any of them
+/// ([`DbInner::claim_move_destinations`]). A deletion records the epoch it was
+/// queued at, and when it runs it skips a path claimed after that: what is
+/// there now is a later move's copy, which the catalog names (or a failed
+/// move's debris, which the open-time sweep collects). A deletion queued after
+/// the claim is a real retirement of the new copy and runs.
+///
+/// A claim only matters to deletions queued before it, so it is dropped once
+/// every such deletion has run: `outstanding` counts the deletions not yet
+/// run by the epoch they were queued at, which bounds the map by what is
+/// queued rather than by every path ever moved.
+#[derive(Debug, Default)]
+pub(crate) struct MoveClaims {
+    epoch: AtomicU64,
+    inner: Mutex<MoveClaimsInner>,
+}
+
+#[derive(Debug, Default)]
+struct MoveClaimsInner {
+    claims: HashMap<String, u64>,
+    outstanding: BTreeMap<u64, usize>,
+}
+
+impl MoveClaimsInner {
+    /// Drop the claims no outstanding deletion predates.
+    fn prune(&mut self) {
+        let oldest = self.outstanding.keys().next().copied().unwrap_or(u64::MAX);
+        self.claims.retain(|_, e| *e > oldest);
+    }
+}
+
+impl MoveClaims {
+    /// Register a deletion queued now, and return the epoch it records.
+    fn enqueue(&self) -> u64 {
+        let mut inner = self.inner.lock();
+        let e = self.epoch.load(Ordering::SeqCst);
+        *inner.outstanding.entry(e).or_default() += 1;
+        e
+    }
+
+    /// A deletion queued at `queued_at` ran (or was skipped).
+    fn done(&self, queued_at: u64) {
+        let mut inner = self.inner.lock();
+        if let Some(n) = inner.outstanding.get_mut(&queued_at) {
+            *n -= 1;
+            if *n == 0 {
+                inner.outstanding.remove(&queued_at);
+            }
+        }
+        inner.prune();
+    }
+
+    /// Mark `path` as written by a move from now on.
+    pub(crate) fn claim(&self, path: &str) {
+        let mut inner = self.inner.lock();
+        let e = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        inner.claims.insert(path.to_string(), e);
+        inner.prune();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len_for_tests(&self) -> usize {
+        self.inner.lock().claims.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_for_tests(&self) -> u64 {
+        self.enqueue()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn done_for_tests(&self, queued_at: u64) {
+        self.done(queued_at)
+    }
+
+    /// Whether a move claimed `path` after `queued_at`.
+    fn claimed_after(&self, path: &str, queued_at: u64) -> bool {
+        self.inner.lock().claims.get(path).is_some_and(|&e| e > queued_at)
+    }
+}
+
+/// A local file's identity (device, inode), the second guard on a deferred
+/// unlink: a move writes its local destination through a scratch file renamed
+/// into place, so a path re-created after the deletion was queued names
+/// another inode.
+#[cfg(unix)]
+fn file_identity(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &str) -> Option<(u64, u64)> {
+    None
+}
+
 /// One file to retire, and what its removal is charged.
 #[derive(Debug)]
 struct DeleteTask {
@@ -152,10 +257,36 @@ struct DeleteTask {
     /// The backend holding `path` when it is not a local file — an object on a
     /// remote tier a part was demoted off. `None` is a plain local unlink.
     storage: Option<Arc<dyn crate::storage::Storage>>,
+    /// The move claims and the epoch this deletion was queued at
+    /// ([`MoveClaims`]): a path a move claimed since is not this deletion's.
+    claims: Option<(Arc<MoveClaims>, u64)>,
+    /// A local file's identity when the deletion was queued; `None` for an
+    /// object, or a file that was already gone.
+    ident: Option<(u64, u64)>,
 }
 
 impl DeleteTask {
     fn run(&self) {
+        self.unlink();
+        if let Some((claims, queued_at)) = &self.claims {
+            claims.done(*queued_at);
+        }
+    }
+
+    fn unlink(&self) {
+        if let Some((claims, queued_at)) = &self.claims {
+            if claims.claimed_after(&self.path, *queued_at) {
+                return;
+            }
+        }
+        if self.storage.is_none() {
+            if let Some(ident) = self.ident {
+                if file_identity(&self.path) != Some(ident) {
+                    // Gone, or another file under the name now.
+                    return;
+                }
+            }
+        }
         match &self.storage {
             Some(storage) => {
                 let _ = storage.delete(&self.path);
@@ -479,6 +610,10 @@ pub struct DbInner {
     manifest_persists: AtomicU64,
 
     file_deletion: FileDeletionState,
+
+    /// Paths part moves wrote, checked by every deferred deletion
+    /// ([`MoveClaims`]).
+    pub(crate) move_claims: Arc<MoveClaims>,
 
     workers: Mutex<Vec<JoinHandle<()>>>,
 
@@ -2463,10 +2598,13 @@ impl DbInner {
         if crate::util::fault::check(crate::util::fault::Call::Unlink).is_err() {
             return false;
         }
+        let ident = if storage.is_none() { file_identity(path) } else { None };
         let task = DeleteTask {
             path: path.to_string(),
             bytes: bytes.max(DELETE_METADATA_BYTES),
+            claims: Some((self.move_claims.clone(), self.move_claims.enqueue())),
             storage,
+            ident,
         };
         let mut paused = self.file_deletion.paused.lock();
         if paused.disabled > 0 {
@@ -3030,6 +3168,7 @@ fn build_db_inner(
         enable_mu: Mutex::new(()),
         manifest_persists: AtomicU64::new(0),
         file_deletion: FileDeletionState::new(opts),
+        move_claims: Arc::new(MoveClaims::default()),
         workers: Mutex::new(Vec::new()),
         lock_file: Mutex::new(Some(lock_file)),
         format_upgrade: Mutex::new(None),
@@ -5175,6 +5314,16 @@ fn sweep_cf_location(
         return;
     };
     for name in names {
+        // A move's scratch copy, renamed over its destination when complete:
+        // one left here is a move that crashed before the rename, and the
+        // catalog never names it.
+        if name
+            .strip_suffix(crate::parts::MOVE_SCRATCH_SUFFIX)
+            .is_some_and(|stem| parse_sst_file_id(stem).is_some())
+        {
+            let _ = storage.delete(&format!("{dir}/{name}"));
+            continue;
+        }
         let Some(id) = parse_sst_file_id(&name) else {
             continue;
         };

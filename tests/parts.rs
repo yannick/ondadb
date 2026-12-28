@@ -2063,3 +2063,77 @@ fn clear_removes_the_detached_part_directory() {
         db.close().unwrap();
     }
 }
+
+/// Holds every obsolete-file deletion at the pacing worker until opened; every
+/// other IO class passes.
+#[derive(Debug, Default)]
+struct DeleteGate {
+    open: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl DeleteGate {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+impl ondadb::ioctrl::IoLimiter for DeleteGate {
+    fn charge(&self, class: ondadb::ioctrl::IoClass, _bytes: u64) {
+        if class != ondadb::ioctrl::IoClass::ObsoleteDelete {
+            return;
+        }
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+
+    fn cancel(&self) {
+        self.open();
+    }
+}
+
+/// A part moved away and back while the paced deletion worker is behind: the
+/// first move's source deletion is still queued when the move back writes the
+/// same paths, and must not take the live copy when the worker reaches it.
+#[test]
+fn move_back_while_the_paced_delete_worker_is_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold = tempfile::tempdir().unwrap();
+    let gate = Arc::new(DeleteGate::default());
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::new("cold", cold.path().to_str().unwrap())];
+    opts.obsolete_delete_bytes_per_second = 1 << 30;
+    opts.io_limiter = Some(gate.clone());
+    let db = DB::open(opts.clone()).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    let big = vec![b'v'; 2048];
+    for i in 0..20u32 {
+        db.put(&cf, format!("img/{i:03}").as_bytes(), &big, Duration::ZERO)
+            .unwrap();
+        db.put(&cf, format!("etc/{i:03}").as_bytes(), &big, Duration::ZERO)
+            .unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+    db.move_part_to_default_tier(&cf, "img").unwrap();
+    // The worker holds the deletions of the cold copies; move back onto them.
+    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+    gate.open();
+    db.close().unwrap(); // drains the worker
+
+    let db = DB::open(opts).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    for i in 0..20u32 {
+        let k = format!("img/{i:03}");
+        assert_eq!(
+            db.get(&cf, k.as_bytes()).unwrap_or_else(|e| panic!("{k}: {e:?}")),
+            big,
+            "{k}"
+        );
+    }
+    db.close().unwrap();
+}

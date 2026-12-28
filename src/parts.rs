@@ -1840,6 +1840,11 @@ impl crate::db::DbInner {
                     format!("{dest_cf_dir}/{}.vlog", h.meta.id),
                 ),
             };
+            // Claimed before the first byte: a deletion queued earlier for
+            // either path — this part's own source from an earlier move away —
+            // must not take the copy written now (`db::MoveClaims`).
+            self.move_claims.claim(&dst_klog);
+            self.move_claims.claim(&dst_vlog);
             object_index += 1;
             copy_to_storage(&src_storage, &src_klog, &dst_klog, &dest_storage, || {
                 observe_move(
@@ -2289,7 +2294,13 @@ fn copy_to_storage(
     use std::io::Write as _;
     let src = src_storage.open_read(from)?;
     let len = src.size()?;
-    let mut dst = storage.create(to)?;
+    // A local destination is written beside its name and renamed into place,
+    // never truncated and rewritten: the path may still hold this part's own
+    // file from before an earlier move away, open in a reader or named by a
+    // deferred deletion that records its identity. Object stores replace a
+    // key atomically.
+    let scratch = (!storage.is_object_store()).then(|| format!("{to}{MOVE_SCRATCH_SUFFIX}"));
+    let mut dst = storage.create(scratch.as_deref().unwrap_or(to))?;
     let mut buf = vec![0u8; HASH_CHUNK.min(len.max(1) as usize)];
     let mut off = 0u64;
     while off < len {
@@ -2300,8 +2311,19 @@ fn copy_to_storage(
     }
     copied()?;
     dst.finish()?;
+    if let Some(scratch) = scratch {
+        storage.rename(&scratch, to)?;
+        if let Some(dir) = std::path::Path::new(to).parent() {
+            crate::util::sync_dir(dir)?;
+        }
+    }
     Ok(())
 }
+
+/// The suffix of a move's local scratch copy (`<id>.klog.move-tmp`), renamed
+/// over its destination once complete. A crash leaves it; the open-time sweep
+/// removes it.
+pub(crate) const MOVE_SCRATCH_SUFFIX: &str = ".move-tmp";
 
 /// The reserved name of the implicit default tier (the database directory).
 const DEFAULT_TIER_NAME: &str = "ssd";
@@ -2769,5 +2791,135 @@ mod derived_partition_tests {
         }
         db.flush_memtable(&cf).unwrap();
         let _ = db.compact(&cf);
+    }
+}
+
+/// A part moved away and back again lands under the names its first move's
+/// source deletion names (a table keeps its id, and tiers name files by id).
+/// That deletion is queued; when it runs after the move back it must not take
+/// the live copy (`db::MoveClaims`). The pacing-worker route is in
+/// `tests/parts.rs` (`move_back_while_the_paced_delete_worker_is_behind`).
+#[cfg(test)]
+mod move_back_tests {
+    use std::time::Duration;
+
+    use crate::{ColumnFamilyConfig, Options, PartitionRule, TierDef, DB};
+
+    fn parts_db(dir: &str, cold: &str) -> (Options, DB) {
+        let mut opts = Options::new(dir);
+        opts.tiers = vec![TierDef::new("cold", cold)];
+        let db = DB::open(opts.clone()).unwrap();
+        (opts, db)
+    }
+
+    fn fill(db: &DB) -> std::sync::Arc<crate::ColumnFamily> {
+        let cfg = ColumnFamilyConfig {
+            partition_rules: vec![PartitionRule { prefix: b"img/".to_vec(), name: "img".into() }],
+            l1_file_count_trigger: 1,
+            ..ColumnFamilyConfig::default()
+        };
+        let cf = db.create_column_family("parts", cfg).unwrap();
+        for i in 0..30 {
+            db.put(&cf, format!("img/{i:03}").as_bytes(), &[b'p'; 2048], Duration::ZERO).unwrap();
+            db.put(&cf, format!("etc/{i:03}").as_bytes(), &[b'e'; 2048], Duration::ZERO).unwrap();
+        }
+        db.flush_memtable(&cf).unwrap();
+        db.compact(&cf).unwrap();
+        cf
+    }
+
+    fn check(db: &DB, cf: &std::sync::Arc<crate::ColumnFamily>, when: &str) {
+        for i in 0..30 {
+            let k = format!("img/{i:03}");
+            let v = db.get(cf, k.as_bytes()).unwrap_or_else(|e| panic!("{when}: {k}: {e:?}"));
+            assert_eq!(v, vec![b'p'; 2048], "{when}: {k}");
+        }
+    }
+
+    /// Both directions under a deletion pause (a checkpoint, backup, detach,
+    /// export or freeze running meanwhile): a named tier and back, and the
+    /// default tier and back.
+    #[test]
+    fn a_part_moved_back_during_a_deletion_pause_keeps_its_files() {
+        for start_on_tier in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cold = tempfile::tempdir().unwrap();
+            let (opts, db) = parts_db(dir.path().to_str().unwrap(), cold.path().to_str().unwrap());
+            let cf = fill(&db);
+            if start_on_tier {
+                db.move_part_to_tier(&cf, "img", "cold").unwrap();
+            }
+            {
+                let _pause = db.inner.pause_deletions();
+                if start_on_tier {
+                    db.move_part_to_default_tier(&cf, "img").unwrap();
+                    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+                } else {
+                    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+                    db.move_part_to_default_tier(&cf, "img").unwrap();
+                }
+            }
+            db.inner.drain_deletions();
+            check(&db, &cf, "before reopen");
+            db.close().unwrap();
+            let db = DB::open(opts).unwrap();
+            let cf = db.get_column_family("parts").unwrap();
+            check(&db, &cf, "after reopen");
+            db.close().unwrap();
+        }
+    }
+
+    /// An object has no identity to compare, so for a tier object the claim
+    /// alone keeps a deletion queued before the move back off the new copy.
+    #[test]
+    fn a_claim_protects_a_queued_object_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        let storage = db.inner.ctx.tiers.storage_for(None);
+        let path = dir.path().join("98.klog");
+        let path = path.to_str().unwrap().to_string();
+        std::fs::write(&path, b"old").unwrap();
+        {
+            let _pause = db.inner.pause_deletions();
+            db.inner.remove_tier_file(storage.clone(), &path, 3);
+            db.inner.move_claims.claim(&path);
+            std::fs::write(&path, b"new").unwrap();
+        }
+        db.inner.drain_deletions();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new", "the queued deletion took the claimed copy");
+        db.close().unwrap();
+    }
+
+    /// Claims are bounded by what is queued: with no deletion outstanding a
+    /// claim is dropped at once, and one a queued deletion predates goes when
+    /// that deletion has run.
+    #[test]
+    fn claims_are_dropped_once_no_queued_deletion_predates_them() {
+        let claims = crate::db::MoveClaims::default();
+        for i in 0..1000 {
+            claims.claim(&format!("/t/{i}.klog"));
+        }
+        assert_eq!(claims.len_for_tests(), 0);
+        let q = claims.enqueue_for_tests();
+        claims.claim("/t/x.klog");
+        assert_eq!(claims.len_for_tests(), 1);
+        claims.done_for_tests(q);
+        assert_eq!(claims.len_for_tests(), 0);
+    }
+
+    /// A deletion queued after a move claimed its path is a real retirement
+    /// of the new copy, and runs.
+    #[test]
+    fn a_deletion_queued_after_the_claim_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        let path = dir.path().join("99.klog");
+        let path = path.to_str().unwrap();
+        db.inner.move_claims.claim(path);
+        std::fs::write(path, b"x").unwrap();
+        db.inner.remove_sst_file(path, 1);
+        db.inner.drain_deletions();
+        assert!(!std::path::Path::new(path).exists(), "a deletion queued after the claim was skipped");
+        db.close().unwrap();
     }
 }
