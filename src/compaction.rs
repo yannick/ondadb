@@ -1497,7 +1497,9 @@ struct CompactionOutputBuilder<'a> {
     /// span's own lower edge.
     ///
     /// **This is the clipping rule.** Output `o_i` owns
-    /// `[o_i.min_key, o_{i+1}.min_key)`, with the first extended down to the
+    /// `[o_i.min_key, o_{i+1}.min_key)`, with what lies below the first output's
+    /// first key in a fragments-only table of its own (`finish_current`), the
+    /// first extended down to the
     /// span's lower edge and the last up to its upper edge. The intervals are
     /// disjoint and ordered by `min_key`, which is exactly what level->=1 point
     /// disjointness already guarantees — so `find_overlapping`'s binary search,
@@ -1623,6 +1625,16 @@ impl<'a> CompactionOutputBuilder<'a> {
             self.emit_fragment_tables(before)?;
             self.close_output(current, kept)?;
             self.emit_fragment_tables(after)?;
+        } else if let Some(first) = current.first_key.clone() {
+            // Nothing below the first point key here either: the first
+            // output of a job owns from the job span's lower edge, and a
+            // point read looks for a covering fragment only in the table to
+            // the key's left, which below a level's first table is none. The
+            // pieces below go to a fragments-only table of their own.
+            let below = clip_fragments(self.cmp, &owned, None, Some(&first));
+            let kept = clip_fragments(self.cmp, &owned, Some(&first), None);
+            self.write_fragment_table(None, below)?;
+            self.close_output(current, kept)?;
         } else {
             self.close_output(current, owned)?;
         }
@@ -1850,9 +1862,11 @@ impl<'a> CompactionOutputBuilder<'a> {
             .map(<[u8]>::to_vec);
         if self.current.is_none() {
             self.open_output(partition)?;
-            if let (Some(current), Some((lo, _))) = (self.current.as_mut(), &region) {
-                current.hull_lo = lo.clone();
+            if let Some(current) = self.current.as_mut() {
                 current.first_key = Some(key.to_vec());
+                if let Some((lo, _)) = &region {
+                    current.hull_lo = lo.clone();
+                }
             }
         }
         let current = self.current.as_mut().expect("output opened above");
@@ -6217,6 +6231,48 @@ mod tests {
         ingestion.finish().unwrap();
         assert_eq!(db.get(&cf, b"c/3").unwrap(), b"new");
         assert!(matches!(db.get(&cf, b"c/4"), Err(crate::OndaError::NotFound)), "the ingested c/4 is older than the range delete");
+        db.close().unwrap();
+    }
+
+    /// A non-bottom job's first output owns from the job span's lower edge, so
+    /// it used to keep fragments below its first point key. A point read looks
+    /// for a covering fragment only in the table to the key's left (the gap
+    /// owner), which for a key below a level's first table is no table at all:
+    /// the older version deeper down came back, while scans hid it.
+    #[test]
+    fn a_non_bottom_output_keeps_no_fragment_below_its_first_key() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::DB::open(crate::Options::new(dir.path().to_str().unwrap())).unwrap();
+        db.enable_format_capabilities(crate::format::CAP_RANGE_DELETES).unwrap();
+        let cf = db.create_column_family("data", crate::ColumnFamilyConfig::default()).unwrap();
+        let step = |level: usize| {
+            // As the manual sweep holds them: no background job runs beside.
+            let _mu = cf.compact_mu.lock();
+            let _range = cf.range_locks.acquire_blocking(crate::range_lock::KeyRange::all());
+            super::compact_level(&db.inner, &cf, level).unwrap();
+        };
+        // b, old, two levels down.
+        db.put(&cf, b"b", b"old", Duration::ZERO).unwrap();
+        // And z beside it, so no excise retires that table whole.
+        db.put(&cf, b"z", b"z", Duration::ZERO).unwrap();
+        db.flush_memtable(&cf).unwrap();
+        step(0);
+        step(1);
+        // m, and a delete of [a, c), pushed into the level above b's: not
+        // the bottom, so the range is kept, in the table holding m.
+        db.put(&cf, b"m", b"new", Duration::ZERO).unwrap();
+        db.delete_range(&cf, b"a", b"c").unwrap();
+        db.flush_memtable(&cf).unwrap();
+        step(0);
+        let levels = cf.table_metadata();
+        assert!(levels.len() >= 3 && !levels[1].is_empty() && !levels[2].is_empty(), "layout: {levels:?}");
+        assert!(matches!(db.get(&cf, b"b"), Err(crate::OndaError::NotFound)), "b came back from under the range delete");
+        assert_eq!(db.get(&cf, b"m").unwrap(), b"new");
+        let txn = db.begin();
+        let mut it = txn.new_iterator(&cf);
+        it.seek_to_first();
+        assert!(it.valid() && it.key() == b"m");
         db.close().unwrap();
     }
 }

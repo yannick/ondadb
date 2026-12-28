@@ -11,6 +11,14 @@ entries below cite).
 
 ### Fixed
 
+- **A point read could return a version a range delete had removed.** A
+  compaction's first output owned its fragments from the job span's lower
+  edge, so it kept pieces below its first point key; a point read looks for a
+  covering fragment only in the table to the key's left, which below a
+  level's first table is none, and it returned the older version underneath
+  while a scan hid the key. Those pieces now go to a fragments-only table of
+  their own (`compaction::tests::a_non_bottom_output_keeps_no_fragment_below_its_first_key`).
+
 - **`export_part` failed on a part of wavesdb's own bodies with separated
   values.** A read-only open of a wavesdb directory exported such a part by
   hashing `<id>.vlog`, which a native table does not have, and failed with

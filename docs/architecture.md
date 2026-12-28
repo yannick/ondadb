@@ -604,8 +604,8 @@ boundaries** (see § Partitions).
 
 **Range fragments (1.2)** are merged over the job span and re-fragmented over
 this span's boundaries, then each output takes the slice of them that falls in
-the interval it owns — `[o_i.min_key, o_{i+1}.min_key)`, with the first extended
-down to the job span and the last up to it. Clipping is what preserves level-≥1
+the interval it owns — `[o_i.min_key, o_{i+1}.min_key)`, with the last extended up to the job span and what lies below the first
+output's first key in a fragments-only table of its own. Clipping is what preserves level-≥1
 point disjointness, which `find_overlapping` and the read path's gap-owner rule
 depend on (`docs/formats.md` § Aux block). Consequences implemented explicitly:
 `gather_target` and `key_span` expand the job to the union of the inputs'

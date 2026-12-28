@@ -962,7 +962,7 @@ compaction merges its inputs' fragments over the job span and **clips** each
 output's copy to the interval that output owns:
 
 ```
-[ job.span_min , o_2.min_key )        for i = 1   (extended down to the job span)
+[ o_1.min_key  , o_2.min_key )        for i = 1
 [ o_i.min_key  , o_{i+1}.min_key )    for 1 < i < n
 [ o_n.min_key  , job.span_max ]       for i = n   (extended up to the job span)
 ```
@@ -972,6 +972,14 @@ Clipping is not an optimization. Level-≥1 point disjointness is what lets
 table per level; unclipped fragment bounds would let two adjacent tables both
 cover a key, and the search would return one of them arbitrarily — a covering
 tombstone would be missed and deleted data would resurrect.
+
+**Nothing below an output's first key.** The pieces of the job's fragments
+below its first output's first point key (`[job.span_min, o_1.min_key)`) go to
+a fragments-only table of their own, whose `min_key` and `max_key` are its
+first key. A point read looks for a covering fragment only in the table to the
+key's left (`ColumnFamily::gap_owner`); for a key below a level's first table
+that is no table, so a first output reaching down from its first key hid the
+key from scans while gets returned the older version underneath.
 
 **A bottom job that cuts on partitions clips at partition regions too**
 (yoloDB 0.24, spec `semantics.md` § Partitions and parts). Owned intervals
