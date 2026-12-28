@@ -666,6 +666,9 @@ pub mod cf_park {
         /// complete — the cut is taken and its flushes are in — before it
         /// copies the first file. Reached once per family of the plan.
         SnapshotBeforeCopy,
+        /// A per-family commit holding its writer slot, before its WAL append
+        /// (`ColumnFamily::apply_commit_with_ranges`).
+        CommitInWalAppend,
     }
 
     type Armed = (usize, Point, SyncSender<()>, Receiver<()>);
@@ -2499,6 +2502,44 @@ impl DbInner {
     /// before that, so one that names this family's tables paused before this
     /// drop could start, and one that pauses after this check cuts after the
     /// drop and does not name the family at all.
+    /// Remove what a cleared family's old incarnation left in the directory
+    /// it shares with the new one: its tables, through `retire_table_files`
+    /// (invariant 6: tier-aware, and deferred while a checkpoint or backup
+    /// has deletions paused), and its WAL segments, every generation below
+    /// `first_gen`, where the new incarnation's start, and its `detached/`
+    /// parts, as a drop removes them. Called only after the
+    /// clear's catalog change is durable; a crash before or during it leaves
+    /// tables the catalog no longer names, which the open sweeps, and
+    /// segments the clear's flush emptied.
+    pub(crate) fn remove_incarnation_files(&self, old: &ColumnFamily, first_gen: u64) {
+        for meta in old.snapshot_ssts() {
+            self.retire_table_files(old, &meta);
+        }
+        let Ok(entries) = std::fs::read_dir(old.dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(gen) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("wal-"))
+                .and_then(|n| n.split('.').next())
+                .and_then(|g| g.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if gen < first_gen {
+                // A WAL segment (or one of its stripes), never catalogued.
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // A clear, like a drop, takes the family's detached parts with it
+        // (yolodb-format `spec/semantics.md` § Clearing a family). They are
+        // second links of tables the catalog no longer names, so a checkpoint
+        // that pinned those tables keeps its own; directly, as the drop does.
+        let _ = std::fs::remove_dir_all(std::path::Path::new(old.dir()).join("detached"));
+    }
+
     fn remove_family_files(&self, cf: &ColumnFamily, name: &str) {
         let tables = cf.snapshot_ssts();
         cf.close_resources();
@@ -4144,6 +4185,18 @@ impl DB {
     ///
     /// [`DbInner::choose_unified_id`]: crate::db::DbInner::choose_unified_id
     pub fn clear_column_family(&self, name: &str) -> Result<Arc<ColumnFamily>> {
+        self.clear_column_family_observed(name, &|_| {})
+    }
+
+    /// [`clear_column_family`](Self::clear_column_family) reporting each
+    /// [`ClearPoint`] to `observe` as it is reached: the boundaries a crash
+    /// test kills the process at. A test lever, hence `doc(hidden)`.
+    #[doc(hidden)]
+    pub fn clear_column_family_observed(
+        &self,
+        name: &str,
+        observe: &dyn Fn(ClearPoint),
+    ) -> Result<Arc<ColumnFamily>> {
         if self.inner.opts.read_only {
             return Err(OndaError::ReadOnly("database is read-only".into()));
         }
@@ -4157,10 +4210,32 @@ impl DB {
             .ok_or(OndaError::NotFound)?;
         let cfg = old.effective_config();
         let cmp = comparator_for(&self.inner.opts, name, &cfg.comparator_name)?;
+        // Empty the family's own WAL before the edit. Its segments live in the
+        // directory the publish step wipes, *after* the edit is durable; a
+        // crash in between used to leave them for the reopen to replay into
+        // the family the catalog now says is empty, bringing back every
+        // unflushed write of the old incarnation. So: refuse further commits
+        // (rotation and flush still run), and flush through the ordinary path,
+        // which makes the flush's edit durable and only then removes the
+        // segments (invariant 1). A crash before the clear's edit then leaves
+        // the old family whole, its data in tables; one after it leaves only
+        // tables the catalog no longer names and an empty segment. Free when
+        // the memtable is empty: the rotation does not happen. Under the
+        // unified layout the family's own memtable is empty unless it predates
+        // `migrate_to_unified`, and its shared-store entries are kept out by
+        // the fresh id instead.
+        old.close_to_writes();
+        if let Err(e) = self.flush_own_memtable(&old) {
+            old.abort_retire();
+            return Err(e);
+        }
         // A prepared writeset names the family by its unified id; committing it
         // after the id changed would apply it to nobody. Last of the checks
         // that can refuse: it marks the family retiring.
-        self.inner.retire_unless_prepared(name, &old)?;
+        if let Err(e) = self.inner.retire_unless_prepared(name, &old) {
+            old.abort_retire();
+            return Err(e);
+        }
         // Never the old id: its entries are exactly what is being cleared.
         let unified_id = self.inner.choose_unified_id(name, &[old.id()]);
         // As in `drop_column_family`: nothing of the old family may still be
@@ -4180,23 +4255,35 @@ impl DB {
             ops.extend(unified_id_op(name, unified_id));
             Ok(VersionEdit::new(ops))
         };
-        // The wipe-and-recreate runs *inside* the publish step so the registry
-        // never shows a gap: a concurrent `get_column_family` sees either the
-        // full old family or the empty new one, which is this method's contract.
-        // `ColumnFamily::create` is the one fallible thing here; its error is
-        // carried out rather than swallowed, and the durable edit already says
-        // the family exists and is empty, so a reopen agrees with the catalog.
+        // The re-create runs *inside* the publish step so the registry never
+        // shows a gap: a concurrent `get_column_family` sees either the full
+        // old family or the empty new one, which is this method's contract.
+        // The new incarnation shares the old one's directory, its WAL starting
+        // one generation above the old one's newest. The old incarnation's
+        // files are removed only once `catalog_txn_built` has returned `Ok` —
+        // after the durable edit, and, without the edit log, after the durable
+        // snapshot, which that path writes *after* publishing (invariant 1).
+        // Removing them in here made a crash between the wipe and the snapshot
+        // leave a catalog naming tables that were gone. `ColumnFamily::create_at`
+        // is the one fallible thing here; its error is carried out rather than
+        // swallowed, and the catalog already says the family exists and is
+        // empty, so a reopen agrees with it.
+        let first_gen = old.wal_gen() + 1;
         let rebuilt: Mutex<Option<Result<Arc<ColumnFamily>>>> = Mutex::new(None);
         let publish = |p: &Publish| {
+            observe(ClearPoint::Publishing);
             self.inner.unregister_cf(name, p);
-            self.inner.remove_family_files(&old, name);
-            let made = ColumnFamily::create(
+            // The old WAL handle closes; its segments stay until the catalog
+            // change is durable (they hold nothing: the family was flushed).
+            old.close_resources();
+            let made = ColumnFamily::create_at(
                 self.inner.ctx.clone(),
                 name.to_string(),
                 self.inner.cf_dir(name),
                 cfg,
                 cmp,
                 unified_id,
+                first_gen,
             );
             if let Ok(cf) = &made {
                 self.inner.register_cf(cf, p);
@@ -4207,6 +4294,8 @@ impl DB {
             old.abort_retire();
             return Err(e);
         }
+        self.inner.remove_incarnation_files(&old, first_gen);
+        observe(ClearPoint::Wiped);
         let cf = rebuilt
             .lock()
             .take()
@@ -4239,6 +4328,24 @@ impl DB {
     /// Under the unified layout a family's writes live in the one shared
     /// memtable, so that is what is sealed and flushed: every family's
     /// pending writes reach their tables, not only this one's.
+    /// Flush `cf`'s own memtable and wait until every flush of it has
+    /// finished, its WAL segments removed: the first step of a clear (see
+    /// `clear_column_family_observed`). Not `flush_memtable`, which refuses a
+    /// family whose commits are closed and also flushes the shared store.
+    /// A flush whose catalog edit failed has fail-stopped the database, and
+    /// that is the error returned.
+    fn flush_own_memtable(&self, cf: &Arc<ColumnFamily>) -> Result<()> {
+        let _io = crate::ioctrl::scoped(crate::ioctrl::IoClass::Flush);
+        cf.rotate_memtable(true)?;
+        while cf.pending_flushes.load(Ordering::SeqCst) > 0 {
+            // Waiting for a flush in flight, as `begin_retire` would.
+            #[cfg(debug_assertions)]
+            crate::db::cf_park::note_retire_waiting(cf);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.inner.poison.check()
+    }
+
     pub fn flush_memtable(&self, cf: &Arc<ColumnFamily>) -> Result<()> {
         if cf.is_dropped() {
             return Err(OndaError::NotFound);
@@ -6827,4 +6934,15 @@ mod tests {
         assert_eq!(db.inner.manifest_persist_count() - before, 0);
         db.close().unwrap();
     }
+}
+
+/// A boundary of [`DB::clear_column_family_observed`], reported as it is
+/// reached. A test lever, hence `doc(hidden)`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearPoint {
+    /// The catalog change is made, nothing of the old family removed yet.
+    Publishing,
+    /// The old family's directory is gone.
+    Wiped,
 }

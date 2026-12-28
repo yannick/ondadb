@@ -222,10 +222,14 @@ fn held_across(point: Point, op: Op, unified: bool) {
 
     // 5. A flush through the dropped handle is NotFound, not a silent no-op (only
     // the per-CF starter flushed through it). Checked after the crash image:
-    // on the old code this flush itself wrote into the replacement.
+    // on the old code this flush itself wrote into the replacement. A clear
+    // flushes the family before it retires it, so the parked rotation it
+    // waited for may complete into the old family's directory and the flush
+    // return Ok; what it must never do is reach the replacement (checked
+    // above and on reopen below).
     if !unified && point == Point::RotationBeforeWalOpen {
         assert!(
-            matches!(started, Err(OndaError::NotFound)),
+            matches!(started, Err(OndaError::NotFound)) || (op == Op::Clear && started.is_ok()),
             "flush_memtable on a family dropped under it returned {started:?}"
         );
     }
@@ -436,4 +440,83 @@ fn compaction_held_across_drop_and_recreate() {
 #[test]
 fn compaction_held_across_clear() {
     compaction_held_across(Op::Clear);
+}
+
+/// A commit already holding its writer slot when a per-family clear closes
+/// the family, on an empty memtable. The clear's forced rotation finds
+/// nothing to seal, so it never drained that writer: the commit finished into
+/// the old WAL segment after the flush and returned `Ok`, the clear's edit
+/// became durable, and a crash before the old segment was removed replayed the
+/// commit into the cleared family. The clear now waits for every writer slot
+/// before it rotates, so the commit is ordered before the clear and cleared
+/// with the family.
+#[test]
+fn clear_drains_a_commit_in_flight_on_an_empty_memtable() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir().unwrap();
+    let crash = tempfile::tempdir().unwrap();
+    let db = Arc::new(open(dir.path(), false));
+    let victim = db
+        .create_column_family("victim", ColumnFamilyConfig::default())
+        .unwrap();
+    db.put(&victim, b"old", b"1", ZERO).unwrap();
+    db.flush_memtable(&victim).unwrap(); // the memtable is empty again
+
+    let (entered, release) = cf_park::arm(&victim, Point::CommitInWalAppend);
+    let release = Arc::new(Mutex::new(Some(release)));
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let writer = {
+        let (db, victim) = (db.clone(), victim.clone());
+        std::thread::spawn(move || {
+            let r = db.put(&victim, b"inflight", b"x", ZERO);
+            done_tx.send(r.is_ok()).unwrap();
+            r
+        })
+    };
+    entered
+        .recv_timeout(DEADLINE)
+        .expect("the commit never reached its park point");
+
+    let clearer = {
+        let (db, release) = (db.clone(), release.clone());
+        let (src, dst) = (dir.path().to_path_buf(), crash.path().to_path_buf());
+        std::thread::spawn(move || {
+            db.clear_column_family_observed("victim", &|at| {
+                if at != ondadb::ClearPoint::Publishing {
+                    return;
+                }
+                // The catalog change is made and nothing is removed: the
+                // crash image. Let the commit finish first if it is still
+                // parked, as it could have on its own.
+                if let Some(r) = release.lock().unwrap().take() {
+                    r.send(()).unwrap();
+                }
+                done_rx.recv_timeout(DEADLINE).expect("the commit never finished");
+                copy_tree(&src, &dst);
+            })
+        })
+    };
+    // Let the commit go once the clear waits for it (or has run past it).
+    let start = Instant::now();
+    while !cf_park::retire_waiting(&victim)
+        && !clearer.is_finished()
+        && start.elapsed() < Duration::from_secs(1)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if let Some(r) = release.lock().unwrap().take() {
+        r.send(()).unwrap();
+    }
+    let committed = writer.join().unwrap();
+    let fresh = clearer.join().unwrap().unwrap();
+    cf_park::disarm(&victim);
+    assert!(committed.is_ok(), "the commit held its slot before the close: {committed:?}");
+    assert_absent(&db, &fresh, b"inflight", "live");
+    assert_absent(&db, &fresh, b"old", "live");
+
+    let img = DB::open(opts(crash.path(), false)).expect("the crash image reopens");
+    let cleared = img.get_column_family("victim").unwrap();
+    assert_absent(&img, &cleared, b"inflight", "crash image");
+    assert_absent(&img, &cleared, b"old", "crash image");
+    img.close().unwrap();
 }

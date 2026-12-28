@@ -131,7 +131,7 @@ pub use config::{
     MergeOperator, Options, PartitionFn, PartitionRule, PartitionScheme, SyncMode, TierBackend,
     TierDef, TierRule,
 };
-pub use db::{DB, DELETE_METADATA_BYTES};
+pub use db::{ClearPoint, DB, DELETE_METADATA_BYTES};
 pub use entity::{EntityColumn, EntityColumnLike, EntityColumnRef};
 pub use error::{OndaError, Result};
 pub use ingest::Ingestion;
