@@ -1716,6 +1716,8 @@ impl ColumnFamily {
             g.active_writers += 1;
         }
 
+        #[cfg(debug_assertions)]
+        crate::db::cf_park::park_if_armed(self, crate::db::cf_park::Point::CommitInWalAppend);
         let (wal, mem) = {
             let s = self.state.read();
             (s.wal.clone(), s.mem.clone())
@@ -4018,8 +4020,8 @@ impl ColumnFamily {
         self.cond.notify_all();
     }
 
-    /// Refuse every later commit to this family while leaving rotation and
-    /// flush running: the first step of a per-family clear, which flushes the
+    /// Refuse every later commit to this family, while leaving rotation and
+    /// flush running, and wait for the commits already holding a writer slot: the first step of a per-family clear, which flushes the
     /// family before its catalog edit so that no WAL segment of the old
     /// incarnation survives the edit (a crash between the edit and the
     /// directory wipe would replay it into the empty family). Undone by
@@ -4030,6 +4032,17 @@ impl ColumnFamily {
         // A writer parked on the stall wakes and is refused rather than
         // waiting for a flush it no longer needs.
         self.cond.notify_all();
+        // And every commit already holding a writer slot finishes first. A
+        // rotation drains them only when it has a memtable to seal; on an
+        // empty one it returns at once, and a commit still inside its WAL
+        // append would land in the old segment after the flush and replay
+        // into the cleared family. No slot holder waits on anything the
+        // clear holds here (`cf_lifecycle_mu` only: no commit path takes it).
+        while g.active_writers > 0 {
+            #[cfg(debug_assertions)]
+            crate::db::cf_park::note_retire_waiting(self);
+            self.cond.wait(&mut g);
+        }
     }
 
     /// Whether the family has been (or is being) dropped or cleared: this

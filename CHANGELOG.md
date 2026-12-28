@@ -258,6 +258,10 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   Test: `engine_regressions::clear_killed_after_its_edit_does_not_replay_the_old_wal`,
   which kills a child process at that boundary
   (`DB::clear_column_family_observed`, doc-hidden).
+  The clear also waits for commits already holding a writer slot before it
+  rotates: on an empty memtable the rotation drains nobody, and such a
+  commit finished into the old segment after the flush. Test:
+  `drop_rotation::clear_drains_a_commit_in_flight_on_an_empty_memtable`.
 - **A clear killed after its directory wipe, in a database without the
   manifest edit log, no longer leaves a database that refuses to open.**
   Without `CAP_MANIFEST_EDITS` a catalog transaction publishes before it
@@ -271,6 +275,8 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   eviction, excise) already removed them after the transaction returned.
   Test: `engine_regressions::clear_killed_after_its_wipe_reopens_empty`, with
   and without the edit log.
+  As before, a clear removes the family's `detached/` parts, as a drop does
+  (test: `parts::clear_removes_the_detached_part_directory`).
 
 ## 0.23.7 — 2026-12-27
 

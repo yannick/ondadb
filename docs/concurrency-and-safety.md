@@ -1180,8 +1180,10 @@ family the catalog says is empty. `clear_column_family` therefore first
 calls `ColumnFamily::close_to_writes` (sets `writes_closed` under `rot`:
 `apply_commit_with_ranges` and a group's `begin_group` refuse with
 `NotFound` from then on, while
-rotation and flush still run; a commit already holding a writer slot is
-drained by the rotation and flushed with the sealed memtable), then flushes
+rotation and flush still run) and waits there until no commit holds a writer
+slot: a rotation drains writers only when it has a memtable to seal, so on
+an empty one a commit still inside its WAL append would land in the old
+segment after the flush, then flushes
 the family's own memtable through the ordinary path and waits for every
 flush of it: each flush's edit is durable before its WAL goes (invariant 1).
 Only then does it check prepares, `begin_retire` and append its edit. A crash
@@ -1199,7 +1201,8 @@ returns.** Its publish step unregisters the old family and registers the new
 one in the same directory, the new WAL starting one generation above the
 old one's newest (`ColumnFamily::create_at`); the old tables (through
 `retire_table_files`) and WAL segments go in
-`DbInner::remove_incarnation_files`, once the transaction is durable. Without
+`DbInner::remove_incarnation_files`, once the transaction is durable, together
+with the family's `detached/` parts (as a drop removes them). Without
 the edit log the transaction publishes *before* it writes the snapshot, and
 the publish step used to wipe the directory: a crash between the wipe and the
 snapshot left a catalog naming tables that were gone, and the open failed.

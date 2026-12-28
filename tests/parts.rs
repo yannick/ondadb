@@ -2025,3 +2025,41 @@ fn attach_refuses_a_part_whose_vlog_is_missing_or_short() {
         db.close().unwrap();
     }
 }
+
+/// A clear, like a drop, removes the family's detached-part directory
+/// (yolodb-format `spec/semantics.md` § Clearing a family), with and without
+/// the edit log. Its tables are second links of tables the catalog no longer
+/// names, so a checkpoint that pinned them keeps its own links.
+#[test]
+fn clear_removes_the_detached_part_directory() {
+    for edit_log in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        if edit_log {
+            db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS)
+                .unwrap();
+        }
+        let cf = db.create_column_family("default", parts_cfg()).unwrap();
+        materialize_parts(&db, &cf);
+        db.detach_part(&cf, "img").unwrap();
+        let detached = dir
+            .path()
+            .join(ondadb::format::cf_dir_name("default"))
+            .join("detached");
+        assert!(detached.join("img").exists(), "the detach left no part");
+
+        let fresh = db.clear_column_family("default").unwrap();
+        assert!(
+            !detached.exists(),
+            "edit_log={edit_log}: the clear left {:?}",
+            std::fs::read_dir(&detached).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
+        db.put(&fresh, b"img/new", b"v", Duration::ZERO).unwrap();
+        db.close().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        let cf = db.get_column_family("default").unwrap();
+        assert_eq!(db.get(&cf, b"img/new").unwrap(), b"v");
+        assert!(db.get(&cf, b"img/000").is_err());
+        db.close().unwrap();
+    }
+}

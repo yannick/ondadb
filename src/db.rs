@@ -666,6 +666,9 @@ pub mod cf_park {
         /// complete — the cut is taken and its flushes are in — before it
         /// copies the first file. Reached once per family of the plan.
         SnapshotBeforeCopy,
+        /// A per-family commit holding its writer slot, before its WAL append
+        /// (`ColumnFamily::apply_commit_with_ranges`).
+        CommitInWalAppend,
     }
 
     type Armed = (usize, Point, SyncSender<()>, Receiver<()>);
@@ -2503,7 +2506,8 @@ impl DbInner {
     /// it shares with the new one: its tables, through `retire_table_files`
     /// (invariant 6: tier-aware, and deferred while a checkpoint or backup
     /// has deletions paused), and its WAL segments, every generation below
-    /// `first_gen`, where the new incarnation's start. Called only after the
+    /// `first_gen`, where the new incarnation's start, and its `detached/`
+    /// parts, as a drop removes them. Called only after the
     /// clear's catalog change is durable; a crash before or during it leaves
     /// tables the catalog no longer names, which the open sweeps, and
     /// segments the clear's flush emptied.
@@ -2529,6 +2533,11 @@ impl DbInner {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+        // A clear, like a drop, takes the family's detached parts with it
+        // (yolodb-format `spec/semantics.md` § Clearing a family). They are
+        // second links of tables the catalog no longer names, so a checkpoint
+        // that pinned those tables keeps its own; directly, as the drop does.
+        let _ = std::fs::remove_dir_all(std::path::Path::new(old.dir()).join("detached"));
     }
 
     fn remove_family_files(&self, cf: &ColumnFamily, name: &str) {
