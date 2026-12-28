@@ -167,12 +167,21 @@ pub const DELETE_METADATA_BYTES: u64 = 4096;
 pub(crate) struct MoveClaims {
     epoch: AtomicU64,
     inner: Mutex<MoveClaimsInner>,
+    /// Signalled when a running deletion of a path ends: [`claim`](Self::claim)
+    /// waits on it.
+    finished: parking_lot::Condvar,
 }
 
 #[derive(Debug, Default)]
 struct MoveClaimsInner {
     claims: HashMap<String, u64>,
     outstanding: BTreeMap<u64, usize>,
+    /// Paths a deletion is removing right now, with multiplicity. The check
+    /// against the claims and this mark are one step under the mutex, and
+    /// the delete itself runs outside it (an S3 DELETE is a round trip, with
+    /// retries); a claim of a marked path waits until the delete is done, so
+    /// the delete can never land on the copy the move writes next.
+    deleting: HashMap<String, usize>,
 }
 
 impl MoveClaimsInner {
@@ -204,9 +213,13 @@ impl MoveClaims {
         inner.prune();
     }
 
-    /// Mark `path` as written by a move from now on.
+    /// Mark `path` as written by a move from now on. Waits for a deletion of
+    /// `path` that is running now: it was decided before this claim.
     pub(crate) fn claim(&self, path: &str) {
         let mut inner = self.inner.lock();
+        while inner.deleting.contains_key(path) {
+            self.finished.wait(&mut inner);
+        }
         let e = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         inner.claims.insert(path.to_string(), e);
         inner.prune();
@@ -227,9 +240,30 @@ impl MoveClaims {
         self.done(queued_at)
     }
 
-    /// Whether a move claimed `path` after `queued_at`.
-    fn claimed_after(&self, path: &str, queued_at: u64) -> bool {
-        self.inner.lock().claims.get(path).is_some_and(|&e| e > queued_at)
+    /// Start deleting `path` for a deletion queued at `queued_at`: false if a
+    /// move claimed the path since, otherwise mark it as being deleted until
+    /// [`end_delete`](Self::end_delete).
+    fn begin_delete(&self, path: &str, queued_at: u64) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.claims.get(path).is_some_and(|&e| e > queued_at) {
+            return false;
+        }
+        *inner.deleting.entry(path.to_string()).or_default() += 1;
+        true
+    }
+
+    /// The deletion of `path` [`begin_delete`](Self::begin_delete) marked is
+    /// done (or gave up).
+    fn end_delete(&self, path: &str) {
+        let mut inner = self.inner.lock();
+        if let Some(n) = inner.deleting.get_mut(path) {
+            *n -= 1;
+            if *n == 0 {
+                inner.deleting.remove(path);
+            }
+        }
+        drop(inner);
+        self.finished.notify_all();
     }
 }
 
@@ -274,11 +308,23 @@ impl DeleteTask {
     }
 
     fn unlink(&self) {
-        if let Some((claims, queued_at)) = &self.claims {
-            if claims.claimed_after(&self.path, *queued_at) {
-                return;
+        // The claim check and the "deleting" mark are one step; the I/O runs
+        // outside the lock, and the mark goes when it returns.
+        struct Marked<'a>(&'a MoveClaims, &'a str);
+        impl Drop for Marked<'_> {
+            fn drop(&mut self) {
+                self.0.end_delete(self.1);
             }
         }
+        let _marked = match &self.claims {
+            Some((claims, queued_at)) => {
+                if !claims.begin_delete(&self.path, *queued_at) {
+                    return;
+                }
+                Some(Marked(claims, &self.path))
+            }
+            None => None,
+        };
         if self.storage.is_none() {
             if let Some(ident) = self.ident {
                 if file_identity(&self.path) != Some(ident) {

@@ -22,10 +22,12 @@ entries below cite).
   descriptors until the next open failed with `NotFound`. A move now claims
   every destination path before writing it, and a deferred deletion skips a
   path claimed after it was queued (`db::MoveClaims`, bounded by the
-  deletions still queued); a local deletion also records the file's identity
-  (device, inode) and skips another file under the name; and a move writes a
-  local destination to `<name>.move-tmp` and renames it into place instead
-  of truncating it (a crash leaves the scratch file, which the open-time
+  deletions still queued). The check and a "deleting" mark are one step; the
+  delete runs outside the lock (an S3 DELETE is a round trip), and a claim of
+  a path being deleted waits until the delete is done; a local deletion also records the file's identity
+  (device, inode) and skips another file under the name; and a move onto a local tier (by the tier's backend kind) writes
+  its destination to `<name>.move-tmp` and renames it into place instead
+  of truncating it; S3 and custom backends write the key directly (a crash leaves the scratch file, which the open-time
   sweep removes). Tests: `parts::move_back_tests` (a deletion pause, both
   directions; an object deletion; a deletion queued after the claim still
   runs; claims stay bounded) and `tests/parts.rs`

@@ -2137,3 +2137,58 @@ fn move_back_while_the_paced_delete_worker_is_behind() {
     }
     db.close().unwrap();
 }
+
+/// A custom, non-filesystem tier backend: everything is delegated to a local
+/// directory except `rename`, which it does not have — as an object store
+/// would not — and it leaves `is_object_store` at its default.
+#[derive(Debug)]
+struct NoRenameStore {
+    inner: Arc<ondadb::LocalStorage>,
+}
+
+impl ondadb::Storage for NoRenameStore {
+    fn open_read(&self, path: &str) -> ondadb::Result<Arc<dyn ondadb::storage::ReadHandle>> {
+        self.inner.open_read(path)
+    }
+    fn create(&self, path: &str) -> ondadb::Result<Box<dyn ondadb::storage::StorageWriter>> {
+        self.inner.create(path)
+    }
+    fn ensure_dir(&self, dir: &str) -> ondadb::Result<()> {
+        self.inner.ensure_dir(dir)
+    }
+    fn delete(&self, path: &str) -> ondadb::Result<()> {
+        self.inner.delete(path)
+    }
+    fn rename(&self, _from: &str, _to: &str) -> ondadb::Result<()> {
+        Err(OndaError::InvalidArgs("this backend has no rename".into()))
+    }
+    fn list(&self, dir: &str) -> ondadb::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn supports_mmap(&self) -> bool {
+        false
+    }
+    fn release(&self, path: &str) {
+        self.inner.release(path)
+    }
+}
+
+/// A move onto a custom tier backend writes the destination directly: only a
+/// local tier takes the scratch-and-rename path, and whether a tier is local
+/// is its backend kind, not the `is_object_store` read hint (review of #88).
+#[test]
+fn a_move_onto_a_custom_backend_does_not_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold = tempfile::tempdir().unwrap();
+    let store = Arc::new(NoRenameStore {
+        inner: ondadb::LocalStorage::new(Arc::new(ondadb::cache::FileCache::new(64)), false),
+    });
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::custom("cold", cold.path().to_str().unwrap(), store)];
+    let db = DB::open(opts).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+    assert_eq!(db.get(&cf, b"img/000").unwrap(), b"IMG");
+    db.close().unwrap();
+}

@@ -1052,12 +1052,17 @@ be queued (paused, or behind the worker). Every deferred deletion therefore
 checks two things when it runs, not when it is queued:
 
 - **`MoveClaims`**: a move claims each destination path before writing it,
-  and a deletion skips a path claimed after the deletion was queued. This is
+  and a deletion skips a path claimed after the deletion was queued. The
+  check and a "deleting" mark are taken together under the claims mutex; the
+  delete runs outside it, and a claim of a path being deleted waits for it to
+  finish, so a slow delete (S3, with retries) can never land on a copy written
+  after the claim. This is
   what protects an object on a remote tier, which has no identity to compare.
   Claims are dropped once no queued deletion predates them.
 - **Identity**: a local deletion records the file's (device, inode) when it is
-  queued and skips another file under the name. A move writes a local
-  destination to `<name>.move-tmp` and renames it into place, so a re-created
+  queued and skips another file under the name. A move onto a local tier
+  (decided by the tier's backend kind, never by the `is_object_store` read
+  hint) writes its destination to `<name>.move-tmp` and renames it into place, so a re-created
   path is always another inode; it never truncates a file a reader or a queued
   deletion still names.
 

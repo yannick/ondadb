@@ -1800,6 +1800,7 @@ impl crate::db::DbInner {
         // through it so the same mover protocol serves both — only the `Storage`
         // impl differs (a local copy+fsync vs. a buffered single-shot PUT).
         let dest_storage = cf.tiers().storage_for(tier);
+        let dest_local = self.tier_is_local(tier);
         let dest_cf_dir = cf.tiers().cf_dir(tier, cf.name());
         dest_storage.ensure_dir(&dest_cf_dir)?;
         // A2: on a SHARED tier, objects are named by the per-database instance
@@ -1843,10 +1844,14 @@ impl crate::db::DbInner {
             // Claimed before the first byte: a deletion queued earlier for
             // either path — this part's own source from an earlier move away —
             // must not take the copy written now (`db::MoveClaims`).
+            // A move that claims and then fails leaves that older deletion
+            // skipped: its file stays until the next open's sweep, which
+            // removes a table file the catalog places elsewhere. A leftover,
+            // never a loss.
             self.move_claims.claim(&dst_klog);
             self.move_claims.claim(&dst_vlog);
             object_index += 1;
-            copy_to_storage(&src_storage, &src_klog, &dst_klog, &dest_storage, || {
+            copy_to_storage(&src_storage, &src_klog, &dst_klog, &dest_storage, dest_local, || {
                 observe_move(
                     observer,
                     cf.name(),
@@ -1860,7 +1865,7 @@ impl crate::db::DbInner {
             })?;
             if self.source_has_vlog(cf, &h.meta) {
                 object_index += 1;
-                copy_to_storage(&src_storage, &src_vlog, &dst_vlog, &dest_storage, || {
+                copy_to_storage(&src_storage, &src_vlog, &dst_vlog, &dest_storage, dest_local, || {
                     observe_move(
                         observer,
                         cf.name(),
@@ -2289,6 +2294,10 @@ fn copy_to_storage(
     from: &str,
     to: &str,
     storage: &Arc<dyn crate::storage::Storage>,
+    // Whether `storage` is a local tier's filesystem — the tier's backend
+    // kind (`tier_is_local`), not `is_object_store`, which is only a read
+    // hint and defaults to false for a custom backend.
+    local: bool,
     copied: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     use std::io::Write as _;
@@ -2297,9 +2306,10 @@ fn copy_to_storage(
     // A local destination is written beside its name and renamed into place,
     // never truncated and rewritten: the path may still hold this part's own
     // file from before an earlier move away, open in a reader or named by a
-    // deferred deletion that records its identity. Object stores replace a
-    // key atomically.
-    let scratch = (!storage.is_object_store()).then(|| format!("{to}{MOVE_SCRATCH_SUFFIX}"));
+    // deferred deletion that records its identity. Any other backend (S3, a
+    // custom one) writes the key directly: it has no rename to rely on, and
+    // its write replaces the key whole.
+    let scratch = local.then(|| format!("{to}{MOVE_SCRATCH_SUFFIX}"));
     let mut dst = storage.create(scratch.as_deref().unwrap_or(to))?;
     let mut buf = vec![0u8; HASH_CHUNK.min(len.max(1) as usize)];
     let mut off = 0u64;
@@ -2905,6 +2915,87 @@ mod move_back_tests {
         assert_eq!(claims.len_for_tests(), 1);
         claims.done_for_tests(q);
         assert_eq!(claims.len_for_tests(), 0);
+    }
+
+    /// A store whose `delete` blocks until opened, as an S3 DELETE with its
+    /// retries can take a while.
+    #[derive(Debug)]
+    struct GatedDelete {
+        inner: std::sync::Arc<crate::storage::LocalStorage>,
+        entered: std::sync::mpsc::SyncSender<()>,
+        gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl crate::storage::Storage for GatedDelete {
+        fn open_read(&self, p: &str) -> crate::Result<std::sync::Arc<dyn crate::storage::ReadHandle>> {
+            self.inner.open_read(p)
+        }
+        fn create(&self, p: &str) -> crate::Result<Box<dyn crate::storage::StorageWriter>> {
+            self.inner.create(p)
+        }
+        fn ensure_dir(&self, d: &str) -> crate::Result<()> {
+            self.inner.ensure_dir(d)
+        }
+        fn delete(&self, p: &str) -> crate::Result<()> {
+            let _ = self.entered.send(());
+            let _ = self.gate.lock().unwrap().recv();
+            self.inner.delete(p)
+        }
+        fn rename(&self, f: &str, t: &str) -> crate::Result<()> {
+            self.inner.rename(f, t)
+        }
+        fn list(&self, d: &str) -> crate::Result<Vec<String>> {
+            self.inner.list(d)
+        }
+        fn supports_mmap(&self) -> bool {
+            false
+        }
+        fn release(&self, p: &str) {
+            self.inner.release(p)
+        }
+    }
+
+    /// The claim check and the delete are one step: a move claiming a path
+    /// while a deletion of it is running waits until the delete is done, so
+    /// the delete can never land on the copy the move writes next (review of
+    /// #88).
+    #[test]
+    fn a_claim_waits_for_a_running_delete_of_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(DB::open(Options::new(dir.path().to_str().unwrap())).unwrap());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let storage: std::sync::Arc<dyn crate::storage::Storage> = std::sync::Arc::new(GatedDelete {
+            inner: crate::storage::LocalStorage::new(std::sync::Arc::new(crate::cache::FileCache::new(16)), false),
+            entered: entered_tx,
+            gate: std::sync::Mutex::new(gate_rx),
+        });
+        let path = dir.path().join("97.klog").to_str().unwrap().to_string();
+        std::fs::write(&path, b"old").unwrap();
+        let deleter = {
+            let (db, storage, path) = (db.clone(), storage.clone(), path.clone());
+            std::thread::spawn(move || {
+                db.inner.remove_tier_file(storage, &path, 3);
+            })
+        };
+        entered_rx.recv().unwrap();
+        // The delete is running. A move claims the path and writes it.
+        let mover = {
+            let (db, path) = (db.clone(), path.clone());
+            std::thread::spawn(move || {
+                db.inner.move_claims.claim(&path);
+                std::fs::write(&path, b"new").unwrap();
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        gate_tx.send(()).unwrap();
+        deleter.join().unwrap();
+        mover.join().unwrap();
+        assert_eq!(
+            std::fs::read(&path).ok().as_deref(),
+            Some(&b"new"[..]),
+            "the running delete took the copy a move wrote after claiming"
+        );
     }
 
     /// A deletion queued after a move claimed its path is a real retirement
