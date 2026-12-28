@@ -843,6 +843,19 @@ impl SstIterator {
         Some((block, e.key_start, e.key_len))
     }
 
+    /// Where the current entry's separated value frame header ends in this
+    /// table's own vlog — its frame (or group frame) offset plus the 9-byte
+    /// frame header — or `None` for an inline value, a tombstone, or a table
+    /// whose pointers name shared blob files rather than its own vlog. A
+    /// vlog shorter than this cannot hold the entry's value.
+    pub(crate) fn vlog_frame_end(&self) -> Option<u64> {
+        let e = self.cur?;
+        if !e.has_vlog() || self.r.normalizes_blocks() {
+            return None;
+        }
+        Some(e.vlog_off + super::VLOG_FRAME_HDR_LEN as u64)
+    }
+
     /// Append the current value to `out` without an intermediate allocation.
     /// Inline values are copied straight from the cached block; vlog values are
     /// read directly into `out`.

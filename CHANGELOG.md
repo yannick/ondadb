@@ -11,6 +11,13 @@ entries below cite).
 
 ### Fixed
 
+- **`attach_part` refuses a table whose `.vlog` is missing or too short.** A
+  missing `<id>.vlog` beside a klog was taken to mean "no separated values",
+  so a part copied without its `.vlog` attached and then failed every read
+  of a separated value. Attach now reads the table's entries once and
+  requires the `.vlog` to hold the highest value frame any of them points
+  at, refusing the part with `InvalidArgs` before anything is installed.
+
 - **Data loss: a crash during `detach_part` could delete the whole part.**
   Detach committed first — one `RemoveTables` edit — and linked the files into
   `detached/<partition>` afterwards, without fsyncing the links or the

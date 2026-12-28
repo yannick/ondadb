@@ -272,6 +272,27 @@ impl PartManifest {
     }
 }
 
+/// How many bytes a table's own `.vlog` must hold at least: the end of the
+/// highest value frame header any entry points at, 0 when no entry points
+/// into a `.vlog`. One pass over the table's entries (blocks CRC-checked as
+/// every read does); attach is an administrative operation, and nothing
+/// else in the table records the extent of its values.
+fn vlog_bytes_needed(reader: &Arc<crate::sst::Reader>) -> Result<u64> {
+    let mut it = reader.iter();
+    it.seek_to_first();
+    let mut need = 0u64;
+    while it.valid() {
+        if let Some(end) = it.vlog_frame_end() {
+            need = need.max(end);
+        }
+        it.next();
+    }
+    if let Some(error) = it.err() {
+        return Err(error.duplicate());
+    }
+    Ok(need)
+}
+
 /// The result of a [`DB::detach_part`]: where the part's files now live and
 /// which table ids were removed from the catalog. Pass [`DetachedPart::dir`] to
 /// [`DB::attach_part`] to bring the part back.
@@ -859,6 +880,31 @@ impl DB {
                     ..Default::default()
                 };
                 let reader = cf.open_reader_for(&meta)?;
+                // A table whose entries point into its own `.vlog` needs it
+                // beside the klog, long enough to hold the highest frame an
+                // entry names. Absent, it is not "a table without separated
+                // values": every such value would fail to read once the part
+                // is live, so the part is refused here, before anything is
+                // installed.
+                let vlog_need = vlog_bytes_needed(&reader)?;
+                if vlog_need > 0 {
+                    let have = if has_vlog {
+                        std::fs::metadata(&src_vlog)?.len()
+                    } else {
+                        0
+                    };
+                    if !has_vlog || have < vlog_need {
+                        return Err(OndaError::InvalidArgs(format!(
+                            "attach rejected: {src_klog} points {vlog_need} bytes into its .vlog, \
+                             which {}",
+                            if has_vlog {
+                                format!("holds {have}")
+                            } else {
+                                "is missing".to_string()
+                            }
+                        )));
+                    }
+                }
                 // Re-derive the range summary and the point bounds before the
                 // lineage check and the placement decision: the check needs
                 // the fragments' sequences, and `span_min`/`span_max` read
