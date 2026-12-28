@@ -1602,6 +1602,20 @@ attach); an empty one counts as absent; any other existing one is refused with
 `Exists`. No open, sweep, checkpoint or backup walks into `detached/`. Attach
 takes exactly the entries named `<id>.klog` (decimal, no leading zero).
 
+**A clear's journal** (`clear_journal.rs`; spec `semantics.md` § Clearing a
+family). A clear takes the family's detached parts with it, but only once its
+catalog change is durable. So it first renames `detached` to
+`detached.clearing-<id>`, where `<id>` is the family's new unified id as 16
+lowercase hex digits, and fsyncs the family directory. Then it makes its edit
+(or snapshot) durable, and only then removes the journal and fsyncs again. A
+clear never keeps its family's unified id, in either layout, and the edit
+records the new one (`SetCfUnifiedId`, or no op for the derived id). A
+read-write open, before it serves anything, removes a journal whose `<id>` is
+the family's effective unified id (the clear committed) and renames any other
+back to `detached` (it did not). A journal beside a live `detached`, or one
+whose name does not parse, is left alone with a warning. A read-only open
+never touches it. wavesdb writes and resolves the same name by the same rule.
+
 ### Frozen part
 
 A database directory laid out as a checkpoint, written in this order: an empty

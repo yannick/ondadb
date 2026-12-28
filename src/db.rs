@@ -2469,17 +2469,21 @@ impl DbInner {
     /// derived id is never reused either — a reopen would replay that
     /// generation, and with it whatever a former incarnation left there.
     ///
-    /// In the per-CF layout the id routes nothing and is always the derived
-    /// one. Called under `cf_lifecycle_mu`.
+    /// In the per-CF layout the id routes nothing, so it is the derived one
+    /// unless `avoid` names it: a clear never keeps its family's id, in either
+    /// layout, because the id is what a reopen reads to decide whether a clear
+    /// interrupted by a crash committed (`resolve_clear_journals`). Called
+    /// under `cf_lifecycle_mu`.
     pub(crate) fn choose_unified_id(&self, name: &str, avoid: &[u64]) -> u64 {
         let derived = crate::unified::cf_id(name);
-        let Some(u) = &self.unified else {
-            return derived;
-        };
         let taken = |id: u64| {
-            avoid.contains(&id) || self.cf_by_id.read().contains_key(&id) || u.holds_cf(id)
+            avoid.contains(&id)
+                || self.unified.as_ref().is_some_and(|u| {
+                    self.cf_by_id.read().contains_key(&id) || u.holds_cf(id)
+                })
         };
-        if self.wal_gens.lock().withheld() == 0 && !taken(derived) {
+        let derived_ok = self.unified.is_none() || self.wal_gens.lock().withheld() == 0;
+        if derived_ok && !taken(derived) {
             return derived;
         }
         // splitmix64 over a per-call seed: 64 random bits make a repeat of any
@@ -2718,8 +2722,9 @@ impl DbInner {
     /// it shares with the new one: its tables, through `retire_table_files`
     /// (invariant 6: tier-aware, and deferred while a checkpoint or backup
     /// has deletions paused), and its WAL segments, every generation below
-    /// `first_gen`, where the new incarnation's start, and its `detached/`
-    /// parts, as a drop removes them. Called only after the
+    /// `first_gen`, where the new incarnation's start. Its `detached/` parts
+    /// were journaled aside before the edit and go with the journal
+    /// (`ClearJournal::finish`). Called only after the
     /// clear's catalog change is durable; a crash before or during it leaves
     /// tables the catalog no longer names, which the open sweeps, and
     /// segments the clear's flush emptied.
@@ -2745,11 +2750,6 @@ impl DbInner {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        // A clear, like a drop, takes the family's detached parts with it
-        // (yolodb-format `spec/semantics.md` § Clearing a family). They are
-        // second links of tables the catalog no longer names, so a checkpoint
-        // that pinned those tables keeps its own; directly, as the drop does.
-        let _ = std::fs::remove_dir_all(std::path::Path::new(old.dir()).join("detached"));
     }
 
     fn remove_family_files(&self, cf: &ColumnFamily, name: &str) {
@@ -3725,6 +3725,7 @@ fn finish_open(
     // The sweep must run after recovery and before workers, so no move races
     // the manifest-as-source-of-truth cleanup.
     sweep_move_orphans(inner, manifest);
+    resolve_clear_journals(inner)?;
     // Before any read or write is served and before a worker could compact.
     repair_overlapping_levels(inner)?;
     spawn_workers(inner, receivers.flush, receivers.compact);
@@ -3765,6 +3766,18 @@ fn refuse_overlapping_levels(inner: &Arc<DbInner>) -> Result<()> {
             };
             return Err(OndaError::Corruption(format!("{message}; {remedy}")));
         }
+    }
+    Ok(())
+}
+
+/// Finish or undo each clear a crash interrupted (`clear_journal::resolve`):
+/// a family's `detached.clearing-<id>` goes when `<id>` is the family's unified
+/// id, which only the clear's durable edit gives it, and becomes `detached`
+/// again otherwise. Before anything is served, so no detach meets a journal.
+fn resolve_clear_journals(inner: &Arc<DbInner>) -> Result<()> {
+    let cfs: Vec<Arc<ColumnFamily>> = inner.cfs.read().values().cloned().collect();
+    for cf in &cfs {
+        crate::clear_journal::resolve(std::path::Path::new(cf.dir()), cf.id())?;
     }
     Ok(())
 }
@@ -4539,6 +4552,23 @@ impl DB {
         // is the one fallible thing here; its error is carried out rather than
         // swallowed, and the catalog already says the family exists and is
         // empty, so a reopen agrees with it.
+        // The detached parts go with the clear, but only once its catalog
+        // change is durable, so they are moved aside first, under a name the
+        // new id makes (`clear_journal`): a reopen after a crash anywhere
+        // from here on finds the journal and decides by the id the catalog
+        // holds whether the clear committed.
+        observe(ClearPoint::Journaling);
+        let journal = match crate::clear_journal::ClearJournal::begin(
+            std::path::Path::new(old.dir()),
+            unified_id,
+        ) {
+            Ok(journal) => journal,
+            Err(e) => {
+                old.abort_retire();
+                return Err(e);
+            }
+        };
+        observe(ClearPoint::Journaled);
         let first_gen = old.wal_gen() + 1;
         let rebuilt: Mutex<Option<Result<Arc<ColumnFamily>>>> = Mutex::new(None);
         let publish = |p: &Publish| {
@@ -4562,11 +4592,13 @@ impl DB {
             *rebuilt.lock() = Some(made);
         };
         if let Err(e) = self.inner.catalog_txn_built(built, publish, |_| {}) {
+            journal.undo();
             old.abort_retire();
             return Err(e);
         }
         observe(ClearPoint::Durable);
         self.inner.remove_incarnation_files(&old, first_gen);
+        journal.finish();
         observe(ClearPoint::Wiped);
         let cf = rebuilt
             .lock()
@@ -7242,6 +7274,11 @@ mod tests {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearPoint {
+    /// The checks passed and the new id is chosen; the family's `detached`
+    /// is about to be moved aside (`clear_journal`). Nothing has changed.
+    Journaling,
+    /// `detached` is the journal, durably; the catalog change is not made.
+    Journaled,
     /// The publish step begins: with the edit log the catalog change is
     /// durable; without it the snapshot is written after this step.
     Publishing,

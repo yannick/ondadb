@@ -64,6 +64,7 @@ pub mod block;
 pub mod bloom;
 pub mod cache;
 pub mod checkpoint;
+pub(crate) mod clear_journal;
 pub mod column_family;
 pub mod compaction;
 pub mod comparator;
