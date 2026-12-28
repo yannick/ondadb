@@ -443,6 +443,18 @@ fn validate_range_bounds(
                 .into(),
         ));
     }
+    if cf.partitions() && !cf.comparator().is_bytewise() {
+        // yoloDB 0.24 (spec § Partitions and parts): a stamped table's
+        // fragments lie in its partition, which compaction can only cut in
+        // byte order. Under another order a partition has no half-open bounds
+        // a fragment can carry, so the two features are refused together.
+        return Err(OndaError::InvalidArgs(format!(
+            "column family {:?} partitions its keys under the non-bytewise comparator {:?}; \
+             range deletes need a bytewise comparator there",
+            cf.name(),
+            cf.comparator().name()
+        )));
+    }
     if !cf.comparator().compare(start, end).is_lt() {
         return Err(OndaError::InvalidArgs(format!(
             "delete_range start {start:?} must sort strictly before end {end:?}              under this column family's comparator (the interval is half-open)"

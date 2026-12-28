@@ -971,9 +971,26 @@ Clipping is not an optimization. Level-≥1 point disjointness is what lets
 `find_overlapping` binary-search `max_key`/`min_key` and return **at most one**
 table per level; unclipped fragment bounds would let two adjacent tables both
 cover a key, and the search would return one of them arbitrarily — a covering
-tombstone would be missed and deleted data would resurrect. Because outputs are
-already cut at partition boundaries, clipping also gives "no fragment crosses a
-partition" for free.
+tombstone would be missed and deleted data would resurrect.
+
+**A bottom job that cuts on partitions clips at partition regions too**
+(yoloDB 0.24, spec `semantics.md` § Partitions and parts). Owned intervals
+alone reach past a partition: the gap before the next output's first key
+belongs to the earlier output. A region is the byte interval in which the
+partition cannot change: between consecutive rule edges (each prefix `p` and
+`succ(p)`), or `[b, succ(b))` for a derived boundary `b`. An output keeps the
+pieces from its first point key to the end of its points' regions; every other
+piece goes, cut at region edges, to a fragments-only table per region, stamped
+with the region's rule partition, unstamped in the default partition and under
+a derived scheme. Such a table's `max_key` is its first key, so a point read
+finds its fragments as the gap owner and its exclusive end never claims the
+next table's first key. A job also cuts its points where a fragment lies
+between the regions of the current output and the next key, so no table's
+bounds enclose another's fragment. Only a bytewise family has such regions; a
+partitioned family of any other comparator refuses range deletes
+(`InvalidArgs`). Attach stamps a table only when its fragments lie in one
+region with its points, and treats a fragment `end` as exclusive when it
+decides whether a span overlaps the bottom level.
 
 The consequence to keep in mind when reading `SstMeta`: `range_min_key` may sort
 **below** `min_key` and `range_max_key` **above** `max_key` — the gap between an

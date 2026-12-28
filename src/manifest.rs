@@ -199,6 +199,12 @@ impl SstMeta {
         }
     }
 
+    /// Whether [`span_max`](Self::span_max) is a fragment `end`, which no key
+    /// of the table reaches (exclusive), rather than its last point key.
+    pub fn span_max_is_exclusive(&self, cmp: &crate::comparator::ComparatorRef) -> bool {
+        matches!(&self.range_max_key, Some(k) if cmp.compare(k, &self.max_key).is_gt())
+    }
+
     /// Does this table's **span** (points plus fragments) contain `key`?
     pub fn span_contains(&self, cmp: &crate::comparator::ComparatorRef, key: &[u8]) -> bool {
         cmp.compare(key, self.span_min(cmp)).is_ge() && cmp.compare(key, self.span_max(cmp)).is_le()

@@ -76,15 +76,67 @@ use crate::sst::vlog_path_for;
 /// binary search and gap-owner rule depend on, so such a pair goes to L0, where
 /// overlap is legal. The 0.8.2 check compared `min_key`/`max_key` only, which
 /// was exact while every table was point-only.
+/// A fragments-only table's point bounds, as compaction writes them: its first
+/// fragment's start for both. Its reader reports empty point keys, and a span
+/// starting at the empty key overlaps everything, so the table would land at
+/// L0 and lose its stamp; a point read finds its fragments as the gap owner.
+fn pin_fragments_only_bounds(meta: &mut SstMeta, num_entries: u64) {
+    if num_entries == 0 && meta.range_count > 0 {
+        if let Some(start) = meta.range_min_key.clone() {
+            meta.min_key = start.clone();
+            meta.max_key = start;
+        }
+    }
+}
+
+/// The partition an attached table is stamped with: the one its whole span,
+/// points and range fragments, lies in (spec § P.7 and § Partitions and
+/// parts), or `None`. A fragment reaching past the partition would carry a
+/// delete of another partition's keys with the part wherever it goes next,
+/// so such a table stays unstamped. Fragments are placed by byte order
+/// (`PartitionResolver::region_of`), so a table with fragments under any other
+/// comparator is never stamped.
+fn attach_stamp(
+    resolver: &crate::config::PartitionResolver,
+    meta: &SstMeta,
+    cmp: &crate::comparator::ComparatorRef,
+) -> Result<Option<String>> {
+    let has_points = meta.num_entries > 0;
+    let name = if has_points {
+        resolver.confined_name(&meta.min_key, &meta.max_key, cmp)?
+    } else {
+        match &meta.range_min_key {
+            Some(k) => resolver.name_of(k)?,
+            None => None,
+        }
+    };
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let (Some(rmin), Some(rmax)) = (&meta.range_min_key, &meta.range_max_key) else {
+        return Ok(Some(name));
+    };
+    if meta.range_count == 0 {
+        return Ok(Some(name));
+    }
+    if !cmp.is_bytewise() {
+        return Ok(None);
+    }
+    let anchor = if has_points { &meta.min_key } else { rmin };
+    let (lo, hi) = resolver.region_of(anchor);
+    let inside = lo.as_deref().is_none_or(|lo| rmin.as_slice() >= lo)
+        && hi.as_deref().is_none_or(|hi| rmax.as_slice() <= hi);
+    Ok(inside.then_some(name))
+}
+
 fn staged_range_overlaps(
     cf: &ColumnFamily,
-    staged_bottom: &[(Vec<u8>, Vec<u8>)],
-    min_key: &[u8],
-    max_key: &[u8],
+    staged_bottom: &[(Vec<u8>, Vec<u8>, bool)],
+    span: (&[u8], &[u8], bool),
 ) -> bool {
     let cmp = cf.cmp();
-    staged_bottom.iter().any(|(staged_min, staged_max)| {
-        cmp.compare(min_key, staged_max).is_le() && cmp.compare(staged_min, max_key).is_le()
+    staged_bottom.iter().any(|(staged_min, staged_max, exclusive)| {
+        crate::column_family::spans_overlap(&cmp, span, (staged_min, staged_max, *exclusive))
     })
 }
 
@@ -853,7 +905,7 @@ impl DB {
         let default_storage = cf.tiers().storage_for(None);
         // (handle, at_bottom). Built and validated before anything is installed.
         let mut staged: Vec<(Arc<SstHandle>, bool)> = Vec::new();
-        let mut staged_bottom: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut staged_bottom: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         // dest paths copied so far, for cleanup on any rejection.
         let mut copied: Vec<String> = Vec::new();
 
@@ -931,13 +983,17 @@ impl DB {
 
                 meta.min_key = reader.min_key().to_vec();
                 meta.max_key = reader.max_key().to_vec();
+                pin_fragments_only_bounds(&mut meta, reader.num_entries());
                 let cmp = cf.cmp();
-                let (span_min, span_max) =
-                    (meta.span_min(&cmp).to_vec(), meta.span_max(&cmp).to_vec());
-                let at_bottom = !cf.bottom_overlaps(&span_min, &span_max)
-                    && !staged_range_overlaps(cf, &staged_bottom, &span_min, &span_max);
+                let (span_min, span_max, exclusive) = (
+                    meta.span_min(&cmp).to_vec(),
+                    meta.span_max(&cmp).to_vec(),
+                    meta.span_max_is_exclusive(&cmp),
+                );
+                let at_bottom = !cf.bottom_overlaps(&span_min, &span_max, exclusive)
+                    && !staged_range_overlaps(cf, &staged_bottom, (&span_min, &span_max, exclusive));
                 if at_bottom {
-                    staged_bottom.push((span_min, span_max));
+                    staged_bottom.push((span_min, span_max, exclusive));
                 }
                 meta.level = if at_bottom {
                     cf.bottom_level_index() as u32
@@ -956,8 +1012,7 @@ impl DB {
                 // mis-stamped a table spanning a boundary. L0 is never
                 // partition-clean, so it is never stamped.
                 meta.partition = if at_bottom {
-                    cf.partition_resolver_snapshot()?
-                        .confined_name(&meta.min_key, &meta.max_key, &cmp)?
+                    attach_stamp(&cf.partition_resolver_snapshot()?, &meta, &cmp)?
                 } else {
                     None
                 };
@@ -1119,7 +1174,7 @@ impl DB {
 
         // Stage and validate every table before installing anything.
         let mut staged: Vec<(Arc<SstHandle>, bool)> = Vec::new();
-        let mut staged_bottom: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut staged_bottom: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         for t in &part.tables {
             let new_id = self.inner.next_file_id();
             let mut meta = SstMeta {
@@ -1155,12 +1210,17 @@ impl DB {
             }
             meta.min_key = t.min_key.clone();
             meta.max_key = t.max_key.clone();
+            pin_fragments_only_bounds(&mut meta, t.num_entries);
             let cmp = cf.cmp();
-            let (span_min, span_max) = (meta.span_min(&cmp).to_vec(), meta.span_max(&cmp).to_vec());
-            let at_bottom = !cf.bottom_overlaps(&span_min, &span_max)
-                && !staged_range_overlaps(cf, &staged_bottom, &span_min, &span_max);
+            let (span_min, span_max, exclusive) = (
+                meta.span_min(&cmp).to_vec(),
+                meta.span_max(&cmp).to_vec(),
+                meta.span_max_is_exclusive(&cmp),
+            );
+            let at_bottom = !cf.bottom_overlaps(&span_min, &span_max, exclusive)
+                && !staged_range_overlaps(cf, &staged_bottom, (&span_min, &span_max, exclusive));
             if at_bottom {
-                staged_bottom.push((span_min, span_max));
+                staged_bottom.push((span_min, span_max, exclusive));
             }
             meta.level = if at_bottom {
                 cf.bottom_level_index() as u32
@@ -1173,8 +1233,7 @@ impl DB {
             meta.vlog_size = t.vlog_size;
             // Stamped only when partition-confined, as `attach_part` does.
             meta.partition = if at_bottom {
-                cf.partition_resolver_snapshot()?
-                    .confined_name(&meta.min_key, &meta.max_key, &cmp)?
+                attach_stamp(&cf.partition_resolver_snapshot()?, &meta, &cmp)?
             } else {
                 None
             };
@@ -2165,6 +2224,17 @@ impl DB {
         // the set this one is about to install rather than the one before it —
         // which is what the old single-lock validate-and-append gave.
         let _lifecycle = self.inner.cf_lifecycle_mu.lock();
+        if !cf.comparator().is_bytewise() && cf.holds_range_tombstones() {
+            // The other half of `txn::validate_range_bounds`: partitioning and
+            // range deletes go together only under a bytewise comparator
+            // (spec § Partitions and parts), whichever comes first.
+            return Err(OndaError::InvalidArgs(format!(
+                "column family {:?} holds range tombstones under the non-bytewise comparator \
+                 {:?}; partitioning it needs a bytewise comparator",
+                cf.name(),
+                cf.comparator().name()
+            )));
+        }
         let candidate = cf.plan_partition_rule_addition(&rule)?;
         let edit =
             crate::manifest_edit::VersionEdit::new(vec![crate::manifest_edit::Op::SetCfConfig {
