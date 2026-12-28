@@ -988,7 +988,9 @@ tables of every level ≥ 1 have pairwise disjoint spans. wavesdb in compat
 mode before 0.24 did not clip, so a directory it wrote can hold a table whose
 fragment reaches over the tables after it. Every open checks each level ≥ 1
 from the catalog alone (`compaction::overlapping_runs`). A read-only open
-refuses such a directory as `Corruption` naming the level; a read-write open
+refuses such a directory as `Corruption` naming the level (except the format
+upgrade's own opens of its 0.9 source and of the rebuild it verifies,
+`OverlapCheck::Defer`: the read-write open after the swap repairs); a read-write open
 repairs it before it serves anything or starts a worker
 (`compaction::repair_overlapping_levels`): each overlapping run, closed over
 spans, is compacted into its own level at retention floor 0, without folding

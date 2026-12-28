@@ -3681,12 +3681,16 @@ fn finish_open(
     inner: &Arc<DbInner>,
     manifest: &Manifest,
     receivers: WorkerReceivers,
+    overlaps: OverlapCheck,
 ) -> Result<()> {
     if inner.opts.read_only {
         // A level >= 1 whose spans meet would be read wrong (a point read
         // consults the table to a key's left for covering fragments), and a
         // read-only open may not repair it: refuse it instead.
-        return refuse_overlapping_levels(inner);
+        return match overlaps {
+            OverlapCheck::Refuse => refuse_overlapping_levels(inner),
+            OverlapCheck::Defer => Ok(()),
+        };
     }
     ensure_instance_nonce(inner)?;
     ensure_wal_floor(inner)?;
@@ -3699,6 +3703,19 @@ fn finish_open(
     Ok(())
 }
 
+/// What a read-only open does with a level >= 1 whose tables' spans overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlapCheck {
+    /// Refuse it as `Corruption`: a reader may not misread it.
+    Refuse,
+    /// Open it anyway. Only the format upgrade's own read-only opens (its
+    /// 0.9 source and the rebuild it verifies) do: they read the directory
+    /// to transcode it one for one, and the read-write open after the swap
+    /// repairs the level before it serves anything.
+    #[cfg_attr(not(feature = "legacy-onda"), allow(dead_code))]
+    Defer,
+}
+
 /// Refuse a directory one of whose families has a level >= 1 whose tables'
 /// spans meet (`compaction::overlapping_runs`): yoloDB epoch 1 requires every
 /// level >= 1 to be span-disjoint, and a read-only open cannot repair it.
@@ -3706,7 +3723,19 @@ fn refuse_overlapping_levels(inner: &Arc<DbInner>) -> Result<()> {
     let cfs: Vec<Arc<ColumnFamily>> = inner.cfs.read().values().cloned().collect();
     for cf in &cfs {
         if let Some(message) = crate::compaction::describe_overlapping_level(cf) {
-            return Err(OndaError::Corruption(message));
+            let remedy = match inner.ctx.format {
+                crate::format::FormatProfile::Epoch1 => "a read-write open repairs it",
+                #[cfg(feature = "legacy-onda")]
+                crate::format::FormatProfile::Onda09 => {
+                    "upgrade it (a read-write open, or `yolodb upgrade`) to repair it"
+                }
+                #[cfg(feature = "waves08")]
+                crate::format::FormatProfile::Waves08 => {
+                    "ondaDB opens a wavesdb directory read-only only, so wavesdb must repair it 
+                     (a read-write open by wavesdb 0.24 or later)"
+                }
+            };
+            return Err(OndaError::Corruption(format!("{message}; {remedy}")));
         }
     }
     Ok(())
@@ -3824,7 +3853,7 @@ impl DB {
     /// Open without running layout migration. Kept separate so migration can
     /// recover and flush the legacy layout under the ordinary DB invariants.
     fn open_impl(opts: Options) -> Result<DB> {
-        Self::open_with_format(opts, crate::format::FormatProfile::Epoch1, None)
+        Self::open_with_format(opts, crate::format::FormatProfile::Epoch1, None, OverlapCheck::Refuse)
     }
 
     /// Open a database whose files are in format family `format`.
@@ -3842,6 +3871,7 @@ impl DB {
         opts: Options,
         format: crate::format::FormatProfile,
         lock: Option<DirLock>,
+        overlaps: OverlapCheck,
     ) -> Result<DB> {
         if format != crate::format::FormatProfile::Epoch1 && !opts.read_only {
             return Err(OndaError::InvalidArgs(
@@ -3902,7 +3932,7 @@ impl DB {
         // A managed catalog, this engine's or wavesdb's: observe its last
         // commit and refuse a floor above what was recovered.
         crate::managed::finish_open(&inner, &manifest, managed_open)?;
-        finish_open(&inner, &manifest, receivers)?;
+        finish_open(&inner, &manifest, receivers, overlaps)?;
         Ok(DB { inner })
     }
 

@@ -210,7 +210,15 @@ pub(crate) fn open_read_only_locked(
     opts.read_only = true;
     opts.migrate_to_unified = false;
     opts.unified_memtable = catalog.wal_layout == crate::manifest::WalLayout::Unified;
-    crate::DB::open_with_format(opts, crate::format::FormatProfile::Onda09, lock)
+    // The format upgrade reads its source under the lock it holds, to
+    // transcode it one for one; the read-write open after the swap repairs
+    // a span-overlapping level. A caller's own read-only open refuses one.
+    let overlaps = if lock.is_some() {
+        crate::db::OverlapCheck::Defer
+    } else {
+        crate::db::OverlapCheck::Refuse
+    };
+    crate::DB::open_with_format(opts, crate::format::FormatProfile::Onda09, lock, overlaps)
 }
 
 #[cfg(test)]

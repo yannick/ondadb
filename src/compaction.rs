@@ -3043,9 +3043,9 @@ pub(crate) fn describe_overlapping_level(cf: &ColumnFamily) -> Option<String> {
             Some(format!(
                 "column family {:?}: level {level} holds tables whose spans overlap \
                  (ids {}; {} such run(s) in the level), which a reader of the level \
-                 cannot rely on: a compaction kept a range fragment past the tables \
-                 after it (wavesdb in compat mode before 0.24 did). A read-write open \
-                 repairs it by re-cutting the run",
+                 cannot rely on (wavesdb in compat mode before 0.24 kept a range \
+                 fragment past the tables after it; ondaDB before 0.20.1 could install \
+                 a stale compaction's output beside a newer one)",
                 cf.name(),
                 ids.join(", "),
                 runs.len()

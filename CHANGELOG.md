@@ -22,7 +22,12 @@ entries below cite).
   retention floor 0, which drops nothing (`tests/span_overlap_repair.rs`,
   over a directory wavesdb `adce57c` wrote). A directory of wavesdb's own
   bodies opens read-only only, so one with such a level is refused until
-  wavesdb itself repairs it.
+  wavesdb itself repairs it. ondaDB before 0.20.1 could leave such a level too
+  (two overlapping tables from its stale-compaction race), in 0.9 directories
+  as well: the format upgrade reads its source and verifies its rebuild
+  without the refusal, and the read-write open after the swap repairs it
+  (`upgrade::tests::a_09_directory_with_an_overlapping_level_upgrades_and_is_repaired`);
+  a read-only open of a 0.9 directory refuses it and names the upgrade.
 
 - **Data loss: a part moved away and back while a deletion was still queued
   lost its files.** A table keeps its id across a part move and every tier
