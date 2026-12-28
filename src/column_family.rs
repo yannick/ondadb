@@ -3882,6 +3882,19 @@ impl ColumnFamily {
             .any(|th| th.meta.has_ranges())
     }
 
+    /// Whether this family holds a range tombstone anywhere: a table, a
+    /// memtable, or (in the unified layout, conservatively, any family's) the
+    /// shared store.
+    pub(crate) fn holds_range_tombstones(&self) -> bool {
+        if self.has_range_fragments() {
+            return true;
+        }
+        let s = self.state.read();
+        !s.mem.ranges().is_empty()
+            || s.imm.iter().any(|i| !i.mem.ranges().is_empty())
+            || self.ctx.unified.as_ref().is_some_and(|u| u.has_ranges())
+    }
+
     /// Markers the database-wide committed-span index currently holds.
     pub(crate) fn span_marker_count(&self) -> usize {
         self.ctx.span_index.len()

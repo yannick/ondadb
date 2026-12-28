@@ -76,6 +76,19 @@ use crate::sst::vlog_path_for;
 /// binary search and gap-owner rule depend on, so such a pair goes to L0, where
 /// overlap is legal. The 0.8.2 check compared `min_key`/`max_key` only, which
 /// was exact while every table was point-only.
+/// A fragments-only table's point bounds, as compaction writes them: its first
+/// fragment's start for both. Its reader reports empty point keys, and a span
+/// starting at the empty key overlaps everything, so the table would land at
+/// L0 and lose its stamp; a point read finds its fragments as the gap owner.
+fn pin_fragments_only_bounds(meta: &mut SstMeta, num_entries: u64) {
+    if num_entries == 0 && meta.range_count > 0 {
+        if let Some(start) = meta.range_min_key.clone() {
+            meta.min_key = start.clone();
+            meta.max_key = start;
+        }
+    }
+}
+
 /// The partition an attached table is stamped with: the one its whole span,
 /// points and range fragments, lies in (spec § P.7 and § Partitions and
 /// parts), or `None`. A fragment reaching past the partition would carry a
@@ -970,6 +983,7 @@ impl DB {
 
                 meta.min_key = reader.min_key().to_vec();
                 meta.max_key = reader.max_key().to_vec();
+                pin_fragments_only_bounds(&mut meta, reader.num_entries());
                 let cmp = cf.cmp();
                 let (span_min, span_max, exclusive) = (
                     meta.span_min(&cmp).to_vec(),
@@ -1196,6 +1210,7 @@ impl DB {
             }
             meta.min_key = t.min_key.clone();
             meta.max_key = t.max_key.clone();
+            pin_fragments_only_bounds(&mut meta, t.num_entries);
             let cmp = cf.cmp();
             let (span_min, span_max, exclusive) = (
                 meta.span_min(&cmp).to_vec(),
@@ -2209,6 +2224,17 @@ impl DB {
         // the set this one is about to install rather than the one before it —
         // which is what the old single-lock validate-and-append gave.
         let _lifecycle = self.inner.cf_lifecycle_mu.lock();
+        if !cf.comparator().is_bytewise() && cf.holds_range_tombstones() {
+            // The other half of `txn::validate_range_bounds`: partitioning and
+            // range deletes go together only under a bytewise comparator
+            // (spec § Partitions and parts), whichever comes first.
+            return Err(OndaError::InvalidArgs(format!(
+                "column family {:?} holds range tombstones under the non-bytewise comparator \
+                 {:?}; partitioning it needs a bytewise comparator",
+                cf.name(),
+                cf.comparator().name()
+            )));
+        }
         let candidate = cf.plan_partition_rule_addition(&rule)?;
         let edit =
             crate::manifest_edit::VersionEdit::new(vec![crate::manifest_edit::Op::SetCfConfig {

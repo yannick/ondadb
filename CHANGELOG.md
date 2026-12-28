@@ -39,7 +39,13 @@ entries below cite).
   longer takes a span that merely touches a bottom table at a fragment `end`
   for an overlap, so a re-attached part comes back stamped at the bottom. A
   partitioned family whose comparator is not bytewise refuses range deletes
-  (`InvalidArgs`), since its partitions have no bounds a fragment can carry.
+  (`InvalidArgs`), since its partitions have no bounds a fragment can carry,
+  and refuses a partition rule once it holds range tombstones. A push-down
+  and the job range lock take tables by span, not by point keys, so a
+  fragments-only table (whose point bounds are its first key) is never left
+  out of a job that writes inside its fragments; attach gives such a table
+  those bounds too instead of the empty keys its reader reports, which made
+  a re-attached or mounted fragments-only part land in L0 unstamped.
   `tests/partition_fragments.rs`.
 
 - **`attach_part` refuses a table whose `.vlog` is missing or too short.** A

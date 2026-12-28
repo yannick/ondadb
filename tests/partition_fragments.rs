@@ -218,3 +218,184 @@ fn a_partitioned_family_with_a_non_bytewise_comparator_refuses_range_deletes() {
         .unwrap();
     db.delete_range(&plain, b"a/9", b"a/1").unwrap();
 }
+
+/// Level disjointness by span: no table of a level >= 1 starts inside the
+/// span of the one before it. A fragment end is exclusive.
+fn assert_levels_disjoint(db: &DB, cf: &Arc<ColumnFamily>) {
+    let _ = db;
+    for (level, tables) in cf.table_metadata().iter().enumerate().skip(1) {
+        for pair in tables.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let a_end = match &a.range_max_key {
+                Some(e) if e > &a.max_key => (e.clone(), true),
+                _ => (a.max_key.clone(), false),
+            };
+            let b_start = match &b.range_min_key {
+                Some(s) if s < &b.min_key => s.clone(),
+                _ => b.min_key.clone(),
+            };
+            let overlap = if a_end.1 { b_start < a_end.0 } else { b_start <= a_end.0 };
+            assert!(
+                !overlap,
+                "level {level}: table {} (span to {:?}) and table {} (from {:?}) overlap",
+                a.id, a_end.0, b.id, b_start
+            );
+        }
+    }
+}
+
+
+/// A fragments-only part attached back comes back stamped at the bottom:
+/// attach gives the table the bounds compaction gives it, not the empty
+/// point keys its reader reports (whose span would overlap everything).
+#[test]
+fn a_fragments_only_part_reattached_comes_back_stamped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(tmp.path());
+    let cf = db
+        .create_column_family("events", rules(&[("a/", "a"), ("c/", "c"), ("e/", "e")]))
+        .unwrap();
+    // No key in c at all: its piece of the delete is a fragments-only table.
+    for k in ["a/1", "a/2", "e/1", "e/2"] {
+        put(&db, &cf, k, "v");
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    let snapshot = db.snapshot();
+    db.delete_range(&cf, b"a/2", b"e/2").unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    drop(snapshot);
+    let detached = db.detach_part(&cf, "c").unwrap();
+    db.attach_part(&cf, &detached.dir).unwrap();
+    db.export_part(&cf, "c").expect("the re-attached fragments-only part is stamped");
+    assert_levels_disjoint(&db, &cf);
+    for (k, want) in [("a/1", Some("v")), ("a/2", None), ("e/1", None), ("e/2", Some("v"))] {
+        assert_eq!(get(&db, &cf, k).as_deref(), want, "{k}");
+    }
+}
+
+/// The other half of the non-bytewise rule: a family that already holds range
+/// tombstones refuses a partition rule.
+#[test]
+fn a_non_bytewise_family_with_range_tombstones_refuses_a_partition_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(tmp.path());
+    let cf = db
+        .create_column_family(
+            "rev",
+            ColumnFamilyConfig {
+                comparator_name: "reverse".into(),
+                ..ColumnFamilyConfig::default()
+            },
+        )
+        .unwrap();
+    let rule = PartitionRule {
+        prefix: b"a/".to_vec(),
+        name: "a".into(),
+    };
+    db.delete_range(&cf, b"a/9", b"a/1").unwrap();
+    assert!(matches!(
+        db.add_partition_rule(&cf, rule.clone()),
+        Err(OndaError::InvalidArgs(_))
+    ));
+    db.flush_memtable(&cf).unwrap();
+    assert!(matches!(
+        db.add_partition_rule(&cf, rule.clone()),
+        Err(OndaError::InvalidArgs(_))
+    ));
+    // A bytewise family takes the rule beside its tombstones.
+    let bytewise = db.create_column_family("bytes", ColumnFamilyConfig::default()).unwrap();
+    db.delete_range(&bytewise, b"a/1", b"a/9").unwrap();
+    db.add_partition_rule(&bytewise, rule).unwrap();
+}
+
+/// The same by reference: a fragments-only part mounted from a shared tier
+/// lands at the bottom, stamped, rather than at L0 with an empty-key span.
+#[test]
+fn a_fragments_only_part_mounted_by_reference_is_stamped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let open_shared = |name: &str| {
+        let mut opts = Options::new(tmp.path().join(name).to_str().unwrap());
+        opts.tiers = vec![ondadb::TierDef::new("cas", shared.to_str().unwrap()).shared()];
+        let db = DB::open(opts).unwrap();
+        db.enable_format_capabilities(CAP_RANGE_DELETES).unwrap();
+        db
+    };
+    let src = open_shared("src");
+    let cfg = || rules(&[("a/", "a"), ("c/", "c"), ("e/", "e")]);
+    let cf = src.create_column_family("events", cfg()).unwrap();
+    for k in ["a/1", "a/2", "e/1", "e/2"] {
+        put(&src, &cf, k, "v");
+    }
+    src.flush_memtable(&cf).unwrap();
+    src.compact(&cf).unwrap();
+    let snapshot = src.snapshot();
+    src.delete_range(&cf, b"a/2", b"e/2").unwrap();
+    src.flush_memtable(&cf).unwrap();
+    src.compact(&cf).unwrap();
+    drop(snapshot);
+    src.move_part_to_tier(&cf, "c", "cas").unwrap();
+    let part = src.export_part(&cf, "c").unwrap();
+
+    let dst = open_shared("dst");
+    let other = dst.create_column_family("events", cfg()).unwrap();
+    // A bottom level to land in beside: a span starting at the empty key
+    // would overlap it.
+    for k in ["a/9", "e/9"] {
+        put(&dst, &other, k, "v");
+    }
+    for i in 0..64 {
+        put(&dst, &other, &format!("z/{i:02}"), "filler");
+    }
+    dst.flush_memtable(&other).unwrap();
+    dst.compact(&other).unwrap();
+    dst.attach_part_by_ref(&other, &part, "cas").unwrap();
+    assert!(
+        dst.list_partitions(&other).iter().any(|p| p.partition == "c"),
+        "partitions after the mount: {:?}",
+        dst.list_partitions(&other)
+    );
+}
+
+/// A fragments-only table claims only its first key as a point bound, so a
+/// scan starting past that key must still apply its fragments: an ingested
+/// older version under them stays hidden from gets and bounded scans alike.
+#[test]
+fn reads_past_a_fragments_only_tables_first_key_see_its_fragments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(tmp.path());
+    let cf = db
+        .create_column_family("events", rules(&[("a/", "a"), ("c/", "c"), ("e/", "e")]))
+        .unwrap();
+    for k in ["a/1", "e/1"] {
+        put(&db, &cf, k, "v");
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    let mut ingestion = db.start_ingestion(&cf).unwrap();
+    ingestion.write(b"c/4", b"old", Duration::ZERO).unwrap();
+    db.delete_range(&cf, b"a/2", b"e/0").unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    ingestion.finish().unwrap();
+    assert_eq!(get(&db, &cf, "c/4"), None);
+    let txn = db.begin();
+    let mut it = txn.new_iterator_bounded(
+        &cf,
+        std::ops::Bound::Included(&b"c/2"[..]),
+        std::ops::Bound::Excluded(&b"d"[..]),
+    );
+    it.seek_to_first();
+    assert!(!it.valid(), "a bounded scan from c/2 shows {:?}", it.valid().then(|| it.key().to_vec()));
+    let mut all = txn.new_iterator(&cf);
+    all.seek_to_first();
+    let mut keys = Vec::new();
+    while all.valid() {
+        keys.push(String::from_utf8(all.key().to_vec()).unwrap());
+        all.next();
+    }
+    assert_eq!(keys, ["a/1", "e/1"]);
+}

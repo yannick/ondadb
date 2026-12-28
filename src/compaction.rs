@@ -962,7 +962,8 @@ fn overlap_bytes(
         return 0; // nothing below the deepest level
     };
     lvl.iter()
-        .filter(|t| ranges_overlap(cmp, &t.meta.min_key, &t.meta.max_key, min_key, max_key))
+        // Span bounds, as the job that follows gathers its targets.
+        .filter(|t| ranges_overlap(cmp, t.meta.span_min(cmp), t.meta.span_max(cmp), min_key, max_key))
         .fold(0u64, |sum, t| {
             sum.saturating_add(t.meta.klog_size.saturating_add(t.meta.vlog_size))
         })
@@ -1004,7 +1005,7 @@ fn rank_candidates(
     let scores: Vec<(u128, u128)> = candidates
         .iter()
         .map(|c| {
-            let over = overlap_bytes(levels, cmp, target, &c.meta.min_key, &c.meta.max_key);
+            let over = overlap_bytes(levels, cmp, target, c.meta.span_min(cmp), c.meta.span_max(cmp));
             let src = c.meta.klog_size.saturating_add(c.meta.vlog_size).max(1);
             (over as u128, src as u128)
         })
@@ -1072,9 +1073,11 @@ fn lock_job(
     reason: CompactionReason,
 ) -> Locked {
     let cmp = cf.cmp();
+    // Span bounds: an input's fragments reach past its point keys, and a job
+    // racing on keys under them would write outputs its tombstones never saw.
     let spans: Vec<(&[u8], &[u8])> = inputs
         .iter()
-        .map(|t| (t.meta.min_key.as_slice(), t.meta.max_key.as_slice()))
+        .map(|t| (t.meta.span_min(&cmp), t.meta.span_max(&cmp)))
         .collect();
     let Some(range) = crate::range_lock::KeyRange::union(spans, &cmp) else {
         return Locked::Busy;
@@ -1260,7 +1263,19 @@ fn compact_into(
         let (min_key, max_key) = key_span(&inputs, &cmp);
         if target != level && target < levels.len() {
             for th in &levels[target] {
-                if ranges_overlap(&cmp, &th.meta.min_key, &th.meta.max_key, &min_key, &max_key) {
+                // Span bounds, as `gather_target` uses: a target table whose
+                // fragments reach into the job (a fragments-only table claims
+                // only its first key as a point bound) must be an input, or the
+                // job's output lands inside its span and the level stops being
+                // disjoint, where a point read consults only the table to the
+                // key's left.
+                if ranges_overlap(
+                    &cmp,
+                    th.meta.span_min(&cmp),
+                    th.meta.span_max(&cmp),
+                    &min_key,
+                    &max_key,
+                ) {
                     if is_foreign_mount(db, &th.meta) {
                         return Vec::new();
                     }
@@ -1561,6 +1576,11 @@ impl<'a> CompactionOutputBuilder<'a> {
         // of any other comparator refuses range deletes once it partitions
         // (`txn::validate_range_bounds`), so it reaches here only with
         // fragments older than its rules, which keep the owned-interval clip.
+        //
+        // A bottom job of a family with no rules carries an empty resolver, so
+        // it clips "exactly" too: its one region is the whole keyspace, which
+        // only moves pieces below an output's first key into a table of their
+        // own. Harmless, and the same layout reads rely on.
         self.exact =
             self.partitioner.is_some() && !fragments.is_empty() && self.cmp.is_bytewise();
         self.fragments = fragments;
@@ -6128,6 +6148,75 @@ mod tests {
             "BENCH reopened_bottom_tombstone_compaction {} us",
             elapsed.as_micros()
         );
+        db.close().unwrap();
+    }
+
+    /// A push-down (`compact_level`, the manual sweep's step) picks its target
+    /// tables by span. A fragments-only table claims only its first key as a
+    /// point bound; picked by point bounds it was left out, the pushed-down
+    /// table landed inside its span, and a point read past that table took it
+    /// as the gap owner and never saw the fragment, so an ingested older
+    /// version came back. The sweep's final in-place rewrite repaired the
+    /// level, but the overlapping one was installed, and durable, in between.
+    #[test]
+    fn a_push_down_takes_a_fragments_only_target_by_span() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::DB::open(crate::Options::new(dir.path().to_str().unwrap())).unwrap();
+        db.enable_format_capabilities(crate::format::CAP_RANGE_DELETES).unwrap();
+        let rule = |p: &str| crate::PartitionRule { prefix: p.as_bytes().to_vec(), name: p.trim_end_matches('/').into() };
+        let cf = db
+            .create_column_family(
+                "events",
+                crate::ColumnFamilyConfig { partition_rules: vec![rule("a/"), rule("c/"), rule("e/")], ..Default::default() },
+            )
+            .unwrap();
+        for k in ["a/1", "e/1"] {
+            db.put(&cf, k.as_bytes(), b"v", Duration::ZERO).unwrap();
+        }
+        db.flush_memtable(&cf).unwrap();
+        db.compact(&cf).unwrap();
+        // The ingestion reserves its sequence now and pins the retention floor
+        // below it, so the range delete's fragment stays at the bottom.
+        let mut ingestion = db.start_ingestion(&cf).unwrap();
+        ingestion.write(b"c/4", b"old", Duration::ZERO).unwrap();
+        db.delete_range(&cf, b"a/2", b"e/0").unwrap();
+        db.flush_memtable(&cf).unwrap();
+        db.compact(&cf).unwrap();
+        // As the manual sweep holds them: no background job runs beside.
+        let push_down = || {
+            let _mu = cf.compact_mu.lock();
+            let _range = cf.range_locks.acquire_blocking(crate::range_lock::KeyRange::all());
+            super::compact_level(&db.inner, &cf, 0).unwrap();
+        };
+        // The level below gets partition c's tables: a fragments-only one
+        // over [c/, c/5) and c/5's, then c/3 is pushed down between them.
+        db.put(&cf, b"c/5", b"new", Duration::ZERO).unwrap();
+        db.flush_memtable(&cf).unwrap();
+        push_down();
+        db.put(&cf, b"c/3", b"new", Duration::ZERO).unwrap();
+        db.flush_memtable(&cf).unwrap();
+        push_down();
+        let levels = cf.table_metadata();
+        let cmp = cf.cmp();
+        for tables in levels.iter().skip(1) {
+            for pair in tables.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let reach = |key: &[u8]| {
+                    let o = cmp.compare(key, a.span_max(&cmp));
+                    if a.span_max_is_exclusive(&cmp) { o.is_lt() } else { o.is_le() }
+                };
+                assert!(
+                    !reach(b.span_min(&cmp)),
+                    "table {} starts inside table {}'s span: the level is not disjoint",
+                    b.id,
+                    a.id
+                );
+            }
+        }
+        ingestion.finish().unwrap();
+        assert_eq!(db.get(&cf, b"c/3").unwrap(), b"new");
+        assert!(matches!(db.get(&cf, b"c/4"), Err(crate::OndaError::NotFound)), "the ingested c/4 is older than the range delete");
         db.close().unwrap();
     }
 }
