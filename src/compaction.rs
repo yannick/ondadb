@@ -2953,10 +2953,36 @@ fn install_compaction_outputs(
                 "compaction dropped a table that was not one of its inputs — that \
              is committed data becoming unreachable (level={level} target={target})"
             );
+            // A level >= 1 is one sorted run of span-disjoint tables: point
+            // reads binary-search it and consult only the table to a key's
+            // left for covering fragments. A job that left a table out of its
+            // targets would break that here, durably.
+            debug_assert!(
+                target == 0
+                    || level_spans_are_disjoint(cmp, updated[target].iter().map(|t| &t.meta)),
+                "compaction left level {target} with overlapping table spans"
+            );
             updated
         },
         p,
     );
+}
+
+/// Whether tables, sorted by `min_key`, have pairwise disjoint spans (points
+/// and range fragments; a fragment `end` is exclusive) in that order.
+fn level_spans_are_disjoint<'a>(cmp: &ComparatorRef, tables: impl Iterator<Item = &'a SstMeta>) -> bool {
+    let mut previous: Option<&SstMeta> = None;
+    for meta in tables {
+        if let Some(prev) = previous {
+            let o = cmp.compare(meta.span_min(cmp), prev.span_max(cmp));
+            let overlaps = if prev.span_max_is_exclusive(cmp) { o.is_lt() } else { o.is_le() };
+            if overlaps {
+                return false;
+            }
+        }
+        previous = Some(meta);
+    }
+    true
 }
 
 /// Undo [`install_compaction_outputs`] after a failed snapshot write.
