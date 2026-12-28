@@ -132,8 +132,8 @@ both since 0.24 (`sst::check_table_caps`).
 | 10 | wavesdb native bodies | read-only (step 2c) | `CapWaves08Bodies` (step 2b; native profile since 2d) |
 | 11 | unified WAL replay floor | `CAP_WAL_FLOOR` | `CapWALFloor` |
 | 12 | range deletes in a prepare frame | `CAP_PREPARED_RANGE_DELETES` | `CapPreparedRangeDeletes` |
-| 13 | dictionaries in per-table value files | `CAP_VLOG_DICTIONARIES` (0.24, read and write) | assigned 0.24, to implement |
-| 14 | compression groups in per-table value files | `CAP_VLOG_GROUPS_PER_TABLE` (0.24, read and write) | assigned 0.24, to implement |
+| 13 | dictionaries in per-table value files | `CAP_VLOG_DICTIONARIES` (0.24, read and write) | `CapVlogDictionaries` (0.24, compat mode) |
+| 14 | compression groups in per-table value files | `CAP_VLOG_GROUPS_PER_TABLE` (0.24, read and write) | `CapVlogGroupsPerTable` (0.24, compat mode) |
 
 **Bits 13 and 14** are *assigned (0.24, row V2)*. The bytes are in
 `epoch1.md` § vlog layout (here: `formats.md` § Value-file dictionaries,

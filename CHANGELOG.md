@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+The 0.24 line: yoloDB 0.24 rows P, Q and V2, group commit, and two clear
+fixes. What an application must check before it upgrades — every part digest
+changes, two new one-way capability bits, new public struct fields, attach
+and checkpoint behaviour — is in `UPGRADE.md` § Upgrading to 0.24.
+
+### Parts and checkpoints (yoloDB 0.24 rows P and Q)
+
 yoloDB 0.24 rows P (parts) and Q (object-store checkpoints), ondaDB side
 (yolodb-format `spec/epoch1.md` § Parts, tiers and partitions (0.24) and
 § Object-store checkpoints (0.24), `spec/semantics.md` § Partitions and parts
@@ -9,7 +16,7 @@ and § Copies; rationale and decisions D-P1–D-P4, D-Q1 in
 `spec/proposals/0.24-parts-checkpoints-values.md`, whose § numbers the
 entries below cite).
 
-### Fixed
+#### Fixed
 
 - **A clear interrupted by a crash left the family's detached parts behind.**
   A clear removed `detached/` only after its catalog change was durable,
@@ -208,7 +215,7 @@ entries below cite).
   partition** — both ends in it and no boundary between them (spec § P.7).
   It stamped by `min_key` alone, mis-stamping a table a boundary falls inside.
 
-### Changed
+#### Changed
 
 - **The part digest changed (decision D-P1).** `export_part` now computes the
   yoloDB part digest (spec § P.4), the same in ondaDB and wavesdb for the
@@ -248,12 +255,13 @@ entries below cite).
 - D-P4 is ondaDB's existing behaviour: a family whose derived partition scheme
   is not registered opens, and compaction and part operations refuse.
 
-yoloDB 0.24 row V2 (dictionaries and compression groups in per-table value
-files), ondaDB side (yolodb-format `spec/epoch1.md` § vlog layout, § Value-file
-dictionaries, § Value-file groups; rationale in
-`spec/proposals/0.24-parts-checkpoints-values.md` § V2):
+### Value-file dictionaries and groups (yoloDB 0.24 row V2)
 
-### Added
+The ondaDB side of row V2 (yolodb-format `spec/epoch1.md` § vlog layout, § Value-file
+dictionaries, § Value-file groups; rationale in
+`spec/proposals/0.24-parts-checkpoints-values.md` § V2).
+
+#### Added
 
 - **Dictionaries and compression groups in per-table value files** (yoloDB
   0.24, divergence row V2; `docs/formats.md` § Value-file dictionaries,
@@ -294,7 +302,7 @@ dictionaries, § Value-file groups; rationale in
     (`tests/epoch1_vlog_corpus.rs`); every row of the spec's error table has a
     test (`tests/vlog_extras.rs`).
 
-### Changed
+#### Changed
 
 - `KNOWN_CAPS` is `0x78FF` (was `0x18FF`); `format::KNOWN_CAPS_0_23` keeps the
   old mask. `sst_footer::TABLE_CAPS` is `0x600F`.
@@ -317,9 +325,11 @@ dictionaries, § Value-file groups; rationale in
   slice of a cached value (or tripping an assertion on a cached group). A
   cached value of the wrong length is `Corruption`, not a `debug_assert`.
 
-Group commit for contended writers (#62), engine-internal (no format change):
+### Group commit (#62)
 
-### Changed
+Engine-internal; no format change.
+
+#### Changed
 
 - **Contended commits are grouped: one `commit_mu` critical section and one
   WAL write for many commits (#62).** Every commit has applied under
@@ -378,11 +388,14 @@ Group commit for contended writers (#62), engine-internal (no format change):
     `txn::tests::a_group_refuses_conflicts_with_its_own_earlier_members_alone`
     and `group_commit::tests`. `tests/surrealkv_suite.rs`'s
     `zero_length_wal_replays_as_empty` now pins the single stream.
+  - A release build no longer warns about an unused import in `wal.rs` (#79).
+
+### Clearing a family
 
 A per-family clear flushes the family before its catalog edit (yolodb-format
-`spec/semantics.md` § Clearing a family), engine-internal (no format change):
+`spec/semantics.md` § Clearing a family). Engine-internal; no format change.
 
-### Fixed
+#### Fixed
 
 - **A clear killed between its catalog edit and its directory wipe no longer
   brings the cleared data back.** In the per-family layout the family's own
