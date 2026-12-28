@@ -814,6 +814,46 @@ pub mod commit_park {
     }
 }
 
+/// Test-only rendezvous on the WAL-generation sweep: parks a sweep that has
+/// handed out a generation, before it unlinks it — the window in which a
+/// concurrent sweep must not hand out what waits on that generation
+/// (`tests/prepared_orphan_reuse.rs`). Keyed by the generation's path, which
+/// is unique per test directory. Debug builds only, armed explicitly, fires
+/// once per arm.
+#[cfg(debug_assertions)]
+pub mod sweep_pause {
+    use std::sync::mpsc::{Receiver, SyncSender};
+
+    type Armed = (String, SyncSender<()>, Receiver<()>);
+
+    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
+
+    /// Arm a pause on the sweep that hands out the generation at `path`.
+    /// Returns `(entered, release)`: `entered.recv()` blocks until that sweep
+    /// is parked, `release.send(())` lets it unlink.
+    #[doc(hidden)]
+    pub fn arm(path: &str) -> (Receiver<()>, SyncSender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        ARMED.lock().push((path.to_string(), entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn pause_if_armed(batch: &[(u64, String)]) {
+        let hit = {
+            let mut armed = ARMED.lock();
+            let at = armed
+                .iter()
+                .position(|(p, _, _)| batch.iter().any(|(_, b)| b == p));
+            at.map(|i| armed.remove(i))
+        };
+        if let Some((_, entered, release)) = hit {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
+}
+
 /// Test-only rendezvous on a column family's background paths, used to hold a
 /// rotation or a flush **in flight** across `drop_column_family` /
 /// `clear_column_family` (`tests/drop_rotation.rs`).
@@ -1382,16 +1422,50 @@ impl DbInner {
     /// flush is unlinked as soon as its pin clears rather than waiting for the
     /// next flush to come round.
     pub(crate) fn sweep_wal_gens(&self) {
-        let (unlink, retired) = self.wal_gens.lock().sweep();
-        // Unlink outside the lock: a flush worker must never wait on a `Drop`
-        // path's filesystem calls.
-        for path in unlink {
-            crate::wal::remove_wal_files(path);
-        }
-        if !retired.is_empty() {
-            let mut reg = self.prepared.lock();
-            for id in retired {
-                reg.forget(&id);
+        // Rounds: a generation counts as gone only once its unlink is durable
+        // and confirmed (`WalGenState::confirm_unlinked`), so a decision's
+        // generation, which waits for its prepare's, comes out of a later
+        // round — of this sweep or of another thread's. Handing both out at
+        // once, marked gone before either was unlinked, let a concurrent
+        // sweep (a flush worker beside `commit_prepared`) unlink the
+        // decision's first; a crash between the two then left a prepare with
+        // no decision, which replay brings back undecided.
+        loop {
+            let batch = self.wal_gens.lock().sweep();
+            if batch.is_empty() {
+                return;
+            }
+            #[cfg(debug_assertions)]
+            crate::db::sweep_pause::pause_if_armed(&batch);
+            // Unlink outside the lock: a flush worker must never wait on a
+            // `Drop` path's filesystem calls.
+            for (_, path) in &batch {
+                crate::wal::remove_wal_files(path);
+            }
+            // Durable before it is confirmed: what the confirmation frees
+            // may be unlinked next, and must not reach the disk first.
+            if let Some(dir) = batch
+                .first()
+                .and_then(|(_, p)| std::path::Path::new(p).parent())
+            {
+                if let Err(e) = crate::util::sync_dir(dir) {
+                    // Not confirmed: the generations stay in flight, and what
+                    // waits on them stays on disk — safe, and retried by
+                    // nothing until the next open.
+                    crate::util::log_warn(&format!(
+                        "wal: syncing {} after unlinking retired generations failed: {e}",
+                        dir.display()
+                    ));
+                    return;
+                }
+            }
+            let gens: Vec<u64> = batch.iter().map(|(g, _)| *g).collect();
+            let retired = self.wal_gens.lock().confirm_unlinked(&gens);
+            if !retired.is_empty() {
+                let mut reg = self.prepared.lock();
+                for id in retired {
+                    reg.forget(&id);
+                }
             }
         }
     }
