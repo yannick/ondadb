@@ -687,3 +687,99 @@ fn a_flush_racing_a_prepare_cannot_unlink_its_generation() {
     assert_eq!(db.get(&a, b"held").unwrap(), b"prepared");
     db.close().unwrap();
 }
+
+// ---- a kept generation holding a decision whose prepare is gone -----------
+
+const PIN_CRASH_DIR: &str = "ONDADB_PIN_CRASH_DIR";
+
+/// The child of `a_kept_decision_generation_outlives_its_prepares`: it runs
+/// the scenario and exits without a close (a crash), with every WAL synced.
+#[test]
+fn pin_crash_helper() {
+    let Ok(path) = std::env::var(PIN_CRASH_DIR) else {
+        return;
+    };
+    let db = open_unified(&path);
+    let a = cf(&db, "a");
+    let mut p1 = db.begin();
+    p1.put(&a, b"p1", b"committed", Duration::ZERO).unwrap();
+    p1.prepare(&id(1)).unwrap();
+    let mut p2 = db.begin();
+    p2.put(&a, b"p2", b"aborted", Duration::ZERO).unwrap();
+    p2.prepare(&id(2)).unwrap();
+    // A write beside them, or the rotation has no memtable to seal: prepare
+    // frames put nothing in it.
+    db.put(&a, b"seed", b"v", Duration::ZERO).unwrap();
+    db.rotate_unified_for_tests();
+    wait_for_flush(&db);
+    let withheld = |db: &DB| -> Vec<u64> {
+        unified_wal_generations(&path)
+            .into_iter()
+            .filter(|&g| db.wal_generation_is_withheld(g))
+            .collect()
+    };
+    // Flushed, and kept by the two undecided prepares.
+    let [prepare_gen] = withheld(&db)[..] else {
+        panic!("withheld after the first flush: {:?}", withheld(&db));
+    };
+    // Both decisions land in the next generation, beside a put and a third
+    // prepare that stays undecided and so keeps that generation on disk.
+    db.commit_prepared(&id(1)).unwrap();
+    db.abort_prepared(&id(2)).unwrap();
+    db.put(&a, b"plain", b"v", Duration::ZERO).unwrap();
+    let mut p3 = db.begin();
+    p3.put(&a, b"p3", b"undecided", Duration::ZERO).unwrap();
+    p3.prepare(&id(3)).unwrap();
+    db.rotate_unified_for_tests();
+    wait_for_flush(&db);
+    // The state under test: the prepares' generation is unlinked, the
+    // generation holding their decisions is kept by P3's pin.
+    let gens = unified_wal_generations(&path);
+    let [decision_gen] = withheld(&db)[..] else {
+        panic!("withheld after the second flush: {:?} of {gens:?}", withheld(&db));
+    };
+    assert!(decision_gen > prepare_gen, "{gens:?}");
+    assert!(!gens.contains(&prepare_gen), "the prepares' generation {prepare_gen} survived: {gens:?}");
+    assert!(gens.contains(&decision_gen), "the decisions' generation {decision_gen} is gone: {gens:?}");
+    db.sync_wal().unwrap();
+    std::process::exit(0);
+}
+
+/// wavesdb #106's pin bug, checked against ondaDB: a decided prepare's
+/// generation is retired once the generation holding its decision has
+/// flushed, even while a later undecided prepare keeps that decision
+/// generation on disk. A reopen then replays decisions whose prepare frames
+/// are gone. ondaDB allows exactly that (`WalGenState`'s ordering rule: the
+/// prepare is unlinked before its decision, never the reverse) and recovery
+/// treats such a decision as a no-op (`resolve_recovered_prepares`): its
+/// records reached L0 with the flush that made the prepare retirable, and the
+/// decision generation is below the replay floor, so nothing installs twice.
+/// The reopen must succeed, show P1's write once and P2's never, and register
+/// P3, which still commits.
+#[test]
+fn a_kept_decision_generation_outlives_its_prepares() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["pin_crash_helper", "--exact", "--nocapture"])
+        .env(PIN_CRASH_DIR, &path)
+        .status()
+        .expect("spawn the crash helper");
+    assert!(status.success(), "the crash helper failed");
+    for _ in 0..2 {
+        let db = DB::open(unified_opts(&path)).expect("the crash image reopens");
+        let a = get_cf(&db, "a");
+        assert_eq!(db.get(&a, b"p1").unwrap(), b"committed");
+        assert!(db.get(&a, b"p2").is_err(), "the aborted prepare's write is visible");
+        assert!(db.get(&a, b"p3").is_err(), "the undecided prepare's write is visible");
+        assert_eq!(db.get(&a, b"plain").unwrap(), b"v");
+        let ids: Vec<[u8; 16]> = db.list_prepared().iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![id(3)], "only P3 is undecided");
+        drop(db); // P3 stays undecided for the second open
+    }
+    let db = DB::open(unified_opts(&path)).unwrap();
+    db.commit_prepared(&id(3)).unwrap();
+    let a = get_cf(&db, "a");
+    assert_eq!(db.get(&a, b"p3").unwrap(), b"undecided");
+    db.close().unwrap();
+}
