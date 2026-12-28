@@ -237,6 +237,28 @@ Group commit for contended writers (#62), engine-internal (no format change):
     and `group_commit::tests`. `tests/surrealkv_suite.rs`'s
     `zero_length_wal_replays_as_empty` now pins the single stream.
 
+A per-family clear flushes the family before its catalog edit (yolodb-format
+`spec/semantics.md` § Clearing a family), engine-internal (no format change):
+
+### Fixed
+
+- **A clear killed between its catalog edit and its directory wipe no longer
+  brings the cleared data back.** In the per-family layout the family's own
+  WAL segments live in the directory `clear_column_family` wipes after its
+  edit is durable; a crash in between left them, and the reopen replayed the
+  old incarnation's unflushed writes into the family the catalog said was
+  empty (yolodb-format's clear gap, found from wavesdb's compat clear, which
+  had the same order). The clear now refuses further commits to the family
+  (`NotFound`, a stale handle) and flushes it through the ordinary path
+  before its edit, so the flush's edit is durable and its WAL removed first:
+  a crash before the clear's edit leaves the family whole, one after it only
+  tables the catalog no longer names. An empty memtable costs nothing. The
+  unified layout is unchanged (its leftovers carry the old unified id); only
+  a family's own memtable from before `migrate_to_unified` is flushed there.
+  Test: `engine_regressions::clear_killed_after_its_edit_does_not_replay_the_old_wal`,
+  which kills a child process at that boundary
+  (`DB::clear_column_family_observed`, doc-hidden).
+
 ## 0.23.7 — 2026-12-27
 
 ### Fixed

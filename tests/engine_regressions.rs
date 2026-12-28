@@ -204,6 +204,33 @@ fn crash_helper() {
             }
             db.sync_wal().unwrap();
         }
+        // Killed at the clear's riskiest boundary: its catalog edit is
+        // durable, nothing of the old family has been unlinked. The old
+        // family has tables and an unflushed WAL tail; a second family has
+        // both too and must come back whole.
+        "clear_after_edit" | "clear_after_edit_unified" => {
+            let mut o = Options::new(dir.to_str().unwrap());
+            o.unified_memtable = mode.ends_with("_unified");
+            let db = DB::open(o).unwrap();
+            // With the edit log the publish step, where the hook runs, follows
+            // the durable edit; without it the snapshot is written after.
+            db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS).unwrap();
+            let cf = db.create_column_family("default", ColumnFamilyConfig::default()).unwrap();
+            let other = db.create_column_family("other", ColumnFamilyConfig::default()).unwrap();
+            for i in 0..200u64 {
+                db.put(&cf, format!("old{i:04}").as_bytes(), &val(i, 32), ZERO).unwrap();
+                db.put(&other, format!("o{i:04}").as_bytes(), &val(i, 32), ZERO).unwrap();
+            }
+            db.flush_memtable(&cf).unwrap();
+            for i in 200..300u64 {
+                db.put(&cf, format!("old{i:04}").as_bytes(), &val(i, 32), ZERO).unwrap();
+                db.put(&other, format!("o{i:04}").as_bytes(), &val(i, 32), ZERO).unwrap();
+            }
+            db.sync_wal().unwrap();
+            // The process dies inside the clear: no wipe, no close, no drop.
+            let _ = db.clear_column_family_observed("default", &|| std::process::exit(0));
+            unreachable!("the clear returned past its crash point");
+        }
         // Die with flushes mid-flight and a WAL backlog.
         "backlog" => {
             let db = DB::open(Options::new(dir.to_str().unwrap())).unwrap();
@@ -412,6 +439,52 @@ fn clear_then_crash_does_not_resurrect_cleared_data() {
     }
     assert_eq!(count_keys(&db, &cf), 100);
     db.close().unwrap();
+}
+
+/// A clear killed after its catalog edit is durable and before the old
+/// family's directory is wiped. The edit says the family is empty, and the
+/// directory still holds whatever the old incarnation left there: before the
+/// clear flushed first, that included its WAL tail, which the reopen replayed
+/// into the empty family — 100 cleared keys back. Now the flush ahead of the
+/// edit has already removed it, so the family reopens empty (and the
+/// unified layout, whose leftovers carry the old id, stays as it was), while
+/// the other family keeps every write, flushed or not.
+fn clear_killed_after_its_edit(mode: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    run_crash(dir.path(), mode);
+    let opts = || {
+        let mut o = Options::new(dir.path().to_str().unwrap());
+        o.unified_memtable = mode.ends_with("_unified");
+        o
+    };
+    let db = DB::open(opts()).unwrap();
+    let cf = db.get_column_family("default").expect("the cleared family exists");
+    let other = db.get_column_family("other").unwrap();
+    for i in 0..300u64 {
+        match db.get(&cf, format!("old{i:04}").as_bytes()) {
+            Err(OndaError::NotFound) => {}
+            got => panic!("{mode}: cleared key old{i:04} came back: {got:?}"),
+        }
+        assert_eq!(db.get(&other, format!("o{i:04}").as_bytes()).unwrap(), val(i, 32));
+    }
+    assert_eq!(count_keys(&db, &cf), 0);
+    db.put(&cf, b"new", b"v", ZERO).unwrap();
+    db.close().unwrap();
+    let db = DB::open(opts()).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(db.get(&cf, b"new").unwrap(), b"v");
+    assert_eq!(count_keys(&db, &cf), 1);
+    db.close().unwrap();
+}
+
+#[test]
+fn clear_killed_after_its_edit_does_not_replay_the_old_wal() {
+    clear_killed_after_its_edit("clear_after_edit");
+}
+
+#[test]
+fn clear_killed_after_its_edit_unified() {
+    clear_killed_after_its_edit("clear_after_edit_unified");
 }
 
 // --------------------------------------------------------- CF lifecycle races

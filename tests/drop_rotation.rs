@@ -222,10 +222,14 @@ fn held_across(point: Point, op: Op, unified: bool) {
 
     // 5. A flush through the dropped handle is NotFound, not a silent no-op (only
     // the per-CF starter flushed through it). Checked after the crash image:
-    // on the old code this flush itself wrote into the replacement.
+    // on the old code this flush itself wrote into the replacement. A clear
+    // flushes the family before it retires it, so the parked rotation it
+    // waited for may complete into the old family's directory and the flush
+    // return Ok; what it must never do is reach the replacement (checked
+    // above and on reopen below).
     if !unified && point == Point::RotationBeforeWalOpen {
         assert!(
-            matches!(started, Err(OndaError::NotFound)),
+            matches!(started, Err(OndaError::NotFound)) || (op == Op::Clear && started.is_ok()),
             "flush_memtable on a family dropped under it returned {started:?}"
         );
     }

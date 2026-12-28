@@ -440,6 +440,12 @@ struct RotState {
     /// would write into a directory the drop is about to remove — or, once the
     /// name is reused, into the replacement's.
     retiring: bool,
+    /// A per-family clear is flushing the family before its catalog edit
+    /// ([`ColumnFamily::close_to_writes`]): commits are refused (`NotFound`, a
+    /// stale handle) while rotations and flushes still run, so the flush
+    /// empties the WAL of everything a commit ever acknowledged and nothing
+    /// lands in it afterwards. Undone only if the clear fails.
+    writes_closed: bool,
     /// Flush jobs between [`ColumnFamily::begin_flush`] and
     /// [`ColumnFamily::end_flush`]: writing a table into this family's
     /// directory, or publishing its `AddTable`.
@@ -1300,6 +1306,7 @@ impl ColumnFamily {
                 rotating: false,
                 preparing: false,
                 retiring: false,
+                writes_closed: false,
                 flushes: 0,
             }),
             cond: Condvar::new(),
@@ -1510,6 +1517,7 @@ impl ColumnFamily {
                 rotating: false,
                 preparing: false,
                 retiring: false,
+                writes_closed: false,
                 flushes: 0,
             }),
             cond: Condvar::new(),
@@ -1677,6 +1685,13 @@ impl ColumnFamily {
                     break;
                 }
             }
+            // Checked under `rot`, where the rotation that seals the memtable
+            // counts writers: a commit either holds a slot that rotation
+            // drains (and is flushed with the sealed memtable) or sees the
+            // mark and never reaches the WAL.
+            if g.writes_closed {
+                return Err(OndaError::NotFound);
+            }
             g.active_writers += 1;
         }
 
@@ -1767,6 +1782,10 @@ impl ColumnFamily {
                     break;
                 }
             }
+            // And the same refusal while a clear flushes the family first.
+            if g.writes_closed {
+                return Err(OndaError::NotFound);
+            }
             g.active_writers += 1;
         }
         let (wal, mem) = {
@@ -1849,6 +1868,12 @@ impl ColumnFamily {
                 return Ok(None);
             }
             while g.rotating || g.preparing {
+                // A clear flushing the family first waits here for a rotation
+                // in flight, as its `begin_retire` would.
+                #[cfg(debug_assertions)]
+                if g.writes_closed {
+                    crate::db::cf_park::note_retire_waiting(self);
+                }
                 self.cond.wait(&mut g);
             }
         }
@@ -3962,10 +3987,27 @@ impl ColumnFamily {
     }
 
     /// Undo [`begin_retire`](Self::begin_retire) after the drop's catalog edit
-    /// failed, so the family — still registered — rotates and flushes again.
+    /// failed, so the family — still registered — rotates and flushes again
+    /// (and, after a clear's [`close_to_writes`](Self::close_to_writes),
+    /// takes commits again).
     pub(crate) fn abort_retire(&self) {
         let mut g = self.rot.lock();
         g.retiring = false;
+        g.writes_closed = false;
+        self.cond.notify_all();
+    }
+
+    /// Refuse every later commit to this family while leaving rotation and
+    /// flush running: the first step of a per-family clear, which flushes the
+    /// family before its catalog edit so that no WAL segment of the old
+    /// incarnation survives the edit (a crash between the edit and the
+    /// directory wipe would replay it into the empty family). Undone by
+    /// [`abort_retire`](Self::abort_retire).
+    pub(crate) fn close_to_writes(&self) {
+        let mut g = self.rot.lock();
+        g.writes_closed = true;
+        // A writer parked on the stall wakes and is refused rather than
+        // waiting for a flush it no longer needs.
         self.cond.notify_all();
     }
 

@@ -185,7 +185,7 @@ the two unexamined candidates.
 | `DbInner::publish` (Mutex) | publish cursor | short |
 | `DbInner::file_deletion.paused` | pause counter + deferred-delete list | short; `pause_deletions` returns an RAII guard. Never held across the unlink or the channel send |
 | `DbInner::file_deletion.worker.{tx,handle}` | deletion-queue sender / join handle | one unbounded `send` (never blocks) or one `take`; the join in `drain_deletions` happens with neither held |
-| `ColumnFamily::rot` (Mutex+Condvar) | `active_writers`, `rotating`, `preparing`, `retiring`, `flushes` (in-flight flush claims) | gate checks, rotation drain; a drop's/clear's `begin_retire` waits on its condvar (holding `cf_lifecycle_mu`, nothing else) for in-flight rotations and flush claims; a flush's `await_flush_turn` waits on it (holding nothing else) for older memtables to publish. `publish_flush` takes it inside `manifest_mu` and before `state`, so nothing may take `manifest_mu` while holding `rot` |
+| `ColumnFamily::rot` (Mutex+Condvar) | `active_writers`, `rotating`, `preparing`, `retiring`, `writes_closed` (a clear flushing first), `flushes` (in-flight flush claims) | gate checks, rotation drain; a drop's/clear's `begin_retire` waits on its condvar (holding `cf_lifecycle_mu`, nothing else) for in-flight rotations and flush claims; a flush's `await_flush_turn` waits on it (holding nothing else) for older memtables to publish. `publish_flush` takes it inside `manifest_mu` and before `state`, so nothing may take `manifest_mu` while holding `rot` |
 | `ColumnFamily::state` (RwLock) | memtable/WAL handles, imm queue, levels | read: clone handles; write: swap/install — keep short |
 | `ColumnFamily::compact_mu` (Mutex) | whole-CF compaction operations | manual compaction sweep and FIFO eviction; acquired before the whole-keyspace range lock |
 | `ColumnFamily::range_locks` | key ranges being rewritten | bounded compaction jobs use non-blocking acquisition, and **recheck their inputs against the level set once the lock is held** (`compaction::lock_job`: the inputs were chosen before the lock, so another job on the range may have retired them or added to the target level in between; a stale choice is dropped, never run); attach takes the whole keyspace; detach and part moves block on the affected partition span, including copy + manifest flip; delete-only excise (1.2) uses `parts::try_lock_key_span` — non-blocking over the union of its candidates' **span** bounds, held across revalidation, the catalog transaction and file retirement |
@@ -1172,6 +1172,27 @@ the `DropCF` and inside its list, or not at all. A compaction is *not* waited
 for: it runs to its install and is refused there. `flush_memtable` through a
 dropped handle is `NotFound`. `abort_retire` undoes the mark if the drop's own
 edit fails.
+
+**A clear flushes the family before its edit.** The family's own WAL
+segments live in the directory the clear wipes *after* its edit is durable,
+so a crash between the two left them for the reopen to replay into the
+family the catalog says is empty. `clear_column_family` therefore first
+calls `ColumnFamily::close_to_writes` (sets `writes_closed` under `rot`:
+`apply_commit_with_ranges` and a group's `begin_group` refuse with
+`NotFound` from then on, while
+rotation and flush still run; a commit already holding a writer slot is
+drained by the rotation and flushed with the sealed memtable), then flushes
+the family's own memtable through the ordinary path and waits for every
+flush of it: each flush's edit is durable before its WAL goes (invariant 1).
+Only then does it check prepares, `begin_retire` and append its edit. A crash
+before the edit leaves the old family whole, its data in tables; after it,
+only tables the catalog no longer names and the rotation's empty segment.
+An empty memtable skips the rotation, so the flush costs nothing then. Under
+the unified layout the family's own memtable is empty unless it predates
+`migrate_to_unified`; its shared-store entries are kept out by the fresh
+unified id (F5′). `abort_retire` clears `writes_closed` too. Test:
+`tests/engine_regressions.rs`
+(`clear_killed_after_its_edit_does_not_replay_the_old_wal`).
 
 ### Flush publication order
 

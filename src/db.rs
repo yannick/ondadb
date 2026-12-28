@@ -4144,6 +4144,19 @@ impl DB {
     ///
     /// [`DbInner::choose_unified_id`]: crate::db::DbInner::choose_unified_id
     pub fn clear_column_family(&self, name: &str) -> Result<Arc<ColumnFamily>> {
+        self.clear_column_family_observed(name, &|| {})
+    }
+
+    /// [`clear_column_family`](Self::clear_column_family) with `after_edit`
+    /// called once the clear's catalog edit is durable and before anything
+    /// of the old family is unlinked: the boundary a crash test kills the
+    /// process at. A test lever, hence `doc(hidden)`.
+    #[doc(hidden)]
+    pub fn clear_column_family_observed(
+        &self,
+        name: &str,
+        after_edit: &dyn Fn(),
+    ) -> Result<Arc<ColumnFamily>> {
         if self.inner.opts.read_only {
             return Err(OndaError::ReadOnly("database is read-only".into()));
         }
@@ -4157,10 +4170,32 @@ impl DB {
             .ok_or(OndaError::NotFound)?;
         let cfg = old.effective_config();
         let cmp = comparator_for(&self.inner.opts, name, &cfg.comparator_name)?;
+        // Empty the family's own WAL before the edit. Its segments live in the
+        // directory the publish step wipes, *after* the edit is durable; a
+        // crash in between used to leave them for the reopen to replay into
+        // the family the catalog now says is empty, bringing back every
+        // unflushed write of the old incarnation. So: refuse further commits
+        // (rotation and flush still run), and flush through the ordinary path,
+        // which makes the flush's edit durable and only then removes the
+        // segments (invariant 1). A crash before the clear's edit then leaves
+        // the old family whole, its data in tables; one after it leaves only
+        // tables the catalog no longer names and an empty segment. Free when
+        // the memtable is empty: the rotation does not happen. Under the
+        // unified layout the family's own memtable is empty unless it predates
+        // `migrate_to_unified`, and its shared-store entries are kept out by
+        // the fresh id instead.
+        old.close_to_writes();
+        if let Err(e) = self.flush_own_memtable(&old) {
+            old.abort_retire();
+            return Err(e);
+        }
         // A prepared writeset names the family by its unified id; committing it
         // after the id changed would apply it to nobody. Last of the checks
         // that can refuse: it marks the family retiring.
-        self.inner.retire_unless_prepared(name, &old)?;
+        if let Err(e) = self.inner.retire_unless_prepared(name, &old) {
+            old.abort_retire();
+            return Err(e);
+        }
         // Never the old id: its entries are exactly what is being cleared.
         let unified_id = self.inner.choose_unified_id(name, &[old.id()]);
         // As in `drop_column_family`: nothing of the old family may still be
@@ -4188,6 +4223,7 @@ impl DB {
         // the family exists and is empty, so a reopen agrees with the catalog.
         let rebuilt: Mutex<Option<Result<Arc<ColumnFamily>>>> = Mutex::new(None);
         let publish = |p: &Publish| {
+            after_edit();
             self.inner.unregister_cf(name, p);
             self.inner.remove_family_files(&old, name);
             let made = ColumnFamily::create(
@@ -4239,6 +4275,24 @@ impl DB {
     /// Under the unified layout a family's writes live in the one shared
     /// memtable, so that is what is sealed and flushed: every family's
     /// pending writes reach their tables, not only this one's.
+    /// Flush `cf`'s own memtable and wait until every flush of it has
+    /// finished, its WAL segments removed: the first step of a clear (see
+    /// `clear_column_family_observed`). Not `flush_memtable`, which refuses a
+    /// family whose commits are closed and also flushes the shared store.
+    /// A flush whose catalog edit failed has fail-stopped the database, and
+    /// that is the error returned.
+    fn flush_own_memtable(&self, cf: &Arc<ColumnFamily>) -> Result<()> {
+        let _io = crate::ioctrl::scoped(crate::ioctrl::IoClass::Flush);
+        cf.rotate_memtable(true)?;
+        while cf.pending_flushes.load(Ordering::SeqCst) > 0 {
+            // Waiting for a flush in flight, as `begin_retire` would.
+            #[cfg(debug_assertions)]
+            crate::db::cf_park::note_retire_waiting(cf);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.inner.poison.check()
+    }
+
     pub fn flush_memtable(&self, cf: &Arc<ColumnFamily>) -> Result<()> {
         if cf.is_dropped() {
             return Err(OndaError::NotFound);
