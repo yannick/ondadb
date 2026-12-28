@@ -1973,3 +1973,55 @@ fn a_freeze_that_died_after_its_manifest_can_be_retried() {
     );
     db.close().unwrap();
 }
+
+/// A table whose entries point into its `.vlog` attaches only with that
+/// `.vlog` beside it, long enough to hold the highest frame an entry names. A
+/// missing or truncated one is refused before anything is installed, instead
+/// of attaching a table whose separated values all fail to read.
+#[test]
+fn attach_refuses_a_part_whose_vlog_is_missing_or_short() {
+    for damage in ["missing", "truncated"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(Options::new(dir.path().to_str().unwrap())).unwrap();
+        let cfg = ColumnFamilyConfig {
+            klog_value_threshold: 8,
+            ..parts_cfg()
+        };
+        let cf = db.create_column_family("default", cfg).unwrap();
+        let big = vec![b'v'; 200];
+        for i in 0..20u32 {
+            db.put(&cf, format!("img/{i:03}").as_bytes(), &big, Duration::ZERO)
+                .unwrap();
+            db.put(&cf, format!("etc/{i:03}").as_bytes(), &big, Duration::ZERO)
+                .unwrap();
+        }
+        db.flush_memtable(&cf).unwrap();
+        db.compact(&cf).unwrap();
+
+        let part = db.detach_part(&cf, "img").unwrap();
+        let vlogs: Vec<_> = std::fs::read_dir(&part.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "vlog"))
+            .collect();
+        assert!(!vlogs.is_empty(), "the part carries no .vlog");
+        for v in &vlogs {
+            if damage == "missing" {
+                std::fs::remove_file(v).unwrap();
+            } else {
+                let f = std::fs::OpenOptions::new().write(true).open(v).unwrap();
+                f.set_len(64).unwrap();
+            }
+        }
+        match db.attach_part(&cf, &part.dir) {
+            Err(OndaError::InvalidArgs(_)) | Err(OndaError::Corruption(_)) => {}
+            other => panic!("attach with a {damage} .vlog: {other:?}"),
+        }
+        assert!(
+            matches!(db.get(&cf, b"img/000"), Err(OndaError::NotFound)),
+            "a refused attach installed the part"
+        );
+        assert_eq!(db.get(&cf, b"etc/000").unwrap(), big);
+        db.close().unwrap();
+    }
+}
