@@ -291,6 +291,15 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   As before, a clear removes the family's `detached/` parts, as a drop does
   (test: `parts::clear_removes_the_detached_part_directory`).
 
+### Added
+
+- **`ClearPoint::Durable`** (doc-hidden test lever of
+  `DB::clear_column_family_observed`) is now reported once a clear's catalog
+  change is durable, in either catalog form, and before anything of the old
+  incarnation is removed: the boundary yolodb-format's harness crashes a
+  writer at. `Publishing` is that boundary only with the edit log. Covered by
+  `engine_regressions::clear_killed_after_its_wipe_reopens_empty`.
+
 ## 0.23.7 — 2026-12-27
 
 ### Fixed

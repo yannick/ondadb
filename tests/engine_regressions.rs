@@ -214,6 +214,7 @@ fn crash_helper() {
             let mut parts = m.split(':').skip(1);
             let point = match parts.next() {
                 Some("publishing") => ondadb::ClearPoint::Publishing,
+                Some("durable") => ondadb::ClearPoint::Durable,
                 _ => ondadb::ClearPoint::Wiped,
             };
             let mut o = Options::new(dir.to_str().unwrap());
@@ -500,13 +501,19 @@ fn clear_killed_after_its_edit_unified() {
     clear_killed_after_its_edit("clear:publishing:unified:edits");
 }
 
-/// The same kill after the directory wipe, with and without the edit log.
+/// The same kill once the catalog change is durable (`ClearPoint::Durable`,
+/// before anything of the old family is removed) and after the directory wipe,
+/// with and without the edit log.
 /// Without the log the catalog is the snapshot the transaction writes, and a
 /// publish step that wiped the directory before that write left a catalog
 /// naming tables that were gone.
 #[test]
 fn clear_killed_after_its_wipe_reopens_empty() {
     for mode in [
+        "clear:durable:percf:snapshot",
+        "clear:durable:unified:snapshot",
+        "clear:durable:percf:edits",
+        "clear:durable:unified:edits",
         "clear:wiped:percf:snapshot",
         "clear:wiped:unified:snapshot",
         "clear:wiped:percf:edits",

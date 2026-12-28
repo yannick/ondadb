@@ -4294,6 +4294,7 @@ impl DB {
             old.abort_retire();
             return Err(e);
         }
+        observe(ClearPoint::Durable);
         self.inner.remove_incarnation_files(&old, first_gen);
         observe(ClearPoint::Wiped);
         let cf = rebuilt
@@ -6941,8 +6942,14 @@ mod tests {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearPoint {
-    /// The catalog change is made, nothing of the old family removed yet.
+    /// The publish step begins: with the edit log the catalog change is
+    /// durable; without it the snapshot is written after this step.
     Publishing,
+    /// The catalog change is durable in either catalog form and the new
+    /// incarnation is registered; nothing of the old one is removed yet.
+    /// The point yoloDB's harness crashes a writer at (spec semantics.md
+    /// § Clearing a family).
+    Durable,
     /// The old family's directory is gone.
     Wiped,
 }
