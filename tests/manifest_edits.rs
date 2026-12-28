@@ -1652,10 +1652,14 @@ fn clear_cf_is_one_drop_plus_create_edit() {
     let after = records(dir.path());
     assert_eq!(after.len(), before + 1, "one clear, one record");
     let ops = shape(&after[before]);
-    assert_eq!(ops.len(), 3, "{ops:?}");
+    // A clear never keeps the family's unified id, in either layout: the
+    // derived one it had is replaced, and the edit records the new one
+    // (it is the token a reopen reads to resolve the clear's journal).
+    assert_eq!(ops.len(), 4, "{ops:?}");
     assert!(ops[0].starts_with("RemoveTables(default,"), "{ops:?}");
     assert_eq!(ops[1], "DropCf(default)");
     assert_eq!(ops[2], "CreateCf(default)");
+    assert_eq!(ops[3], format!("SetCfUnifiedId(default,{})", fresh.id()));
     assert!(db.get(&fresh, b"k").is_err(), "the family is empty");
     assert!(
         db.get_column_family("default").is_some(),
