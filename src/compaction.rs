@@ -1425,6 +1425,13 @@ struct CurrentOutput {
     id: u64,
     bytes: u64,
     partition: Option<String>,
+    /// Partition-exact clipping only: the edges of the partition regions the
+    /// output's points lie in (`PartitionResolver::region_of`), from the
+    /// first point's region to the last's. `None` is unbounded.
+    hull_lo: Option<Vec<u8>>,
+    hull_hi: Option<Vec<u8>>,
+    /// The output's first point key, below which it keeps no fragment.
+    first_key: Option<Vec<u8>>,
 }
 
 struct CompactionOutputBuilder<'a> {
@@ -1459,6 +1466,9 @@ struct CompactionOutputBuilder<'a> {
     vlog: crate::sst::ValueFileOptions,
     partitioner: Option<crate::config::PartitionResolver>,
     current: Option<CurrentOutput>,
+    /// Whether this job clips fragments at partition regions, not only at
+    /// owned intervals (`with_fragments`).
+    exact: bool,
     outputs: Vec<SstMeta>,
     last_boundary: Option<Vec<u8>>,
     #[cfg(debug_assertions)]
@@ -1524,6 +1534,7 @@ impl<'a> CompactionOutputBuilder<'a> {
             tuning,
             partitioner,
             current: None,
+            exact: false,
             outputs: Vec::new(),
             last_boundary: None,
             #[cfg(debug_assertions)]
@@ -1543,6 +1554,15 @@ impl<'a> CompactionOutputBuilder<'a> {
         fragments: Vec<crate::range_tombstone::Fragment>,
         span_upper: Option<Vec<u8>>,
     ) -> Self {
+        // Partition-exact clipping (yoloDB 0.24, spec § Partitions and parts:
+        // a stamped table's range fragments lie in its partition) applies to
+        // a job that stamps, holds fragments, and orders keys by bytes, where
+        // a partition's regions are intervals a fragment can carry. A family
+        // of any other comparator refuses range deletes once it partitions
+        // (`txn::validate_range_bounds`), so it reaches here only with
+        // fragments older than its rules, which keep the owned-interval clip.
+        self.exact =
+            self.partitioner.is_some() && !fragments.is_empty() && self.cmp.is_bytewise();
         self.fragments = fragments;
         self.span_upper = span_upper;
         self
@@ -1554,6 +1574,48 @@ impl<'a> CompactionOutputBuilder<'a> {
         let Some(current) = self.current.take() else {
             return Ok(());
         };
+        let hi = upper.or(self.span_upper.as_deref()).map(<[u8]>::to_vec);
+        let owned = if self.fragments.is_empty() {
+            Vec::new()
+        } else {
+            clip_fragments(
+                self.cmp,
+                &self.fragments,
+                self.interval_lower.as_deref(),
+                hi.as_deref(),
+            )
+        };
+        if self.exact {
+            // The output keeps the pieces inside the regions its points lie
+            // in; what its owned interval holds on either side (the gap to
+            // the neighbouring partition) goes to tables of their own, in key
+            // order around it.
+            // Nothing below the first point key: a level's tables reach
+            // right from their first key, which is where a point read looks
+            // for a covering fragment (`ColumnFamily::gap_owner`).
+            let lower = match (current.hull_lo.as_deref(), current.first_key.as_deref()) {
+                (Some(lo), Some(first)) if self.cmp.compare(lo, first).is_lt() => Some(first),
+                (_, Some(first)) => Some(first),
+                (lo, None) => lo,
+            };
+            let (before, kept, after) =
+                split_at_hull(self.cmp, &owned, lower, current.hull_hi.as_deref());
+            self.emit_fragment_tables(before)?;
+            self.close_output(current, kept)?;
+            self.emit_fragment_tables(after)?;
+        } else {
+            self.close_output(current, owned)?;
+        }
+        self.interval_lower = upper.map(<[u8]>::to_vec);
+        Ok(())
+    }
+
+    /// Finish `current` with `fragments` and record its meta.
+    fn close_output(
+        &mut self,
+        current: CurrentOutput,
+        fragments: Vec<crate::range_tombstone::Fragment>,
+    ) -> Result<()> {
         let CurrentOutput {
             mut writer,
             klog,
@@ -1561,17 +1623,9 @@ impl<'a> CompactionOutputBuilder<'a> {
             partition,
             ..
         } = current;
-        if !self.fragments.is_empty() {
-            let hi = upper.or(self.span_upper.as_deref());
-            let clipped = clip_fragments(
-                self.cmp,
-                &self.fragments,
-                self.interval_lower.as_deref(),
-                hi,
-            );
-            writer.set_range_fragments(clipped);
+        if !fragments.is_empty() {
+            writer.set_range_fragments(fragments);
         }
-        self.interval_lower = upper.map(<[u8]>::to_vec);
         let file_meta = match writer.finish() {
             Ok(meta) => meta,
             Err(error) => {
@@ -1593,6 +1647,70 @@ impl<'a> CompactionOutputBuilder<'a> {
         meta.max_entry_time = self.carry_entry_time;
         meta.last_compaction_time = self.last_compaction_time;
         self.outputs.push(meta);
+        Ok(())
+    }
+
+    /// Write `pieces` (sorted, disjoint, no point output of theirs in this
+    /// job) as fragments-only tables: one a partition region they fall in,
+    /// stamped with that region's partition under rules, unstamped in the
+    /// default partition and under a derived scheme, whose partitions a
+    /// fragment cannot enumerate. Each piece is first cut at the region
+    /// edges, so no table reaches past its region.
+    fn emit_fragment_tables(&mut self, pieces: Vec<crate::range_tombstone::Fragment>) -> Result<()> {
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        let resolver = self
+            .partitioner
+            .clone()
+            .expect("partition-exact clipping runs only with a partitioner");
+        let mut group: Vec<crate::range_tombstone::Fragment> = Vec::new();
+        let mut group_region: Option<crate::config::Region> = None;
+        let mut group_partition: Option<String> = None;
+        for piece in pieces {
+            let mut start = piece.start.clone();
+            while self.cmp.compare(&start, &piece.end).is_lt() {
+                let region = resolver.region_of(&start);
+                let end = match &region.1 {
+                    Some(hi) if self.cmp.compare(hi, &piece.end).is_lt() => hi.clone(),
+                    _ => piece.end.clone(),
+                };
+                if group_region.as_ref() != Some(&region) {
+                    self.write_fragment_table(group_partition.take(), std::mem::take(&mut group))?;
+                    group_partition = match &resolver {
+                        crate::config::PartitionResolver::Rules(_) => resolver.name_of(&start)?,
+                        crate::config::PartitionResolver::Derived(_) => None,
+                    };
+                    group_region = Some(region);
+                }
+                group.push(crate::range_tombstone::Fragment {
+                    start: start.clone(),
+                    end: end.clone(),
+                    seqs: piece.seqs.clone(),
+                });
+                start = end;
+            }
+        }
+        self.write_fragment_table(group_partition, group)
+    }
+
+    fn write_fragment_table(
+        &mut self,
+        partition: Option<String>,
+        fragments: Vec<crate::range_tombstone::Fragment>,
+    ) -> Result<()> {
+        if fragments.is_empty() {
+            return Ok(());
+        }
+        let output = self.new_output(partition)?;
+        self.close_output(output, fragments)?;
+        // A fragments-only table claims only its first key as a point bound:
+        // its fragments reach right from there, where a point read finds
+        // them as the gap owner, and its exclusive end may equal the next
+        // table's first key, which an inclusive `max_key` would claim too.
+        if let Some(meta) = self.outputs.last_mut() {
+            meta.max_key = meta.min_key.clone();
+        }
         Ok(())
     }
 
@@ -1625,7 +1743,7 @@ impl<'a> CompactionOutputBuilder<'a> {
         }
     }
 
-    fn open_output(&mut self, partition: Option<String>) -> Result<()> {
+    fn new_output(&mut self, partition: Option<String>) -> Result<CurrentOutput> {
         let id = self.db.next_file_id();
         let klog = self.cf.klog_path(id);
         let writer = match Writer::new(
@@ -1642,8 +1760,7 @@ impl<'a> CompactionOutputBuilder<'a> {
         .map(|w| {
             w.with_limiter(self.cf.ctx.io_limiter.clone())
                 .with_sync(self.cf.sync_tables(), Some(self.cf.ctx.table_syncs.clone()))
-        })
-        {
+        }) {
             Ok(writer) => writer,
             Err(error) => {
                 let _ = std::fs::remove_file(&klog);
@@ -1651,13 +1768,20 @@ impl<'a> CompactionOutputBuilder<'a> {
                 return Err(error);
             }
         };
-        self.current = Some(CurrentOutput {
+        Ok(CurrentOutput {
             writer,
             klog,
             id,
             bytes: 0,
             partition,
-        });
+            hull_lo: None,
+            hull_hi: None,
+            first_key: None,
+        })
+    }
+
+    fn open_output(&mut self, partition: Option<String>) -> Result<()> {
+        self.current = Some(self.new_output(partition)?);
         Ok(())
     }
 
@@ -1670,7 +1794,25 @@ impl<'a> CompactionOutputBuilder<'a> {
         let size_cut = self.pending_cut
             && self.current.is_some()
             && !self.cmp.compare(key, &self.cut_after).is_eq();
-        if cut || size_cut {
+        // Partition-exact clipping: a fragment between the regions of the
+        // current output's points and this key's region (a nested partition
+        // or the default one, with no point here) must not end up inside an
+        // output's bounds, where it would overlap the table that carries it.
+        let region = self
+            .partitioner
+            .as_ref()
+            .filter(|_| self.exact)
+            .map(|p| p.region_of(key));
+        let region_cut = match (&region, &self.current) {
+            (Some((lo, _)), Some(current)) => match (&current.hull_hi, lo) {
+                (Some(hull_hi), Some(lo)) if self.cmp.compare(hull_hi, lo).is_lt() => {
+                    fragments_meet(self.cmp, &self.fragments, hull_hi, lo)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if cut || size_cut || region_cut {
             #[cfg(debug_assertions)]
             if _boundary_changed {
                 self.record_boundary_crossing(key);
@@ -1688,8 +1830,15 @@ impl<'a> CompactionOutputBuilder<'a> {
             .map(<[u8]>::to_vec);
         if self.current.is_none() {
             self.open_output(partition)?;
+            if let (Some(current), Some((lo, _))) = (self.current.as_mut(), &region) {
+                current.hull_lo = lo.clone();
+                current.first_key = Some(key.to_vec());
+            }
         }
         let current = self.current.as_mut().expect("output opened above");
+        if let Some((_, hi)) = region {
+            current.hull_hi = hi;
+        }
         current.writer.add(key, value, seq, ttl, kind)?;
         current.bytes += (key.len() + value.len()) as u64;
         if current.bytes >= self.target_bytes && !self.pending_cut {
@@ -1706,14 +1855,23 @@ impl<'a> CompactionOutputBuilder<'a> {
         // and therefore no output — but the fragments still have to land
         // somewhere, or the delete is lost the moment its inputs are unlinked.
         if self.current.is_none() && self.outputs.is_empty() && !self.fragments.is_empty() {
-            self.open_output(None)?;
+            if self.exact {
+                let all = clip_fragments(
+                    self.cmp,
+                    &self.fragments,
+                    self.interval_lower.as_deref(),
+                    self.span_upper.as_deref(),
+                );
+                self.emit_fragment_tables(all)?;
+            } else {
+                self.open_output(None)?;
+            }
         }
         self.finish_current(None)?;
         self.finished = true;
         Ok(std::mem::take(&mut self.outputs))
     }
 }
-
 impl Drop for CompactionOutputBuilder<'_> {
     fn drop(&mut self) {
         if self.finished {
@@ -1771,6 +1929,44 @@ fn retained_fragment_seqs(seqs: &[u64], oldest_snapshot: u64, droppable: bool) -
         }
     }
     out
+}
+
+/// Whether any of `frags` (sorted, disjoint) meets `[lo, hi)`.
+fn fragments_meet(
+    cmp: &ComparatorRef,
+    frags: &[crate::range_tombstone::Fragment],
+    lo: &[u8],
+    hi: &[u8],
+) -> bool {
+    frags
+        .iter()
+        .any(|f| cmp.compare(&f.start, hi).is_lt() && cmp.compare(&f.end, lo).is_gt())
+}
+
+/// `owned` (an output's clipped fragments) split at the hull of its points'
+/// partition regions: below it, inside it, above it. `None` is unbounded, so
+/// an unbounded side has nothing beyond it.
+type FragmentSplit = (
+    Vec<crate::range_tombstone::Fragment>,
+    Vec<crate::range_tombstone::Fragment>,
+    Vec<crate::range_tombstone::Fragment>,
+);
+
+fn split_at_hull(
+    cmp: &ComparatorRef,
+    owned: &[crate::range_tombstone::Fragment],
+    hull_lo: Option<&[u8]>,
+    hull_hi: Option<&[u8]>,
+) -> FragmentSplit {
+    let before = match hull_lo {
+        Some(lo) => clip_fragments(cmp, owned, None, Some(lo)),
+        None => Vec::new(),
+    };
+    let after = match hull_hi {
+        Some(hi) => clip_fragments(cmp, owned, Some(hi), None),
+        None => Vec::new(),
+    };
+    (before, clip_fragments(cmp, owned, hull_lo, hull_hi), after)
 }
 
 /// Clip already-disjoint, sorted fragments to `[lower, upper)`.

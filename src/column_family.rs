@@ -4262,6 +4262,13 @@ impl ColumnFamily {
         Ok(self.handle_for(meta))
     }
 
+    /// Whether this family partitions its keys: a derived scheme, or at least
+    /// one live rule.
+    pub(crate) fn partitions(&self) -> bool {
+        !matches!(self.opts.partition_scheme, crate::config::PartitionScheme::Rules)
+            || !self.live_partition_rules.read().is_empty()
+    }
+
     /// Snapshot the live partition rules. Compaction takes one snapshot per run
     /// so a rule added mid-run cannot change that run's cut boundaries — it
     /// takes effect on the next bottom compaction.
@@ -4488,19 +4495,30 @@ impl ColumnFamily {
     /// fragments may reach past its last point key, and two bottom tables whose
     /// spans overlap would break the level->=1 disjointness `find_overlapping`
     /// and the gap-owner rule depend on.
-    pub(crate) fn bottom_overlaps(&self, span_min: &[u8], span_max: &[u8]) -> bool {
+    ///
+    /// `span_max_exclusive` says the span ends at a fragment `end`, which it
+    /// does not reach; a bottom table's own fragment end counts the same way,
+    /// so two spans that only touch there do not overlap.
+    pub(crate) fn bottom_overlaps(
+        &self,
+        span_min: &[u8],
+        span_max: &[u8],
+        span_max_exclusive: bool,
+    ) -> bool {
         let s = self.state.read();
         let Some(bottom) = s.levels.last() else {
             return false;
         };
         bottom.iter().any(|h| {
-            self.cmp
-                .compare(span_min, h.meta.span_max(&self.cmp))
-                .is_le()
-                && self
-                    .cmp
-                    .compare(h.meta.span_min(&self.cmp), span_max)
-                    .is_le()
+            spans_overlap(
+                &self.cmp,
+                (span_min, span_max, span_max_exclusive),
+                (
+                    h.meta.span_min(&self.cmp),
+                    h.meta.span_max(&self.cmp),
+                    h.meta.span_max_is_exclusive(&self.cmp),
+                ),
+            )
         })
     }
 
@@ -4706,6 +4724,26 @@ impl Drop for CfGroupWrite {
             self.cf.exit_group_writer();
         }
     }
+}
+
+/// Whether two spans `(min, max, max_exclusive)` share a key. A span closed
+/// by a fragment `end` does not reach that key, so spans that only touch
+/// there are disjoint: compaction cuts adjacent outputs exactly so, and an
+/// attached table placed beside one must see it as such.
+pub(crate) fn spans_overlap(
+    cmp: &ComparatorRef,
+    a: (&[u8], &[u8], bool),
+    b: (&[u8], &[u8], bool),
+) -> bool {
+    let reaches = |key: &[u8], (_, max, exclusive): (&[u8], &[u8], bool)| {
+        let o = cmp.compare(key, max);
+        if exclusive {
+            o.is_lt()
+        } else {
+            o.is_le()
+        }
+    };
+    reaches(a.0, b) && reaches(b.0, a)
 }
 
 #[cfg(test)]
@@ -5297,3 +5335,4 @@ mod tests {
         }
     }
 }
+

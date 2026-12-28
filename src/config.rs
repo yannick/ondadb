@@ -1927,6 +1927,43 @@ impl PartitionResolver {
         }
     }
 
+    /// The contiguous range of keys around `user_key`, in byte order, in which
+    /// the partition does not change: `[lo, hi)`, `None` for an unbounded edge
+    /// (yoloDB 0.24, spec § Partitions and parts: a stamped table's range
+    /// fragments lie in its partition).
+    ///
+    /// Under rules the partition can change only at a rule's edges, its
+    /// prefix `p` and [`prefix_successor`]`(p)`, so the region is the interval
+    /// between the nearest edges on either side; longest-prefix nesting makes
+    /// a partition with a nested rule two regions. Under a derived scheme it is
+    /// the keys sharing `user_key`'s boundary prefix `b`: `[b, succ(b))`.
+    /// Byte order: the regions are intervals of a family whose comparator is
+    /// bytewise, and of no other.
+    pub(crate) fn region_of(&self, user_key: &[u8]) -> Region {
+        match self {
+            PartitionResolver::Rules(rules) => {
+                let mut lo: Option<Vec<u8>> = None;
+                let mut hi: Option<Vec<u8>> = None;
+                for r in rules {
+                    for edge in [Some(r.prefix.clone()), prefix_successor(&r.prefix)].into_iter().flatten() {
+                        if edge.as_slice() <= user_key {
+                            if lo.as_ref().is_none_or(|l| edge > *l) {
+                                lo = Some(edge);
+                            }
+                        } else if hi.as_ref().is_none_or(|h| edge < *h) {
+                            hi = Some(edge);
+                        }
+                    }
+                }
+                (lo, hi)
+            }
+            PartitionResolver::Derived(_) => {
+                let b = self.boundary(user_key).unwrap_or_default();
+                (Some(b.to_vec()), prefix_successor(b))
+            }
+        }
+    }
+
     /// The bytes that must stay constant within one part.
     ///
     /// For a derived scheme this is `key[..boundary_len(key)]`, which is a
@@ -1947,6 +1984,21 @@ impl PartitionResolver {
             }
         }
     }
+}
+
+/// A partition region `[lo, hi)` in byte order (`PartitionResolver::region_of`);
+/// `None` is an unbounded edge.
+pub(crate) type Region = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// The least key greater than every key that starts with `prefix`, in byte
+/// order: `prefix` with its trailing `0xff` bytes dropped and its last byte
+/// incremented. `None` when there is none (an empty or all-`0xff` prefix): the
+/// prefix's keys run to the end of the keyspace.
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let end = prefix.iter().rposition(|&b| b != 0xff)?;
+    let mut out = prefix[..=end].to_vec();
+    out[end] += 1;
+    Some(out)
 }
 
 /// One prefix → storage-tier rule (see
@@ -2225,6 +2277,34 @@ impl ColumnFamilyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_successor_drops_trailing_ff_and_increments() {
+        assert_eq!(prefix_successor(b"a/"), Some(b"a0".to_vec()));
+        assert_eq!(prefix_successor(b"a\xff\xff"), Some(b"b".to_vec()));
+        assert_eq!(prefix_successor(b"\xff\xff"), None);
+        assert_eq!(prefix_successor(b""), None);
+    }
+
+    /// A region is where the partition cannot change: between rule edges,
+    /// nesting included, and unbounded past the outermost ones.
+    #[test]
+    fn rule_regions_follow_rule_edges() {
+        let r = PartitionResolver::Rules(vec![
+            PartitionRule { prefix: b"a/".to_vec(), name: "a".into() },
+            PartitionRule { prefix: b"a/x/".to_vec(), name: "x".into() },
+        ]);
+        let region = |k: &[u8]| r.region_of(k);
+        let s = |b: &[u8]| Some(b.to_vec());
+        assert_eq!(region(b"0"), (None, s(b"a/")));
+        assert_eq!(region(b"a/1"), (s(b"a/"), s(b"a/x/")));
+        assert_eq!(region(b"a/x/9"), (s(b"a/x/"), s(b"a/x0")));
+        assert_eq!(region(b"a/y"), (s(b"a/x0"), s(b"a0")));
+        assert_eq!(region(b"a0"), (s(b"a0"), None));
+        // Every key of a region resolves to one partition.
+        assert_eq!(r.name_of(b"a/1").unwrap(), r.name_of(b"a/w").unwrap());
+        assert_eq!(r.name_of(b"a/y").unwrap().as_deref(), Some("a"));
+    }
 
     #[test]
     fn compression_rule_resolution() {

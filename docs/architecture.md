@@ -615,8 +615,13 @@ against the pre-drop fragment stack **before** `VersionRetention::decide` sees
 it, so a shadowed point is dropped without being counted as the one version at
 or below `oldest_snapshot`; and a fragment sequence is itself dropped only at
 the bottom, only at or below `oldest_snapshot`, and never when a foreign mount
-overlaps its span. Because outputs are already cut at partition boundaries,
-clipping also gives "no fragment crosses a partition" for free. Every output
+overlaps its span. A bottom job that cuts on partitions also clips at
+partition regions (`PartitionResolver::region_of`): an output keeps only the
+pieces between its first point key and the end of its points' regions, and
+every other piece goes to a fragments-only table of its own region, stamped
+under rules and unstamped in the default partition or under a derived scheme,
+whose `max_key` is its first key (yoloDB 0.24: a stamped table's fragments lie
+in its partition, because a part travels). Every output
 carries
 `max_entry_time = max` over its inputs' stamps, so re-compacting cold data
 does not reset its age for the part mover. Ordering: outputs written and fsynced → ONE edit

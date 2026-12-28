@@ -23,6 +23,24 @@ entries below cite).
   directory, pinned by `tests/wavesdb_parts.rs` over a fixture wavesdb wrote
   (`tests/fixtures/wavesdb-parts/`, with its generator). Found by the
   yolodb-format harness (`parts`, `wavesdb-native -> ondadb`).
+- **A detached part could delete another database's keys outside its
+  partition.** A bottom compaction that cuts on partitions clipped range
+  fragments only to each output's owned interval, which reaches past the
+  partition into the gap before the next output's first key; while a
+  snapshot or a managed discard floor kept a fragment at the bottom, the part
+  stamped with that partition carried it, and attached elsewhere it deleted
+  the target's keys in the default partition and the next one (yoloDB 0.24,
+  spec `semantics.md` § Partitions and parts: a stamped table's range
+  fragments lie in its partition). Compaction now clips at partition regions:
+  an output keeps the pieces in its points' regions, and every other piece
+  goes to a fragments-only table of its region (stamped under rules,
+  unstamped in the default partition and under a derived scheme). Attach
+  stamps a table only when its fragments lie in its partition too, and no
+  longer takes a span that merely touches a bottom table at a fragment `end`
+  for an overlap, so a re-attached part comes back stamped at the bottom. A
+  partitioned family whose comparator is not bytewise refuses range deletes
+  (`InvalidArgs`), since its partitions have no bounds a fragment can carry.
+  `tests/partition_fragments.rs`.
 
 - **`attach_part` refuses a table whose `.vlog` is missing or too short.** A
   missing `<id>.vlog` beside a klog was taken to mean "no separated values",
