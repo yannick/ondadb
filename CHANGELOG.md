@@ -11,6 +11,19 @@ entries below cite).
 
 ### Fixed
 
+- **`export_part` failed on a part of wavesdb's own bodies with separated
+  values.** A read-only open of a wavesdb directory exported such a part by
+  hashing `<id>.vlog`, which a native table does not have, and failed with
+  `Io(NotFound)`. In the native profile a table's value files are the shared
+  `.blob` files its catalog entry references (wavesdb's sst section `0x100`;
+  spec § Part digest): the export now reads those from the wavesdb catalog and
+  hashes each, in ascending id, a file shared by two tables into both, and
+  checks each file's size against the catalog's blob list (`Corruption` on a
+  mismatch). The digest then equals wavesdb's own `ExportPart` of the same
+  directory, pinned by `tests/wavesdb_parts.rs` over a fixture wavesdb wrote
+  (`tests/fixtures/wavesdb-parts/`, with its generator). Found by the
+  yolodb-format harness (`parts`, `wavesdb-native -> ondadb`).
+
 - **`attach_part` refuses a table whose `.vlog` is missing or too short.** A
   missing `<id>.vlog` beside a klog was taken to mean "no separated values",
   so a part copied without its `.vlog` attached and then failed every read

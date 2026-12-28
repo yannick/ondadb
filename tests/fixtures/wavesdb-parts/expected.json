@@ -1,0 +1,93 @@
+{
+ "family": "events",
+ "parts": {
+  "2026-01": {
+   "digest": "0c7261ff63266633b5cd88d4cb9345bd9428555ee48b29e3ab6d7d7ec0a4a706",
+   "tables": [
+    {
+     "content": "c98b53a415c3735ded360c6b4f78ff841dfe56bf75ba0b2500af7ac70a15cbca",
+     "klog_bytes": 1458,
+     "max_key": "323032362d30312f30303339",
+     "max_seq": 79,
+     "min_key": "323032362d30312f30303030",
+     "num_entries": 40,
+     "value_bytes": 0
+    }
+   ]
+  },
+  "2026-02": {
+   "digest": "7382ccfbf716e652e1505f734f4a4550cf228195dfd5ac2b7f773c6e30346c66",
+   "tables": [
+    {
+     "content": "161a314bbba6007af1267de63048bf4c54dfe481312d47a7e801f95809eab3c0",
+     "klog_bytes": 1539,
+     "max_key": "323032362d30322f30303339",
+     "max_seq": 282,
+     "min_key": "323032362d30322f30303030",
+     "num_entries": 40,
+     "value_bytes": 1628
+    }
+   ]
+  },
+  "2026-03": {
+   "digest": "ae608a6654e56a48c005cb8936429d741f6abc63eead75aa78b36439e6355121",
+   "tables": [
+    {
+     "content": "fcf6522bf7ee67922ed9ec43c694567bb1b66bae38f5447933c8e831271d1d52",
+     "klog_bytes": 1406,
+     "max_key": "323032362d30332f30303336",
+     "max_seq": 117,
+     "min_key": "323032362d30332f30303030",
+     "num_entries": 36,
+     "value_bytes": 1468
+    },
+    {
+     "content": "e141862ca4343ae268bb4a12e8c9b46ab70f1785e3a6730c1d10314019c868fc",
+     "klog_bytes": 1433,
+     "max_key": "323032362d30332f30303732",
+     "max_seq": 153,
+     "min_key": "323032362d30332f30303337",
+     "num_entries": 36,
+     "value_bytes": 1472
+    },
+    {
+     "content": "6632676201a926cd0fa94cdb29a0cff2f5aefefcaf2bc2d7ebc0717d7826e6cf",
+     "klog_bytes": 1409,
+     "max_key": "323032362d30332f30313037",
+     "max_seq": 188,
+     "min_key": "323032362d30332f30303733",
+     "num_entries": 35,
+     "value_bytes": 1432
+    },
+    {
+     "content": "e153cbe6c99dfcfe8694a1ece90defd56e5a0e1f0474c676f524e554df1a331a",
+     "klog_bytes": 1443,
+     "max_key": "323032362d30332f30313433",
+     "max_seq": 224,
+     "min_key": "323032362d30332f30313038",
+     "num_entries": 36,
+     "value_bytes": 1472
+    },
+    {
+     "content": "e08f07f5a592ad4a275881e8a981ca54770862e0c4829295cb6d162bd008d53b",
+     "klog_bytes": 1443,
+     "max_key": "323032362d30332f30313739",
+     "max_seq": 260,
+     "min_key": "323032362d30332f30313434",
+     "num_entries": 36,
+     "value_bytes": 1472
+    },
+    {
+     "content": "921acd1fdd14d9369c5c232757205922242ee64f289a4fe1cfaea390d6638c18",
+     "klog_bytes": 875,
+     "max_key": "323032362d30332f30313939",
+     "max_seq": 280,
+     "min_key": "323032362d30332f30313830",
+     "num_entries": 20,
+     "value_bytes": 832
+    }
+   ]
+  }
+ },
+ "writer": "wavesdb 92119c2"
+}

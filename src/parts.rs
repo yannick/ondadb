@@ -1253,9 +1253,13 @@ impl DB {
             return Err(OndaError::NotFound);
         }
 
+        let native = self.native_value_files(cf)?;
         let mut tables = Vec::with_capacity(handles.len());
         for h in &handles {
-            tables.push(self.describe_table(cf, &h.meta)?);
+            let blobs = native
+                .as_ref()
+                .map(|map| map.get(&h.meta.id).map(Vec::as_slice).unwrap_or_default());
+            tables.push(self.describe_table(cf, &h.meta, blobs)?);
         }
         digest_order(&mut tables);
 
@@ -1274,7 +1278,18 @@ impl DB {
     /// here and the maximum over fragments too in wavesdb, so a digest built
     /// from it would differ between the engines for the same bytes. A size the
     /// catalog disagrees with is `Corruption`.
-    fn describe_table(&self, cf: &ColumnFamily, meta: &SstMeta) -> Result<PartTable> {
+    ///
+    /// `blobs` is `Some` for a table of wavesdb's own bodies (a read-only open
+    /// of a wavesdb directory): the shared `.blob` files its catalog entry
+    /// references, as `(id, size)` ascending by id (`native_value_files`).
+    /// Those are its value files, hashed in that order; a table of the common
+    /// profile (`None`) has its own `.vlog`.
+    fn describe_table(
+        &self,
+        cf: &ColumnFamily,
+        meta: &SstMeta,
+        blobs: Option<&[(u64, u64)]>,
+    ) -> Result<PartTable> {
         let klog = cf.klog_path_for(meta);
         let vlog = vlog_path_for(&klog);
         // Through the tier's own backend, so a part that lives on a remote
@@ -1282,6 +1297,39 @@ impl DB {
         let storage = cf.ctx.tiers.storage_for(meta.tier.as_deref());
         let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
         let klog_bytes = hash_file(storage.as_ref(), &klog, &mut hasher)?;
+        if let Some(blobs) = blobs {
+            // The native profile (spec § Part digest): every blob file the
+            // table references, beside its klog as the reader finds them
+            // (`waves08::blob::Blobs::beside`), concatenated in ascending
+            // id. A file shared with another table of the part is hashed
+            // into both. The catalog's `vlog_size` means nothing here; each
+            // file's size is cross-checked against the catalog's blob list.
+            let dir = std::path::Path::new(&klog)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut value_bytes = 0u64;
+            for &(id, size) in blobs {
+                let path = format!("{dir}/{id}.blob");
+                let n = hash_file(storage.as_ref(), &path, &mut hasher)?;
+                if n != size {
+                    return Err(OndaError::Corruption(format!(
+                        "blob file {id} of {:?}: storage holds {n} bytes, the catalog says {size}",
+                        cf.name()
+                    )));
+                }
+                value_bytes += n;
+            }
+            if klog_bytes != meta.klog_size {
+                return Err(OndaError::Corruption(format!(
+                    "table {} of {:?}: storage holds {klog_bytes} klog bytes, the catalog says {}",
+                    meta.id,
+                    cf.name(),
+                    meta.klog_size
+                )));
+            }
+            return self.finish_table(cf, meta, hasher, klog_bytes, value_bytes);
+        }
         // The common profile's value files: the table's own `.vlog`, when the
         // catalog names one. One the catalog names and storage lacks fails
         // to open here, which is the error the spec asks for.
@@ -1300,6 +1348,70 @@ impl DB {
                 meta.vlog_size
             )));
         }
+        self.finish_table(cf, meta, hasher, klog_bytes, value_bytes)
+    }
+
+    /// For a family of wavesdb's own bodies, each table's value files: the
+    /// shared blob files its catalog entry references (wavesdb's sst section
+    /// `0x100`), as `(id, size)` ascending by id, the size from the family's
+    /// blob list. `None` for every other family, whose tables own a `.vlog`.
+    ///
+    /// ondaDB's catalog has no field for the references, so they are read
+    /// from the wavesdb catalog again. Such a database is open read-only and
+    /// nothing changes its directory, so this is the catalog the open read.
+    #[cfg(feature = "waves08")]
+    fn native_value_files(
+        &self,
+        cf: &ColumnFamily,
+    ) -> Result<Option<NativeValueFiles>> {
+        if cf.ctx.format != crate::format::FormatProfile::Waves08 {
+            return Ok(None);
+        }
+        let catalog = crate::waves08::recover_catalog(&self.inner.dir)?;
+        let family = catalog
+            .cfs
+            .iter()
+            .find(|f| f.name == cf.name())
+            .ok_or_else(|| OndaError::Corruption(format!("{:?}: not in the wavesdb catalog", cf.name())))?;
+        let sizes: std::collections::HashMap<u64, u64> =
+            family.blobs.iter().map(|b| (b.id, b.size)).collect();
+        let mut out = std::collections::HashMap::new();
+        for t in &family.tables {
+            let mut files = Vec::with_capacity(t.blob_bytes.len());
+            // blob_bytes is a BTreeMap: ascending by id already.
+            for &id in t.blob_bytes.keys() {
+                let size = sizes.get(&id).copied().ok_or_else(|| {
+                    OndaError::Corruption(format!(
+                        "table {} of {:?} references blob file {id}, which the catalog does not list",
+                        t.meta.id,
+                        cf.name()
+                    ))
+                })?;
+                files.push((id, size));
+            }
+            out.insert(t.meta.id, files);
+        }
+        Ok(Some(out))
+    }
+
+    #[cfg(not(feature = "waves08"))]
+    fn native_value_files(
+        &self,
+        _: &ColumnFamily,
+    ) -> Result<Option<NativeValueFiles>> {
+        Ok(None)
+    }
+
+    /// The rest of [`describe_table`](Self::describe_table), once every file
+    /// of the table is hashed: the footer and index fields, from the bytes.
+    fn finish_table(
+        &self,
+        cf: &ColumnFamily,
+        meta: &SstMeta,
+        hasher: sha2::Sha256,
+        klog_bytes: u64,
+        value_bytes: u64,
+    ) -> Result<PartTable> {
         let content: [u8; 32] = <sha2::Sha256 as sha2::Digest>::finalize(hasher).into();
         let reader = cf.open_reader_for(meta)?;
         Ok(PartTable {
@@ -2207,6 +2319,11 @@ fn hash_file(
     }
     Ok(len)
 }
+
+/// Each table's value files in a family of wavesdb's bodies, by table id:
+/// the shared blob files it references, as `(id, size)` ascending by id
+/// (`DB::native_value_files`).
+type NativeValueFiles = std::collections::HashMap<u64, Vec<(u64, u64)>>;
 
 /// Put a part's tables in digest order (spec § P.4): `min_key` as unsigned
 /// bytes — not the comparator, so a tool that has not registered it can
