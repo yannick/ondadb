@@ -1426,11 +1426,36 @@ impl DbInner {
             }
         }
         let now = crate::util::now_nanos();
+        // Every decision no surviving prepare pairs with is a no-op above, and
+        // keeps its id spent until its own generation is unlinked
+        // (`WalGenState::record_orphan`): one whose prepare's generation
+        // retired first; one older than the prepare its id now names (written
+        // before an earlier binary let the id be prepared again — never this
+        // prepare's, `decision_for`); and the earlier decisions of a resolved
+        // pair, which a retry after a crash leaves in older generations. An
+        // id no prepare holds is retiring with its newest decision's outcome
+        // (`PreparedRegistry::mark_retiring`); one a prepare holds is
+        // registered or retired by the pairing below.
+        let prepared_ids: std::collections::HashSet<[u8; 16]> =
+            recovered.prepares.iter().map(|p| p.id).collect();
+        let unpaired = recovered.unpaired_decisions();
+        if !unpaired.is_empty() {
+            let mut reg = self.prepared.lock();
+            let mut gens = self.wal_gens.lock();
+            for d in &unpaired {
+                gens.record_orphan(d.id, d.gen);
+                if !prepared_ids.contains(&d.id) {
+                    // Sorted by generation within an id: the last one marked
+                    // is the newest, whose outcome a retry is answered with.
+                    reg.mark_retiring(d.id, d.commit.is_some());
+                }
+            }
+        }
         // The prepares move out; `recovered` keeps its decisions, which is what
         // `decision_for` reads.
         let prepares = std::mem::take(&mut recovered.prepares);
         for p in prepares {
-            let decision = recovered.decision_for(&p.id);
+            let decision = recovered.decision_for(&p.id, p.gen);
             match decision.map(|d| (d.commit, d.gen)) {
                 Some((Some((commit_seq, count)), decision_gen)) => {
                     // The decision and its prepare agree on the size of the
@@ -1470,12 +1495,15 @@ impl DbInner {
                     // registered and never pinned, so releasing a pin here
                     // would take one another transaction holds on the same
                     // generation — and that generation would then be unlinked
-                    // with a live prepare still in it.
+                    // with a live prepare still in it. The id is spent until
+                    // both are (`mark_retiring`), as after a live resolve.
+                    self.prepared.lock().mark_retiring(p.id, true);
                     self.wal_gens.lock().record_pair(p.id, p.gen, decision_gen);
                 }
                 Some((None, decision_gen)) => {
                     // Aborted before the crash: nothing to register and no gap
                     // to close, since no sequence was ever reserved.
+                    self.prepared.lock().mark_retiring(p.id, false);
                     self.wal_gens.lock().record_pair(p.id, p.gen, decision_gen);
                 }
                 None => {
@@ -4841,9 +4869,11 @@ impl DB {
     /// without a durable decision naming the sequences it was applied at.
     ///
     /// Idempotent for a coordinator retry: a second call for an id this
-    /// database has already resolved returns `Ok` and applies nothing. An id it
-    /// has never seen — or one whose resolved pair has since been fully retired
-    /// — is [`NotFound`](OndaError::NotFound).
+    /// database has already committed returns `Ok` and applies nothing, also
+    /// after a reopen; for one it aborted it is
+    /// [`Conflict`](OndaError::Conflict). An id it has never seen — or one
+    /// whose resolved pair has since been fully retired — is
+    /// [`NotFound`](OndaError::NotFound).
     ///
     /// Normally called from a different thread than the `prepare`. The
     /// read-your-own-writes floor is recorded on **this** thread, so the
@@ -4885,10 +4915,10 @@ impl DB {
         // already does, because `commit_mu` is held.
         let mut reg = db.prepared.lock();
         let Some(entry) = reg.get(id) else {
-            let retry = reg.is_retiring(id);
+            let outcome = reg.retired_outcome(id);
             drop(reg);
             drop(guard);
-            return if retry { Ok(()) } else { Err(OndaError::NotFound) };
+            return retry_answer(id, outcome, true);
         };
         let n = entry.writes.len() as u64;
         // A prepare with no writes reserves nothing, exactly as an empty
@@ -4931,7 +4961,7 @@ impl DB {
                 index.note_overflow(start + n - 1);
             }
         }
-        let entry = reg.resolve(id).expect("borrowed above");
+        let entry = reg.resolve(id, true).expect("borrowed above");
         db.note_prepared_count(&reg);
         drop(reg);
         db.wal_gens
@@ -4964,8 +4994,10 @@ impl DB {
     /// to write a durable record, and a fail-stopped database cannot. Losing
     /// the prepare instead would discard state a coordinator is still tracking.
     ///
-    /// Idempotent for a retry, and [`NotFound`](OndaError::NotFound) for an
-    /// unknown id, exactly as [`commit_prepared`](Self::commit_prepared).
+    /// Idempotent for a retry of an abort, [`Conflict`](OndaError::Conflict)
+    /// for an id this database committed, and
+    /// [`NotFound`](OndaError::NotFound) for an unknown id, exactly as
+    /// [`commit_prepared`](Self::commit_prepared).
     pub fn abort_prepared(&self, id: &[u8; 16]) -> Result<()> {
         let db = &self.inner;
         db.poison.check()?;
@@ -4984,10 +5016,10 @@ impl DB {
         db.poison.check()?;
         let mut reg = db.prepared.lock();
         if reg.get(id).is_none() {
-            let retry = reg.is_retiring(id);
+            let outcome = reg.retired_outcome(id);
             drop(reg);
             drop(guard);
-            return if retry { Ok(()) } else { Err(OndaError::NotFound) };
+            return retry_answer(id, outcome, false);
         }
         let (wal, decision_gen) = unified.wal_handle();
         let Some(wal) = wal else {
@@ -5005,7 +5037,7 @@ impl DB {
             drop(guard);
             return Err(error);
         }
-        let entry = reg.resolve(id).expect("checked present above");
+        let entry = reg.resolve(id, false).expect("checked present above");
         db.note_prepared_count(&reg);
         drop(reg);
         db.wal_gens
@@ -5333,6 +5365,21 @@ impl DB {
         // concurrent open never sees a half-closed database.
         *self.inner.lock_file.lock() = None;
         sealed.and(persist)
+    }
+}
+
+/// What `commit_prepared` (`commit` true) or `abort_prepared` answers for an
+/// id no prepare holds any more: `Ok` when it was decided the same way and its
+/// generations are not unlinked yet (a coordinator's retry), `Conflict` when it
+/// was decided the other way, `NotFound` when nothing knows it.
+fn retry_answer(id: &[u8; 16], outcome: Option<bool>, commit: bool) -> Result<()> {
+    match outcome {
+        Some(committed) if committed == commit => Ok(()),
+        Some(committed) => Err(OndaError::Conflict(format!(
+            "prepared transaction {id:02x?} was already {}",
+            if committed { "committed" } else { "aborted" }
+        ))),
+        None => Err(OndaError::NotFound),
     }
 }
 

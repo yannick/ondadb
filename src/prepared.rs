@@ -243,12 +243,15 @@ pub(crate) struct PreparedRegistry {
     /// delete is undecided, so the point path's extra probe is one
     /// `is_empty` in every database that never prepares one.
     spans: HashMap<u64, CfSpans>,
-    /// Ids that are resolved but whose WAL generations are not both unlinked.
+    /// Ids that are resolved but whose WAL generations are not both unlinked,
+    /// each with its outcome (`true` committed, `false` aborted).
     ///
     /// An id may only be reused once its prepare *and* its decision are off
     /// disk: reusing it earlier would put two prepare frames with the same id
-    /// in the replayed set, which recovery cannot disambiguate.
-    retiring: std::collections::HashSet<[u8; 16]>,
+    /// in the replayed set, which recovery cannot disambiguate. The outcome
+    /// answers a coordinator's retry: the same verb again is `Ok`, the other
+    /// one `Conflict` — never an `Ok` for an outcome that did not happen.
+    retiring: HashMap<[u8; 16], bool>,
     bytes: usize,
     max_bytes: usize,
 }
@@ -342,16 +345,18 @@ impl PreparedRegistry {
     /// Whether `id` names a live prepare, or one whose generations are still
     /// being retired.
     pub fn knows(&self, id: &[u8; 16]) -> bool {
-        self.by_id.contains_key(id) || self.retiring.contains(id)
+        self.by_id.contains_key(id) || self.retiring.contains_key(id)
     }
 
-    /// Whether `id` was resolved and its WAL generations are not yet unlinked.
+    /// How `id` was decided, when it was resolved and its WAL generations are
+    /// not yet unlinked: `Some(true)` committed, `Some(false)` aborted.
     ///
     /// This is what makes a coordinator retry idempotent: a second
-    /// `commit_prepared` for an id in this state returns `Ok` without applying
-    /// anything, rather than `NotFound`.
-    pub fn is_retiring(&self, id: &[u8; 16]) -> bool {
-        self.retiring.contains(id)
+    /// `commit_prepared` for an id committed in this state returns `Ok`
+    /// without applying anything, rather than `NotFound`; for one aborted it
+    /// returns `Conflict` (and `abort_prepared` the other way round).
+    pub fn retired_outcome(&self, id: &[u8; 16]) -> Option<bool> {
+        self.retiring.get(id).copied()
     }
 
     pub fn get(&self, id: &[u8; 16]) -> Option<&PreparedEntry> {
@@ -458,7 +463,7 @@ impl PreparedRegistry {
     /// The id stays *retiring* until both its WAL generations are unlinked, so
     /// a coordinator cannot reuse it while two prepare frames could coexist on
     /// disk.
-    pub fn resolve(&mut self, id: &[u8; 16]) -> Option<PreparedEntry> {
+    pub fn resolve(&mut self, id: &[u8; 16], committed: bool) -> Option<PreparedEntry> {
         let entry = self.by_id.remove(id)?;
         let mut ranged = false;
         for (cf_id, key, _, write) in entry.records() {
@@ -481,8 +486,26 @@ impl PreparedRegistry {
             });
         }
         self.bytes = self.bytes.saturating_sub(entry.bytes);
-        self.retiring.insert(*id);
+        self.retiring.insert(*id, committed);
         Some(entry)
+    }
+
+    /// Mark an id recovery found resolved, or decided with no prepare frame
+    /// left, as retiring: spent until every generation naming it is unlinked
+    /// (the sweep reports it, and [`forget`](Self::forget) frees it).
+    ///
+    /// A recovered pair is never registered, so without this a reopen forgot
+    /// that its frames are on disk; and a decision whose prepare's generation
+    /// was retired first (the ordering `WalGenState` enforces) names an id no
+    /// frame prepares. A new prepare under either id would sit in a later
+    /// generation than a decision naming it, and the next recovery, which
+    /// takes a prepare's newest decision, would read it as decided by that old
+    /// one.
+    ///
+    /// `committed` is the decision's outcome. An id recovery found decided
+    /// both ways keeps the outcome of its newest decision (`decision_for`).
+    pub fn mark_retiring(&mut self, id: [u8; 16], committed: bool) {
+        self.retiring.insert(id, committed);
     }
 
     /// Release a retiring id for reuse — called once its generations are gone.
@@ -612,6 +635,20 @@ impl WalGenState {
         });
     }
 
+    /// Record a decision whose prepare frame recovery did not find: its
+    /// prepare's generation was unlinked first, as the retirement order
+    /// allows. Only the decision's generation is left to go; the id is
+    /// reported retired once it has.
+    pub fn record_orphan(&mut self, id: [u8; 16], decision_gen: u64) {
+        self.tombs.push(Tombstone {
+            id,
+            prepare_gen: decision_gen,
+            decision_gen,
+            prepare_deleted: true,
+            decision_deleted: false,
+        });
+    }
+
     /// Mark a flushed generation's files as withheld, pending the sweep.
     pub fn mark_flushed(&mut self, gen: u64, path: String) {
         self.flushed.insert(gen, path);
@@ -634,7 +671,7 @@ impl WalGenState {
     /// contract, so it is returned rather than left to the caller's iteration.
     pub fn sweep(&mut self) -> (Vec<String>, Vec<[u8; 16]>) {
         let mut unlink = Vec::new();
-        let mut retired = Vec::new();
+        let mut done = Vec::new();
         while let Some(gen) = self.next_retirable() {
             // `next_retirable` only ever names a key of `flushed`, so the
             // removal cannot miss; `expect` states that rather than silently
@@ -644,53 +681,66 @@ impl WalGenState {
                 .remove(&gen)
                 .expect("next_retirable names a withheld generation");
             unlink.push(path);
-            for t in &mut self.tombs {
+            // One pass: mark what this generation held, and move the pairs
+            // it completes out of the list.
+            let tombs = std::mem::take(&mut self.tombs);
+            self.tombs.reserve(tombs.len());
+            for mut t in tombs {
                 if t.prepare_gen == gen {
                     t.prepare_deleted = true;
                 }
                 if t.decision_gen == gen {
                     t.decision_deleted = true;
                 }
-            }
-            for t in &self.tombs {
                 if t.prepare_deleted && t.decision_deleted {
-                    retired.push(t.id);
+                    done.push(t.id);
+                } else {
+                    self.tombs.push(t);
                 }
             }
-            self.tombs.retain(|t| !(t.prepare_deleted && t.decision_deleted));
         }
-        (unlink, retired)
+        // An id is free once no tombstone names it: a retried decision, or an
+        // orphan's decisions in several generations, leave one each. Linear in
+        // the tombstones — this runs under `wal_gens` from `commit_prepared`
+        // and `abort_prepared`, which hold `commit_mu`.
+        if !done.is_empty() {
+            let named: std::collections::HashSet<[u8; 16]> =
+                self.tombs.iter().map(|t| t.id).collect();
+            done.sort_unstable();
+            done.dedup();
+            done.retain(|id| !named.contains(id));
+        }
+        (unlink, done)
     }
 
     /// The lowest withheld generation every retirement condition holds for.
+    ///
+    /// The generations conditions (b) and (c) block are collected in one pass
+    /// over the tombstones, so a call is linear in them, not their product
+    /// with the withheld generations.
     fn next_retirable(&self) -> Option<u64> {
-        self.flushed.keys().copied().find(|&g| {
-            // (a) no unresolved prepare lives here.
-            if self.live.get(&g).copied().unwrap_or(0) > 0 {
-                return false;
-            }
-            // (b) every prepare that lived here has a decision that is itself
-            // flushed or already gone — otherwise a crash would leave the
-            // phantom prepare this whole mechanism exists to prevent.
-            if self.tombs.iter().any(|t| {
-                t.prepare_gen == g
-                    && !t.decision_deleted
-                    && !self.flushed.contains_key(&t.decision_gen)
-            }) {
-                return false;
+        let mut blocked = std::collections::HashSet::new();
+        for t in &self.tombs {
+            // (b) a prepare's generation waits until its decision is flushed
+            // or already gone — otherwise a crash would leave the phantom
+            // prepare this whole mechanism exists to prevent.
+            if !t.prepare_deleted
+                && !t.decision_deleted
+                && !self.flushed.contains_key(&t.decision_gen)
+            {
+                blocked.insert(t.prepare_gen);
             }
             // (c) a decision generation waits for its prepare. The
-            // `prepare_gen != g` exclusion is what keeps the predicate from
-            // being circular when the pair shares one generation: those two
-            // retire atomically with the file.
-            if self
-                .tombs
-                .iter()
-                .any(|t| t.decision_gen == g && t.prepare_gen != g && !t.prepare_deleted)
-            {
-                return false;
+            // `prepare_gen != decision_gen` exclusion is what keeps the
+            // predicate from being circular when the pair shares one
+            // generation: those two retire atomically with the file.
+            if t.prepare_gen != t.decision_gen && !t.prepare_deleted {
+                blocked.insert(t.decision_gen);
             }
-            true
+        }
+        self.flushed.keys().copied().find(|g| {
+            // (a) no unresolved prepare lives here.
+            self.live.get(g).copied().unwrap_or(0) == 0 && !blocked.contains(g)
         })
     }
 }
@@ -757,7 +807,8 @@ impl RecoveredPrepares {
         self.decisions.push(d);
     }
 
-    /// The newest decision for `id`, or `None`.
+    /// The newest decision for the prepare of `id` read from generation
+    /// `prepare_gen`, or `None`.
     ///
     /// "Newest" is by generation: a retried `commit_prepared` after a crash can
     /// legitimately write a second decision in a later generation, and the
@@ -765,12 +816,43 @@ impl RecoveredPrepares {
     /// one generation the stripes have no order, but a second decision in the
     /// *same* generation can only be a retry of an identical one — the entry is
     /// resolved before `commit_mu` is dropped.
-    pub fn decision_for(&self, id: &[u8; 16]) -> Option<RecoveredDecision> {
+    ///
+    /// A decision in an **older** generation than the prepare is never its
+    /// decision: a decision is appended after its prepare, so it lands in the
+    /// prepare's generation or a later one. One there decided an earlier
+    /// prepare under the same id, whose own generation was retired first (the
+    /// order `WalGenState` enforces); a binary that let the id be prepared
+    /// again left exactly that, and pairing the two read the new, undecided
+    /// prepare as decided by the old one.
+    pub fn decision_for(&self, id: &[u8; 16], prepare_gen: u64) -> Option<RecoveredDecision> {
         self.decisions
             .iter()
-            .filter(|d| &d.id == id)
+            .filter(|d| &d.id == id && d.gen >= prepare_gen)
             .max_by_key(|d| d.gen)
             .copied()
+    }
+
+    /// Every decision no surviving prepare pairs with (`decision_for`), once
+    /// per `(id, generation)`, sorted by id and then generation: one whose
+    /// prepare's generation retired first, one older than the prepare its id
+    /// now names, and the earlier decisions of a pair, which a retry after a
+    /// crash leaves in older generations. Each is a no-op whose generation
+    /// still names its id (`WalGenState::record_orphan`).
+    pub fn unpaired_decisions(&self) -> Vec<RecoveredDecision> {
+        let paired: HashMap<[u8; 16], u64> = self
+            .prepares
+            .iter()
+            .filter_map(|p| self.decision_for(&p.id, p.gen).map(|d| (p.id, d.gen)))
+            .collect();
+        let mut out: Vec<RecoveredDecision> = self
+            .decisions
+            .iter()
+            .filter(|d| paired.get(&d.id) != Some(&d.gen))
+            .copied()
+            .collect();
+        out.sort_unstable_by_key(|d| (d.id, d.gen));
+        out.dedup_by_key(|d| (d.id, d.gen));
+        out
     }
 }
 
@@ -928,13 +1010,13 @@ mod tests {
         }
 
         // Owner 1 resolves: its three spans go, owner 2's stay.
-        reg.resolve(&[1u8; 16]).expect("registered");
+        reg.resolve(&[1u8; 16], true).expect("registered");
         for gone in [&b"g"[..], b"o", b"e", b"x"] {
             assert_eq!(reg.owner_of(7, gone), None, "{gone:?} was released");
         }
         assert_eq!(reg.owner_of(7, b"s"), Some([2u8; 16]));
         assert_eq!(reg.owner_of(9, b"b"), Some([2u8; 16]));
-        reg.resolve(&[2u8; 16]).expect("registered");
+        reg.resolve(&[2u8; 16], true).expect("registered");
         assert!(reg.is_empty(), "no family is left holding an empty span set");
         assert!(reg.spans.is_empty());
     }
@@ -978,8 +1060,8 @@ mod tests {
         assert!(reg.touches_cf(7), "a key in family 7");
         assert!(reg.touches_cf(8), "a span in family 8");
         assert!(!reg.touches_cf(99), "listed, never written");
-        reg.resolve(&[1u8; 16]).expect("registered");
-        reg.resolve(&[2u8; 16]).expect("registered");
+        reg.resolve(&[1u8; 16], true).expect("registered");
+        reg.resolve(&[2u8; 16], true).expect("registered");
         assert!(!reg.touches_cf(7) && !reg.touches_cf(8));
     }
 
@@ -995,7 +1077,7 @@ mod tests {
         assert_eq!(reg.len(), 1, "the prepare itself is still registered");
         assert_eq!(reg.conflict_for_span(7, &cmp, b"a", b"z"), None);
         assert_eq!(reg.owner_of(7, b"k"), None);
-        reg.resolve(&[1u8; 16]).expect("registered");
+        reg.resolve(&[1u8; 16], true).expect("registered");
     }
 
     /// The reservation key is the CF's **durable** id, not its handle address.
@@ -1041,7 +1123,7 @@ mod tests {
         assert_eq!(reg.bytes(), 80);
         assert!(reg.check_capacity(80).is_err());
 
-        let got = reg.resolve(&[1u8; 16]).expect("registered above");
+        let got = reg.resolve(&[1u8; 16], true).expect("registered above");
         assert_eq!(got.bytes, 80);
         assert_eq!(reg.bytes(), 0);
         assert!(reg.is_empty(), "the reserved key is released too");
@@ -1076,6 +1158,31 @@ mod tests {
             "the prepare is unlinked before its decision"
         );
         assert_eq!(retired, vec![[9u8; 16]]);
+        assert_eq!(g.withheld(), 0);
+    }
+
+    /// A decision whose prepare frame recovery did not find holds its id until
+    /// its own generation is unlinked, and a generation holding only such
+    /// orphans retires as soon as it is flushed and unpinned: the prepare it
+    /// would wait for is already gone. Decisions of one id in two generations
+    /// keep it spent until both are.
+    #[test]
+    fn an_orphan_decision_holds_its_id_until_its_generation_goes() {
+        let mut g = WalGenState::default();
+        g.record_orphan([7u8; 16], 5);
+        g.record_orphan([7u8; 16], 6);
+        g.pin(6); // a later undecided prepare keeps 6
+        g.mark_flushed(5, "unified-wal-5.log".into());
+        g.mark_flushed(6, "unified-wal-6.log".into());
+        let (unlink, retired) = g.sweep();
+        assert_eq!(unlink, vec!["unified-wal-5.log"]);
+        assert!(retired.is_empty(), "the decision in 6 still names the id");
+
+        g.resolved([8u8; 16], 6, 6);
+        let (unlink, retired) = g.sweep();
+        assert_eq!(unlink, vec!["unified-wal-6.log"]);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.contains(&[7u8; 16]) && retired.contains(&[8u8; 16]));
         assert_eq!(g.withheld(), 0);
     }
 
@@ -1179,7 +1286,111 @@ mod tests {
             commit: Some((40, 2)),
             gen: 4,
         });
-        assert_eq!(r.decision_for(&[1u8; 16]).unwrap().commit, Some((40, 2)));
-        assert!(r.decision_for(&[2u8; 16]).is_none());
+        assert_eq!(r.decision_for(&[1u8; 16], 0).unwrap().commit, Some((40, 2)));
+        assert!(r.decision_for(&[2u8; 16], 0).is_none());
+    }
+
+    fn decision(id: u8, commit: bool, gen: u64) -> RecoveredDecision {
+        RecoveredDecision {
+            id: [id; 16],
+            commit: commit.then_some((10 * gen, 1)),
+            gen,
+        }
+    }
+
+    fn prepare(id: u8, gen: u64) -> RecoveredPrepare {
+        RecoveredPrepare {
+            id: [id; 16],
+            records: Vec::new(),
+            gen,
+        }
+    }
+
+    /// A decision in an older generation than the prepare its id names is not
+    /// that prepare's: an earlier binary let a decided id be prepared again,
+    /// and pairing them read the new, undecided prepare as decided. It is an
+    /// unpaired no-op, as are a pair's earlier decisions and a decision whose
+    /// prepare is gone; the pairing decision is not.
+    #[test]
+    fn a_decision_older_than_its_prepare_does_not_pair_with_it() {
+        let mut r = RecoveredPrepares::default();
+        // 1: committed in gen 2, prepared again in gen 5, undecided.
+        r.add_prepare(prepare(1, 5)).unwrap();
+        r.add_decision(decision(1, true, 2));
+        // 2: prepared in gen 3, decided in gens 4 and 6 (a retry).
+        r.add_prepare(prepare(2, 3)).unwrap();
+        r.add_decision(decision(2, true, 4));
+        r.add_decision(decision(2, true, 6));
+        // 3: an orphan, its prepare's generation gone.
+        r.add_decision(decision(3, false, 1));
+
+        assert!(r.decision_for(&[1u8; 16], 5).is_none(), "1 is undecided");
+        assert_eq!(r.decision_for(&[2u8; 16], 3).unwrap().gen, 6);
+        let unpaired: Vec<([u8; 16], u64)> =
+            r.unpaired_decisions().iter().map(|d| (d.id, d.gen)).collect();
+        assert_eq!(unpaired, vec![([1u8; 16], 2), ([2u8; 16], 4), ([3u8; 16], 1)]);
+    }
+
+    /// The two-decision case end to end in the tombstones: a pair whose
+    /// earlier decision's generation another prepare keeps on disk retires
+    /// its pair, but the id stays spent until that earlier generation goes.
+    #[test]
+    fn a_pairs_earlier_decision_keeps_its_id_spent() {
+        let mut g = WalGenState::default();
+        g.record_pair([2u8; 16], 3, 6);
+        g.record_orphan([2u8; 16], 4); // the earlier decision
+        g.pin(4); // a later prepare keeps 4
+        for gen in [3, 4, 6] {
+            g.mark_flushed(gen, format!("unified-wal-{gen}.log"));
+        }
+        let (unlink, retired) = g.sweep();
+        assert_eq!(unlink, vec!["unified-wal-3.log", "unified-wal-6.log"]);
+        assert!(retired.is_empty(), "the decision in 4 still names the id");
+        g.resolved([9u8; 16], 4, 4);
+        let (unlink, retired) = g.sweep();
+        assert_eq!(unlink, vec!["unified-wal-4.log"]);
+        assert_eq!(retired, vec![[2u8; 16], [9u8; 16]]);
+    }
+
+    /// The sweep is linear in its tombstones: it runs under `wal_gens` from
+    /// `commit_prepared` and `abort_prepared`, which hold `commit_mu`, so a
+    /// generation of 2PC traffic must not stall every writer on a quadratic
+    /// pass. 100k pairs retire in well under the bound (a quadratic pass took
+    /// minutes).
+    #[test]
+    fn the_sweep_is_linear_in_its_tombstones() {
+        const N: u32 = 100_000;
+        let mut g = WalGenState::default();
+        for i in 0..N {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            g.record_pair(id, 1, 2);
+        }
+        g.mark_flushed(1, "unified-wal-1.log".into());
+        g.mark_flushed(2, "unified-wal-2.log".into());
+        let start = std::time::Instant::now();
+        let (unlink, retired) = g.sweep();
+        let took = start.elapsed();
+        assert_eq!(unlink.len(), 2);
+        assert_eq!(retired.len(), N as usize);
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "sweeping {N} tombstones took {took:?}"
+        );
+    }
+
+    /// The retiring set keeps each id's outcome, so a retry is answered by
+    /// what happened, not merely by having happened.
+    #[test]
+    fn retiring_remembers_the_outcome() {
+        let mut reg = PreparedRegistry::new(usize::MAX);
+        reg.mark_retiring([1u8; 16], true);
+        reg.mark_retiring([2u8; 16], false);
+        assert_eq!(reg.retired_outcome(&[1u8; 16]), Some(true));
+        assert_eq!(reg.retired_outcome(&[2u8; 16]), Some(false));
+        assert_eq!(reg.retired_outcome(&[3u8; 16]), None);
+        assert!(reg.knows(&[2u8; 16]));
+        reg.forget(&[2u8; 16]);
+        assert!(!reg.knows(&[2u8; 16]));
     }
 }
