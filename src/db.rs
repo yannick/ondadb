@@ -1426,6 +1426,27 @@ impl DbInner {
             }
         }
         let now = crate::util::now_nanos();
+        // A decision whose prepare frame is gone (the prepare's generation
+        // retired first) is a no-op above, but its id stays spent until the
+        // decision's generation is unlinked too: `PreparedRegistry::mark_retiring`.
+        let prepared_ids: std::collections::HashSet<[u8; 16]> =
+            recovered.prepares.iter().map(|p| p.id).collect();
+        let mut orphans: Vec<([u8; 16], u64)> = recovered
+            .decisions
+            .iter()
+            .filter(|d| !prepared_ids.contains(&d.id))
+            .map(|d| (d.id, d.gen))
+            .collect();
+        orphans.sort_unstable();
+        orphans.dedup();
+        if !orphans.is_empty() {
+            let mut reg = self.prepared.lock();
+            let mut gens = self.wal_gens.lock();
+            for (id, gen) in orphans {
+                reg.mark_retiring(id);
+                gens.record_orphan(id, gen);
+            }
+        }
         // The prepares move out; `recovered` keeps its decisions, which is what
         // `decision_for` reads.
         let prepares = std::mem::take(&mut recovered.prepares);
@@ -1470,12 +1491,15 @@ impl DbInner {
                     // registered and never pinned, so releasing a pin here
                     // would take one another transaction holds on the same
                     // generation — and that generation would then be unlinked
-                    // with a live prepare still in it.
+                    // with a live prepare still in it. The id is spent until
+                    // both are (`mark_retiring`), as after a live resolve.
+                    self.prepared.lock().mark_retiring(p.id);
                     self.wal_gens.lock().record_pair(p.id, p.gen, decision_gen);
                 }
                 Some((None, decision_gen)) => {
                     // Aborted before the crash: nothing to register and no gap
                     // to close, since no sequence was ever reserved.
+                    self.prepared.lock().mark_retiring(p.id);
                     self.wal_gens.lock().record_pair(p.id, p.gen, decision_gen);
                 }
                 None => {

@@ -399,7 +399,14 @@ unlink list **in order**, which the caller then performs outside the lock.
 A resolved pair's id stays *retiring* — unusable for a new prepare — until both
 its generations are unlinked. Reusing it earlier would put two prepare frames
 with one id in the replayed set, which recovery cannot disambiguate (and rejects
-as `Corruption`).
+as `Corruption`). The rule holds across a reopen: recovery marks retiring every
+pair it finds and every **orphan decision** — one whose prepare's generation was
+unlinked first, which the retirement order allows and replay treats as a no-op
+(spec `epoch1.md` § Kinds 16–18) — until the decision's generation is unlinked
+too (`PreparedRegistry::mark_retiring`, `WalGenState::record_orphan`). Without
+it, a new prepare under the orphan's id sat in a later generation than that old
+decision, and the next recovery, which takes a prepare's newest decision, read
+the new prepare as decided by it.
 
 **The replay floor (`CAP_WAL_FLOOR`).** Before it, a pinned generation was
 re-replayed whole on the next open, and that was not merely a cost: re-inserting

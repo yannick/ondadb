@@ -485,6 +485,21 @@ impl PreparedRegistry {
         Some(entry)
     }
 
+    /// Mark an id recovery found resolved, or decided with no prepare frame
+    /// left, as retiring: spent until every generation naming it is unlinked
+    /// (the sweep reports it, and [`forget`](Self::forget) frees it).
+    ///
+    /// A recovered pair is never registered, so without this a reopen forgot
+    /// that its frames are on disk; and a decision whose prepare's generation
+    /// was retired first (the ordering `WalGenState` enforces) names an id no
+    /// frame prepares. A new prepare under either id would sit in a later
+    /// generation than a decision naming it, and the next recovery, which
+    /// takes a prepare's newest decision, would read it as decided by that old
+    /// one.
+    pub fn mark_retiring(&mut self, id: [u8; 16]) {
+        self.retiring.insert(id);
+    }
+
     /// Release a retiring id for reuse — called once its generations are gone.
     pub fn forget(&mut self, id: &[u8; 16]) {
         self.retiring.remove(id);
@@ -612,6 +627,20 @@ impl WalGenState {
         });
     }
 
+    /// Record a decision whose prepare frame recovery did not find: its
+    /// prepare's generation was unlinked first, as the retirement order
+    /// allows. Only the decision's generation is left to go; the id is
+    /// reported retired once it has.
+    pub fn record_orphan(&mut self, id: [u8; 16], decision_gen: u64) {
+        self.tombs.push(Tombstone {
+            id,
+            prepare_gen: decision_gen,
+            decision_gen,
+            prepare_deleted: true,
+            decision_deleted: false,
+        });
+    }
+
     /// Mark a flushed generation's files as withheld, pending the sweep.
     pub fn mark_flushed(&mut self, gen: u64, path: String) {
         self.flushed.insert(gen, path);
@@ -652,12 +681,20 @@ impl WalGenState {
                     t.decision_deleted = true;
                 }
             }
-            for t in &self.tombs {
-                if t.prepare_deleted && t.decision_deleted {
-                    retired.push(t.id);
+            let done: Vec<[u8; 16]> = self
+                .tombs
+                .iter()
+                .filter(|t| t.prepare_deleted && t.decision_deleted)
+                .map(|t| t.id)
+                .collect();
+            self.tombs.retain(|t| !(t.prepare_deleted && t.decision_deleted));
+            // An id is free once no tombstone names it: a retried decision,
+            // or an orphan's decisions in several generations, leave one each.
+            for id in done {
+                if !retired.contains(&id) && !self.tombs.iter().any(|t| t.id == id) {
+                    retired.push(id);
                 }
             }
-            self.tombs.retain(|t| !(t.prepare_deleted && t.decision_deleted));
         }
         (unlink, retired)
     }
@@ -674,6 +711,7 @@ impl WalGenState {
             // phantom prepare this whole mechanism exists to prevent.
             if self.tombs.iter().any(|t| {
                 t.prepare_gen == g
+                    && !t.prepare_deleted
                     && !t.decision_deleted
                     && !self.flushed.contains_key(&t.decision_gen)
             }) {
@@ -1076,6 +1114,31 @@ mod tests {
             "the prepare is unlinked before its decision"
         );
         assert_eq!(retired, vec![[9u8; 16]]);
+        assert_eq!(g.withheld(), 0);
+    }
+
+    /// A decision whose prepare frame recovery did not find holds its id until
+    /// its own generation is unlinked, and a generation holding only such
+    /// orphans retires as soon as it is flushed and unpinned: the prepare it
+    /// would wait for is already gone. Decisions of one id in two generations
+    /// keep it spent until both are.
+    #[test]
+    fn an_orphan_decision_holds_its_id_until_its_generation_goes() {
+        let mut g = WalGenState::default();
+        g.record_orphan([7u8; 16], 5);
+        g.record_orphan([7u8; 16], 6);
+        g.pin(6); // a later undecided prepare keeps 6
+        g.mark_flushed(5, "unified-wal-5.log".into());
+        g.mark_flushed(6, "unified-wal-6.log".into());
+        let (unlink, retired) = g.sweep();
+        assert_eq!(unlink, vec!["unified-wal-5.log"]);
+        assert!(retired.is_empty(), "the decision in 6 still names the id");
+
+        g.resolved([8u8; 16], 6, 6);
+        let (unlink, retired) = g.sweep();
+        assert_eq!(unlink, vec!["unified-wal-6.log"]);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.contains(&[7u8; 16]) && retired.contains(&[8u8; 16]));
         assert_eq!(g.withheld(), 0);
     }
 

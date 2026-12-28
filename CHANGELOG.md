@@ -56,6 +56,18 @@ entries below cite).
   `move_back_while_the_paced_delete_worker_is_behind` (a gated deletion
   worker).
 
+- **A prepared transaction id stays spent across a reopen while a decision
+  naming it is on disk.** A decision's generation can outlive its prepare's
+  (a later undecided prepare keeps it), and after a reopen nothing
+  remembered the id: `Txn::prepare` accepted it again, and the next recovery
+  paired the new, undecided prepare with the old decision. Below the replay
+  floor that installed nothing, so an acknowledged prepare vanished and a
+  later `commit_prepared` was answered as a retry of the old one. Recovery
+  now marks such ids, and the ids of every pair it finds, retiring until
+  the generations naming them are unlinked; the prepare is refused with
+  `Exists` (`tests/prepared_orphan_reuse.rs`, a child-process crash test;
+  `prepared::tests::an_orphan_decision_holds_its_id_until_its_generation_goes`).
+
 - **A point read could return a version a range delete had removed.** A
   compaction's first output owned its fragments from the job span's lower
   edge, so it kept pieces below its first point key; a point read looks for a
