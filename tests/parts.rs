@@ -2063,3 +2063,132 @@ fn clear_removes_the_detached_part_directory() {
         db.close().unwrap();
     }
 }
+
+/// Holds every obsolete-file deletion at the pacing worker until opened; every
+/// other IO class passes.
+#[derive(Debug, Default)]
+struct DeleteGate {
+    open: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl DeleteGate {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+impl ondadb::ioctrl::IoLimiter for DeleteGate {
+    fn charge(&self, class: ondadb::ioctrl::IoClass, _bytes: u64) {
+        if class != ondadb::ioctrl::IoClass::ObsoleteDelete {
+            return;
+        }
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+
+    fn cancel(&self) {
+        self.open();
+    }
+}
+
+/// A part moved away and back while the paced deletion worker is behind: the
+/// first move's source deletion is still queued when the move back writes the
+/// same paths, and must not take the live copy when the worker reaches it.
+#[test]
+fn move_back_while_the_paced_delete_worker_is_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold = tempfile::tempdir().unwrap();
+    let gate = Arc::new(DeleteGate::default());
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::new("cold", cold.path().to_str().unwrap())];
+    opts.obsolete_delete_bytes_per_second = 1 << 30;
+    opts.io_limiter = Some(gate.clone());
+    let db = DB::open(opts.clone()).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    let big = vec![b'v'; 2048];
+    for i in 0..20u32 {
+        db.put(&cf, format!("img/{i:03}").as_bytes(), &big, Duration::ZERO)
+            .unwrap();
+        db.put(&cf, format!("etc/{i:03}").as_bytes(), &big, Duration::ZERO)
+            .unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+    db.move_part_to_default_tier(&cf, "img").unwrap();
+    // The worker holds the deletions of the cold copies; move back onto them.
+    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+    gate.open();
+    db.close().unwrap(); // drains the worker
+
+    let db = DB::open(opts).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    for i in 0..20u32 {
+        let k = format!("img/{i:03}");
+        assert_eq!(
+            db.get(&cf, k.as_bytes()).unwrap_or_else(|e| panic!("{k}: {e:?}")),
+            big,
+            "{k}"
+        );
+    }
+    db.close().unwrap();
+}
+
+/// A custom, non-filesystem tier backend: everything is delegated to a local
+/// directory except `rename`, which it does not have — as an object store
+/// would not — and it leaves `is_object_store` at its default.
+#[derive(Debug)]
+struct NoRenameStore {
+    inner: Arc<ondadb::LocalStorage>,
+}
+
+impl ondadb::Storage for NoRenameStore {
+    fn open_read(&self, path: &str) -> ondadb::Result<Arc<dyn ondadb::storage::ReadHandle>> {
+        self.inner.open_read(path)
+    }
+    fn create(&self, path: &str) -> ondadb::Result<Box<dyn ondadb::storage::StorageWriter>> {
+        self.inner.create(path)
+    }
+    fn ensure_dir(&self, dir: &str) -> ondadb::Result<()> {
+        self.inner.ensure_dir(dir)
+    }
+    fn delete(&self, path: &str) -> ondadb::Result<()> {
+        self.inner.delete(path)
+    }
+    fn rename(&self, _from: &str, _to: &str) -> ondadb::Result<()> {
+        Err(OndaError::InvalidArgs("this backend has no rename".into()))
+    }
+    fn list(&self, dir: &str) -> ondadb::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn supports_mmap(&self) -> bool {
+        false
+    }
+    fn release(&self, path: &str) {
+        self.inner.release(path)
+    }
+}
+
+/// A move onto a custom tier backend writes the destination directly: only a
+/// local tier takes the scratch-and-rename path, and whether a tier is local
+/// is its backend kind, not the `is_object_store` read hint (review of #88).
+#[test]
+fn a_move_onto_a_custom_backend_does_not_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold = tempfile::tempdir().unwrap();
+    let store = Arc::new(NoRenameStore {
+        inner: ondadb::LocalStorage::new(Arc::new(ondadb::cache::FileCache::new(64)), false),
+    });
+    let mut opts = Options::new(dir.path().to_str().unwrap());
+    opts.tiers = vec![TierDef::custom("cold", cold.path().to_str().unwrap(), store)];
+    let db = DB::open(opts).unwrap();
+    let cf = db.create_column_family("default", parts_cfg()).unwrap();
+    materialize_parts(&db, &cf);
+    db.move_part_to_tier(&cf, "img", "cold").unwrap();
+    assert_eq!(db.get(&cf, b"img/000").unwrap(), b"IMG");
+    db.close().unwrap();
+}

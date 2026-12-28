@@ -11,6 +11,29 @@ entries below cite).
 
 ### Fixed
 
+- **Data loss: a part moved away and back while a deletion was still queued
+  lost its files.** A table keeps its id across a part move and every tier
+  names its files by id, so a part moved off a tier and back (or off the
+  default tier and back) is written to exactly the paths its first move's
+  source deletion names. That deletion is queued at the first move's commit
+  and runs later — when a deletion pause ends (a checkpoint, backup, detach,
+  export or freeze running meanwhile) or when the paced deletion worker
+  reaches it — and unlinked the live copy then; reads went on through open
+  descriptors until the next open failed with `NotFound`. A move now claims
+  every destination path before writing it, and a deferred deletion skips a
+  path claimed after it was queued (`db::MoveClaims`, bounded by the
+  deletions still queued). The check and a "deleting" mark are one step; the
+  delete runs outside the lock (an S3 DELETE is a round trip), and a claim of
+  a path being deleted waits until the delete is done; a local deletion also records the file's identity
+  (device, inode) and skips another file under the name; and a move onto a local tier (by the tier's backend kind) writes
+  its destination to `<name>.move-tmp` and renames it into place instead
+  of truncating it; S3 and custom backends write the key directly (a crash leaves the scratch file, which the open-time
+  sweep removes). Tests: `parts::move_back_tests` (a deletion pause, both
+  directions; an object deletion; a deletion queued after the claim still
+  runs; claims stay bounded) and `tests/parts.rs`
+  `move_back_while_the_paced_delete_worker_is_behind` (a gated deletion
+  worker).
+
 - **A point read could return a version a range delete had removed.** A
   compaction's first output owned its fragments from the job span's lower
   edge, so it kept pieces below its first point key; a point read looks for a
