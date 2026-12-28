@@ -4582,6 +4582,10 @@ impl DB {
             crate::db::cf_park::note_retire_waiting(&old);
             std::thread::sleep(Duration::from_millis(1));
         };
+        // And no ingestion: one holds the gate shared across its catalog
+        // transaction (and takes no lock the clear holds), so this waits for
+        // one in flight, and a later one finds the family retired.
+        let _no_ingest = old.ingest_gate.write();
         // Read under `manifest_mu`: without the edit log a transaction
         // publishes its tables before the snapshot that makes them durable,
         // inside that lock, so a table read here outside it could be one a

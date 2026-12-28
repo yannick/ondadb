@@ -169,6 +169,16 @@ impl Ingestion {
         if let Some((w, file_id)) = self.writer.take() {
             self.done.push(self.cf.finish_writer_to_handle(w, file_id)?);
         }
+        // Shared with other ingestions and with compaction, exclusive with a
+        // clear: from its witness to its edit no table enters the family, and
+        // one that waited for the clear finds the family retired (its tables
+        // go with Drop). Without the edit log a table is published before its
+        // snapshot, so one installed meanwhile could otherwise become a
+        // `t<id>` witness a crash takes back.
+        let _gate = self.cf.ingest_gate.read();
+        if !self.done.is_empty() {
+            crate::parts::refuse_retiring(&self.cf)?;
+        }
         if !self.done.is_empty() {
             // The edit is built under `manifest_mu`, where each table's
             // periodic age is decided (`DbInner::stamp_for_install`).

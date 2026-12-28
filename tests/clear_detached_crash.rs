@@ -350,6 +350,45 @@ fn a_clear_whose_edit_may_be_durable_leaves_its_journal() {
     assert_eq!(detached_names(dir), want, "cleared: {cleared}");
 }
 
+/// An ingestion that finishes while a clear is journaling waits for the clear
+/// and then finds the family gone: no table enters the family between the
+/// clear's witness and its edit. (Without the edit log such a table is
+/// published before it is durable, and could become the `t<id>` witness a
+/// crash takes back.)
+#[test]
+fn an_ingestion_finishing_during_a_clear_waits_and_finds_the_family_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (db, cf) = detached_family(dir, false);
+    let mut ingestion = db.start_ingestion(&cf).unwrap();
+    ingestion.write(b"z1", b"ingested", ZERO).unwrap();
+    let db = Arc::new(db);
+    let (at_journal_tx, at_journal_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let clearer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.clear_column_family_observed("default", &|at| {
+                if at == ClearPoint::Journaled {
+                    at_journal_tx.send(()).unwrap();
+                    go_rx.lock().unwrap().recv().unwrap();
+                }
+            })
+            .map(|_| ())
+        })
+    };
+    at_journal_rx.recv().unwrap();
+    let finisher = std::thread::spawn(move || ingestion.finish().map(|_| ()));
+    std::thread::sleep(Duration::from_millis(300));
+    go_tx.send(()).unwrap();
+    clearer.join().unwrap().unwrap();
+    let finished = finisher.join().unwrap();
+    assert_eq!(finished.map_err(|e| e.kind()), Err("not_found"), "the ingestion entered a family being cleared");
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(get(&db, &cf, "z1"), None);
+}
+
 /// A journal a committed clear could not remove is resolved before the next
 /// clear, which changes the id: left in place, a reopen after it would read
 /// the journal as an uncommitted clear's and bring the parts back.
