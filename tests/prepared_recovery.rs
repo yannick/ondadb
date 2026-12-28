@@ -756,10 +756,11 @@ fn pin_crash_helper() {
 /// decision generation is below the replay floor, so nothing installs twice.
 /// The reopen must succeed, show P1's write once and P2's never, and register
 /// P3, which still commits.
-/// wavesdb's native profile treats such an orphan decision as corruption, so
-/// the two engines differ here on purpose; yolodb-format's spec says which
-/// profile allows it (the common profile, where it is a no-op that only
-/// raises the sequence watermark).
+///
+/// wavesdb's native profile treats a decision whose prepare frame is gone as
+/// `Corruption`, so the two engines differ here on purpose: yolodb-format's
+/// spec (epoch1.md § Kinds 16–18) allows it in the common profile only, as a
+/// no-op that raises the sequence watermark.
 #[test]
 fn a_kept_decision_generation_outlives_its_prepares() {
     let dir = tempfile::tempdir().unwrap();
