@@ -2994,14 +2994,19 @@ fn install_compaction_outputs(
 /// leaves every other table of the level alone and meets none of them.
 /// Needs only the catalog.
 pub(crate) fn overlapping_runs(cmp: &ComparatorRef, tables: &[Arc<SstHandle>]) -> Vec<Vec<Arc<SstHandle>>> {
-    let mut sorted: Vec<&Arc<SstHandle>> = tables.iter().collect();
-    sorted.sort_by(|a, b| cmp.compare(a.meta.span_min(cmp), b.meta.span_min(cmp)));
+    overlapping_runs_of(cmp, tables, |t| &t.meta)
+}
+
+/// [`overlapping_runs`] over anything that has an [`SstMeta`].
+fn overlapping_runs_of<T: Clone>(cmp: &ComparatorRef, tables: &[T], meta_of: impl Fn(&T) -> &SstMeta) -> Vec<Vec<T>> {
+    let mut sorted: Vec<&T> = tables.iter().collect();
+    sorted.sort_by(|a, b| cmp.compare(meta_of(a).span_min(cmp), meta_of(b).span_min(cmp)));
     let mut runs = Vec::new();
-    let mut run: Vec<Arc<SstHandle>> = Vec::new();
+    let mut run: Vec<T> = Vec::new();
     // The run's span end so far, and whether it is exclusive.
     let mut end: Option<(&[u8], bool)> = None;
     for table in sorted {
-        let meta = &table.meta;
+        let meta = meta_of(table);
         let meets = end.is_some_and(|(end, exclusive)| {
             let o = cmp.compare(meta.span_min(cmp), end);
             if exclusive { o.is_lt() } else { o.is_le() }
@@ -3028,6 +3033,72 @@ pub(crate) fn overlapping_runs(cmp: &ComparatorRef, tables: &[Arc<SstHandle>]) -
         runs.push(run);
     }
     runs
+}
+
+/// Move every table of `run` but `run[keep]` from `level` to the oldest end
+/// of L0, in one catalog edit and without rewriting a byte: the repair of an
+/// overlapping run that holds a foreign mount, which cannot be rewritten.
+/// The tables keep their ids and files, so nothing is retired.
+fn demote_to_l0(
+    db: &Arc<DbInner>,
+    cf: &Arc<ColumnFamily>,
+    level: usize,
+    run: &[Arc<SstHandle>],
+    keep: usize,
+) -> Result<()> {
+    let moved: Vec<Arc<SstHandle>> = run
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != keep)
+        .map(|(_, t)| t.clone())
+        .collect();
+    crate::util::log_warn(&format!(
+        "column family {:?}: level {level}: tables whose spans overlap include the foreign \
+         mount {}, which is never rewritten; moving the other {} (ids {:?}) to L0",
+        cf.name(),
+        run[keep].meta.id,
+        moved.len(),
+        moved.iter().map(|t| t.meta.id).collect::<Vec<_>>()
+    ));
+    let ids: std::collections::HashSet<u64> = moved.iter().map(|t| t.meta.id).collect();
+    let demoted: Vec<Arc<SstHandle>> = moved
+        .iter()
+        .map(|t| {
+            let mut meta = t.meta.clone();
+            meta.level = 0;
+            cf.handle_for(meta)
+        })
+        .collect();
+    let mut edit = crate::manifest_edit::VersionEdit::default();
+    edit.push(crate::manifest_edit::Op::RemoveTables {
+        cf: cf.name().to_string(),
+        ids: moved.iter().map(|t| t.meta.id).collect(),
+    });
+    for handle in &demoted {
+        edit.push(crate::manifest_edit::Op::AddTable {
+            cf: cf.name().to_string(),
+            meta: handle.meta.clone(),
+        });
+    }
+    // No rollback: this runs inside an open, and an open that fails here
+    // drops the in-memory catalog with it.
+    db.catalog_txn(edit, |p| {
+        cf.update_levels(
+            |levels| {
+                let mut next: Vec<Vec<Arc<SstHandle>>> = levels
+                    .iter()
+                    .map(|tables| tables.iter().filter(|t| !ids.contains(&t.meta.id)).cloned().collect())
+                    .collect();
+                // L0 is newest first; these are older than anything flushed
+                // after them, so they go last, newest of them first.
+                let mut oldest_last = demoted.clone();
+                oldest_last.sort_by_key(|t| std::cmp::Reverse(t.meta.top_seq()));
+                next[0].extend(oldest_last);
+                next
+            },
+            p,
+        )
+    })
 }
 
 /// Where the first level >= 1 of `cf` whose tables' spans meet is, as a
@@ -3082,16 +3153,16 @@ pub(crate) fn repair_overlapping_levels(db: &Arc<DbInner>, cf: &Arc<ColumnFamily
         loop {
             let run = cf.with_levels(|levels| overlapping_runs(&cmp, &levels[level]).into_iter().next());
             let Some(run) = run else { break };
-            if let Some(mount) = run.iter().find(|t| is_foreign_mount(db, &t.meta)) {
-                // A foreign mount is never rewritten, and re-cutting around it
-                // cannot make the level disjoint.
-                return Err(crate::error::OndaError::Corruption(format!(
-                    "column family {:?}: level {level} holds tables whose spans overlap, \
-                     and one of them is the foreign mount {}, which this database \
-                     cannot rewrite",
-                    cf.name(),
-                    mount.meta.id
-                )));
+            if let Some(keep) = run.iter().position(|t| is_foreign_mount(db, &t.meta)) {
+                // A foreign mount is never rewritten, and a table's points
+                // inside the mount's span cannot be clipped away. So the
+                // mount keeps its place and every other table of the run
+                // moves to L0, which allows overlap: reads compare sequences
+                // across L0 and the levels (invariant 12), and compaction
+                // pushes them down again where no mount is in the way.
+                demote_to_l0(db, cf, level, &run, keep)?;
+                repaired += 1;
+                continue;
             }
             crate::util::log_warn(&format!(
                 "column family {:?}: level {level}: re-cutting {} tables whose spans overlap \
@@ -3535,6 +3606,54 @@ mod fixture;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    /// One table's catalog entry for [`overlapping_runs_of`]: points
+    /// `[min, max]` (none when `entries` is 0) and fragments `[rmin, rmax)`.
+    fn span_meta(id: u64, min: &str, max: &str, entries: u64, range: Option<(&str, &str)>) -> crate::manifest::SstMeta {
+        crate::manifest::SstMeta {
+            id,
+            min_key: min.as_bytes().to_vec(),
+            max_key: max.as_bytes().to_vec(),
+            num_entries: entries,
+            range_count: u64::from(range.is_some()),
+            range_min_key: range.map(|(lo, _)| lo.as_bytes().to_vec()),
+            range_max_key: range.map(|(_, hi)| hi.as_bytes().to_vec()),
+            ..crate::manifest::SstMeta::default()
+        }
+    }
+
+    fn run_ids(tables: &[crate::manifest::SstMeta]) -> Vec<Vec<u64>> {
+        let cmp: crate::comparator::ComparatorRef = crate::comparator::default_comparator();
+        super::overlapping_runs_of(&cmp, tables, |m| m)
+            .into_iter()
+            .map(|run| run.iter().map(|m| m.id).collect())
+            .collect()
+    }
+
+    /// A fragment `end` is exclusive wherever the catalog puts it. A table
+    /// without points spans `[b, m)` whether its `max_key` is its first
+    /// `start` (as ondaDB pins it) or its last `end` (as another writer may
+    /// set it), so a table starting at `m` beside it does not overlap it;
+    /// a table whose last *point* is `m` does.
+    #[test]
+    fn a_range_only_tables_span_ends_before_its_last_end() {
+        for max in ["b", "m"] {
+            let level = [span_meta(1, "b", max, 0, Some(("b", "m"))), span_meta(2, "m", "q", 3, None)];
+            assert!(run_ids(&level).is_empty(), "max_key {max:?}: {:?}", run_ids(&level));
+        }
+        let level = [span_meta(1, "b", "c", 2, Some(("b", "m"))), span_meta(2, "m", "q", 3, None)];
+        assert!(run_ids(&level).is_empty(), "a point table whose fragments end where the next begins");
+        let level = [span_meta(1, "b", "m", 2, None), span_meta(2, "m", "q", 3, None)];
+        assert_eq!(run_ids(&level), vec![vec![1, 2]], "a shared point key");
+        let level = [
+            span_meta(1, "b", "c", 2, Some(("b", "y"))),
+            span_meta(2, "d", "f", 2, None),
+            span_meta(3, "x", "z", 2, None),
+            span_meta(4, "z1", "z2", 2, None),
+        ];
+        assert_eq!(run_ids(&level), vec![vec![1, 2, 3]], "a fragment over the tables after it");
+    }
+
 
     use std::ops::Bound;
 

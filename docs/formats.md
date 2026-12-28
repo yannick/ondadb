@@ -994,7 +994,12 @@ upgrade's own opens of its 0.9 source and of the rebuild it verifies,
 repairs it before it serves anything or starts a worker
 (`compaction::repair_overlapping_levels`): each overlapping run, closed over
 spans, is compacted into its own level at retention floor 0, without folding
-or the filter, so it drops nothing and only re-cuts. Tests:
+or the filter, so it drops nothing and only re-cuts. A run that holds a foreign mount
+(`attach_part_by_ref`), which is never rewritten, keeps the mount in place and
+moves its other tables to L0 by catalog edit alone (`demote_to_l0`): L0
+allows overlap and reads compare sequences across it. A table without points
+ends its span at its last fragment `end`, exclusive, whatever its `max_key`
+says (`SstMeta::span_max_is_exclusive`). Tests:
 `tests/span_overlap_repair.rs`, over `tests/fixtures/wavesdb-span-overlap/`,
 which wavesdb `adce57c` wrote.
 

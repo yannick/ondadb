@@ -22,7 +22,11 @@ entries below cite).
   retention floor 0, which drops nothing (`tests/span_overlap_repair.rs`,
   over a directory wavesdb `adce57c` wrote). A directory of wavesdb's own
   bodies opens read-only only, so one with such a level is refused until
-  wavesdb itself repairs it. ondaDB before 0.20.1 could leave such a level too
+  wavesdb itself repairs it. A run holding a foreign mount, which is never
+  rewritten, keeps the mount and moves its other tables to L0. A table with
+  no points now ends its span at its last fragment end, exclusive, even where
+  its `max_key` equals that end, so such a table beside one starting there is
+  not taken for an overlap. ondaDB before 0.20.1 could leave such a level too
   (two overlapping tables from its stale-compaction race), in 0.9 directories
   as well: the format upgrade reads its source and verifies its rebuild
   without the refusal, and the read-write open after the swap repairs it

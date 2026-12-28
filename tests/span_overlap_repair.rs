@@ -221,3 +221,112 @@ fn walk(root: &Path) -> Vec<(String, Vec<u8>)> {
     }
     out
 }
+
+mod mount {
+    //! An overlapping run that holds a foreign mount (`attach_part_by_ref`),
+    //! which is never rewritten: the open moves the run's other tables to L0
+    //! instead of refusing, so the database still opens and reads right.
+
+    use std::time::Duration;
+
+    use ondadb::manifest::{manifest_path, Manifest};
+    use ondadb::{ColumnFamilyConfig, Options, PartitionRule, TierDef, DB};
+
+    fn cfg() -> ColumnFamilyConfig {
+        ColumnFamilyConfig {
+            partition_rules: vec![PartitionRule {
+                prefix: b"img/".to_vec(),
+                name: "img".into(),
+            }],
+            min_levels: 2,
+            l1_file_count_trigger: 1,
+            ..ColumnFamilyConfig::default()
+        }
+    }
+
+    fn open(dir: &std::path::Path, shared: &std::path::Path, read_only: bool) -> ondadb::Result<DB> {
+        let mut opts = Options::new(dir.to_str().unwrap());
+        opts.tiers = vec![TierDef::new("cas", shared.to_str().unwrap()).shared()];
+        opts.read_only = read_only;
+        DB::open(opts)
+    }
+
+    fn get(db: &DB, key: &str) -> Option<Vec<u8>> {
+        let cf = db.get_column_family("default").unwrap();
+        match db.get(&cf, key.as_bytes()) {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == "not_found" => None,
+            Err(e) => panic!("get {key}: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_run_holding_a_foreign_mount_moves_its_other_tables_to_l0() {
+        let shared = tempfile::tempdir().unwrap();
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+
+        // The publisher seals part `img` onto the shared tier.
+        let db1 = open(d1.path(), shared.path(), false).unwrap();
+        let cf1 = db1.create_column_family("default", cfg()).unwrap();
+        for k in ["img/1", "img/3", "img/5"] {
+            db1.put(&cf1, k.as_bytes(), b"mounted", Duration::ZERO).unwrap();
+        }
+        db1.flush_memtable(&cf1).unwrap();
+        db1.compact(&cf1).unwrap();
+        db1.move_part_to_tier(&cf1, "img", "cas").unwrap();
+        let part = db1.export_part(&cf1, "img").unwrap();
+
+        // The sharer mounts it at the bottom, then writes a key inside its
+        // span, which flushes to L0.
+        let (mount_id, local_id) = {
+            let db2 = open(d2.path(), shared.path(), false).unwrap();
+            let cf2 = db2.create_column_family("default", cfg()).unwrap();
+            // A bottom level of its own first, so the mount lands at the bottom.
+            db2.put(&cf2, b"z", b"local", Duration::ZERO).unwrap();
+            db2.flush_memtable(&cf2).unwrap();
+            db2.compact(&cf2).unwrap();
+            db2.attach_part_by_ref(&cf2, &part, "cas").unwrap();
+            db2.put(&cf2, b"img/4", b"local", Duration::ZERO).unwrap();
+            db2.flush_memtable(&cf2).unwrap();
+            let levels = cf2.table_metadata();
+            let bottom = levels.len() - 1;
+            assert!(bottom > 0, "{levels:?}");
+            let mount = levels[bottom].iter().find(|t| t.min_key == b"img/1").expect("the mount is at the bottom").id;
+            let local = levels[0].first().expect("the flush is in L0").id;
+            db2.close().unwrap();
+            (mount, local)
+        };
+
+        // A writer that broke the rule: the local table at the mount's level.
+        let path = manifest_path(d2.path());
+        let mut manifest = Manifest::load(&path).unwrap();
+        let cf = manifest.cfs.iter_mut().find(|c| c.name == "default").unwrap();
+        let bottom = cf.sstables.iter().find(|t| t.id == mount_id).unwrap().level;
+        cf.sstables.iter_mut().find(|t| t.id == local_id).unwrap().level = bottom;
+        manifest.save(&path).unwrap();
+        let _ = std::fs::remove_file(d2.path().join("MANIFEST-EDITS"));
+
+        // Read-only: refused, naming the level.
+        let err = open(d2.path(), shared.path(), true).map(|_| ()).unwrap_err();
+        assert_eq!(err.kind(), "corruption", "{err}");
+        assert!(err.to_string().contains(&format!("level {bottom}")), "{err}");
+
+        // Read-write: opens, the local table is in L0, the mount where it was.
+        let db2 = open(d2.path(), shared.path(), false).unwrap();
+        let cf2 = db2.get_column_family("default").unwrap();
+        let levels = cf2.table_metadata();
+        assert!(levels[0].iter().any(|t| t.id == local_id), "{levels:?}");
+        assert!(levels[bottom as usize].iter().any(|t| t.id == mount_id), "{levels:?}");
+        assert!(!levels[bottom as usize].iter().any(|t| t.id == local_id), "{levels:?}");
+        for (k, want) in [("img/1", Some("mounted")), ("img/4", Some("local")), ("img/5", Some("mounted")), ("img/2", None), ("z", Some("local"))] {
+            assert_eq!(get(&db2, k).as_deref(), want.map(str::as_bytes), "{k}");
+        }
+        db2.close().unwrap();
+
+        // Durable, and a read-only open now accepts it.
+        let db2 = open(d2.path(), shared.path(), true).unwrap();
+        assert_eq!(get(&db2, "img/4").as_deref(), Some(&b"local"[..]));
+        assert_eq!(get(&db2, "img/3").as_deref(), Some(&b"mounted"[..]));
+    }
+}
