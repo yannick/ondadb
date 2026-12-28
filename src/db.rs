@@ -2469,21 +2469,17 @@ impl DbInner {
     /// derived id is never reused either — a reopen would replay that
     /// generation, and with it whatever a former incarnation left there.
     ///
-    /// In the per-CF layout the id routes nothing, so it is the derived one
-    /// unless `avoid` names it: a clear never keeps its family's id, in either
-    /// layout, because the id is what a reopen reads to decide whether a clear
-    /// interrupted by a crash committed (`resolve_clear_journals`). Called
-    /// under `cf_lifecycle_mu`.
+    /// In the per-CF layout the id routes nothing and is always the derived
+    /// one. Called under `cf_lifecycle_mu`.
     pub(crate) fn choose_unified_id(&self, name: &str, avoid: &[u64]) -> u64 {
         let derived = crate::unified::cf_id(name);
-        let taken = |id: u64| {
-            avoid.contains(&id)
-                || self.unified.as_ref().is_some_and(|u| {
-                    self.cf_by_id.read().contains_key(&id) || u.holds_cf(id)
-                })
+        let Some(u) = &self.unified else {
+            return derived;
         };
-        let derived_ok = self.unified.is_none() || self.wal_gens.lock().withheld() == 0;
-        if derived_ok && !taken(derived) {
+        let taken = |id: u64| {
+            avoid.contains(&id) || self.cf_by_id.read().contains_key(&id) || u.holds_cf(id)
+        };
+        if self.wal_gens.lock().withheld() == 0 && !taken(derived) {
             return derived;
         }
         // splitmix64 over a per-call seed: 64 random bits make a repeat of any
@@ -3771,13 +3767,17 @@ fn refuse_overlapping_levels(inner: &Arc<DbInner>) -> Result<()> {
 }
 
 /// Finish or undo each clear a crash interrupted (`clear_journal::resolve`):
-/// a family's `detached.clearing-<id>` goes when `<id>` is the family's unified
-/// id, which only the clear's durable edit gives it, and becomes `detached`
+/// a family's `detached.clearing-<witness>` goes when the catalog no longer
+/// holds the witness (the clear's edit removed it) and becomes `detached`
 /// again otherwise. Before anything is served, so no detach meets a journal.
 fn resolve_clear_journals(inner: &Arc<DbInner>) -> Result<()> {
     let cfs: Vec<Arc<ColumnFamily>> = inner.cfs.read().values().cloned().collect();
     for cf in &cfs {
-        crate::clear_journal::resolve(std::path::Path::new(cf.dir()), cf.id())?;
+        let tables: std::collections::HashSet<u64> =
+            cf.snapshot_ssts().iter().map(|meta| meta.id).collect();
+        crate::clear_journal::resolve(std::path::Path::new(cf.dir()), cf.id(), |id| {
+            tables.contains(&id)
+        })?;
     }
     Ok(())
 }
@@ -4553,14 +4553,27 @@ impl DB {
         // swallowed, and the catalog already says the family exists and is
         // empty, so a reopen agrees with it.
         // The detached parts go with the clear, but only once its catalog
-        // change is durable, so they are moved aside first, under a name the
-        // new id makes (`clear_journal`): a reopen after a crash anywhere
-        // from here on finds the journal and decides by the id the catalog
-        // holds whether the clear committed.
+        // change is durable, so they are moved aside first, under a name
+        // carrying a witness the edit changes (`clear_journal`): a reopen
+        // after a crash anywhere from here on decides from the catalog alone
+        // whether the clear committed. The witness must still be what the
+        // edit removes when the edit is built, so from here to the edit no
+        // compaction rewrites the family's tables and no part operation runs
+        // on it (detach, attach: they take range locks); the family already
+        // takes no commit and has no flush in flight.
+        let _no_compaction = old.compact_mu.lock();
+        let _no_parts = old
+            .range_locks
+            .acquire_blocking(crate::range_lock::KeyRange::all());
+        let witness = crate::clear_journal::Witness::of(
+            self.inner.unified.is_some(),
+            old.id(),
+            old.snapshot_ssts().iter().map(|meta| meta.id).max(),
+        );
         observe(ClearPoint::Journaling);
         let journal = match crate::clear_journal::ClearJournal::begin(
             std::path::Path::new(old.dir()),
-            unified_id,
+            witness,
         ) {
             Ok(journal) => journal,
             Err(e) => {

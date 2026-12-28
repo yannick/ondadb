@@ -18,10 +18,12 @@ entries below cite).
   detach of the same partition (a complete `detached/<p>` is never
   overwritten). It also removed a `detached/` the new incarnation could have
   started meanwhile. A clear now moves `detached` aside to
-  `detached.clearing-<new unified id>` before its edit and removes it after;
-  a clear never keeps its family's unified id, in either layout. A
-  read-write open removes a journal whose id is the family's (the clear
-  committed) and renames any other back (it did not), so a crash anywhere
+  `detached.clearing-<witness>` before its edit and removes it after, where
+  the witness is something its edit changes: `u<old unified id>` in the
+  unified layout, `t<highest table id>` in the per-family layout, or `none`
+  for a per-family family holding no table. A read-write open removes the
+  journal when the catalog no longer holds the witness (the clear committed)
+  and renames it back otherwise (it did not), so a crash anywhere
   leaves either the cleared family with its parts gone or the untouched
   family with its parts intact (`tests/clear_detached_crash.rs`, a
   child-process kill at every boundary, both layouts, with and without the

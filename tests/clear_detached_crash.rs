@@ -69,19 +69,25 @@ fn clear_detached_crash_helper() {
     };
     let unified = parts.next() == Some("unified");
     let edits = parts.next() == Some("edits");
+    // `empty`: the family holds nothing but the detached part, so a
+    // per-family clear's witness is `none`.
+    let empty = parts.next() == Some("empty");
     let db = DB::open(options(dir, unified)).unwrap();
     if edits {
         db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS)
             .unwrap();
     }
     let cf = db.create_column_family("default", cfg()).unwrap();
-    for k in ["p/1", "p/2", "k1"] {
+    let keys: &[&str] = if empty { &["p/1", "p/2"] } else { &["p/1", "p/2", "k1"] };
+    for k in keys {
         db.put(&cf, k.as_bytes(), b"old", ZERO).unwrap();
     }
     db.flush_memtable(&cf).unwrap();
     db.compact(&cf).unwrap();
     db.detach_part(&cf, "p").unwrap();
-    db.put(&cf, b"k2", b"old", ZERO).unwrap();
+    if !empty {
+        db.put(&cf, b"k2", b"old", ZERO).unwrap();
+    }
     db.sync_wal().unwrap();
     let _ = db.clear_column_family_observed("default", &|at| {
         if at == point {
@@ -134,7 +140,8 @@ fn check(mode: &str, cleared: bool) {
         assert_eq!(get(&db, &cf, "p/9").as_deref(), Some(&b"new"[..]), "{mode}");
     } else {
         assert_eq!(detached_names(dir), vec!["detached".to_string()], "{mode}: the journal stayed");
-        for k in ["k1", "k2"] {
+        let keys: &[&str] = if mode.ends_with(":empty") { &[] } else { &["k1", "k2"] };
+        for &k in keys {
             assert_eq!(get(&db, &cf, k).as_deref(), Some(&b"old"[..]), "{mode}: {k}");
         }
         assert_eq!(get(&db, &cf, "p/1"), None, "{mode}: the part is detached");
@@ -181,6 +188,24 @@ fn a_clear_killed_after_its_edit_takes_the_detached_part() {
     }
 }
 
+/// A per-family family holding nothing but its detached part: the clear's
+/// witness is `none`, because its catalog is the same before and after the
+/// edit. Killed before the rename it is untouched; killed anywhere after, it
+/// reopens as the cleared family, its part gone — which, with nothing else
+/// in it, is also what it was. Under the unified layout the witness is the
+/// family's id, so the rename alone keeps the part.
+#[test]
+fn a_clear_of_a_family_holding_only_a_detached_part() {
+    for catalog in ["edits", "snapshot"] {
+        check(&format!("journaling:percf:{catalog}:empty"), false);
+        for point in ["journaled", "durable", "wiped"] {
+            check(&format!("{point}:percf:{catalog}:empty"), true);
+        }
+        check(&format!("journaled:unified:{catalog}:empty"), false);
+        check(&format!("durable:unified:{catalog}:empty"), true);
+    }
+}
+
 /// A clear that completes takes the part too, and leaves no journal.
 #[test]
 fn a_clear_takes_the_detached_part() {
@@ -195,7 +220,11 @@ fn a_clear_takes_the_detached_part() {
         db.detach_part(&cf, "p").unwrap();
         let before = cf.id();
         let cf = db.clear_column_family("default").unwrap();
-        assert_ne!(cf.id(), before, "a clear keeps no id (unified {unified})");
+        // The witness `u<id>` rests on this: a unified clear never keeps its
+        // family's id. (A per-family clear does; its witness is a table.)
+        if unified {
+            assert_ne!(cf.id(), before, "a unified clear kept its family's id");
+        }
         assert_eq!(detached_names(dir), Vec::<String>::new());
         db.close().unwrap();
     }
