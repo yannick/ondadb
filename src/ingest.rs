@@ -177,7 +177,7 @@ impl Ingestion {
         // `t<id>` witness a crash takes back.
         let _gate = self.cf.ingest_gate.read();
         if !self.done.is_empty() {
-            crate::parts::refuse_retiring(&self.cf)?;
+            crate::parts::refuse_retiring(&self.db, &self.cf)?;
         }
         if !self.done.is_empty() {
             // The edit is built under `manifest_mu`, where each table's

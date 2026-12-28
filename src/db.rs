@@ -4497,6 +4497,9 @@ impl DB {
         // A journal a previous clear left (its removal failed) is resolved
         // first, as an open would: beside this clear's own it would be two
         // journals in one family, which a reopen refuses.
+        // Never after a failed edit of unknown durability: its journal is the
+        // next open's to resolve, from the catalog the disk then holds.
+        self.inner.poison.check()?;
         let family_dir = std::path::Path::new(old.dir());
         let tables: std::collections::HashSet<u64> =
             old.snapshot_ssts().iter().map(|meta| meta.id).collect();
@@ -4592,6 +4595,14 @@ impl DB {
         // crash takes back (and `t<it>` would then read as committed).
         let witness = {
             let _catalog = self.inner.manifest_mu.lock();
+            // A transaction that failed after publishing (without the edit
+            // log, a snapshot write) left tables in the levels the disk may
+            // not hold, and poisoned the database: no witness from those.
+            if let Err(e) = self.inner.poison.check() {
+                drop(_catalog);
+                old.abort_retire();
+                return Err(e);
+            }
             crate::clear_journal::Witness::of(
                 self.inner.unified.is_some(),
                 old.id(),

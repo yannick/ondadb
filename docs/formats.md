@@ -1632,7 +1632,10 @@ witness is also read under `manifest_mu`, where every table in the levels is
 durable (without the edit log a table is published ahead of its snapshot,
 but inside that lock). A failed edit renames the journal back only when the
 edit is known not to be durable (the database is not poisoned); otherwise the
-next open resolves it. A clear first resolves a journal an earlier clear
+next open resolves it. A poisoned database refuses a further clear before it
+resolves anything, and refuses the witness itself (a transaction that failed
+after publishing left tables the disk may not hold); a detach, attach or
+ingestion that waited on a failed clear is refused by the poison too. A clear first resolves a journal an earlier clear
 failed to remove.
 
 ### Frozen part

@@ -434,3 +434,135 @@ fn copy_tree(src: &Path, dst: &Path) {
         }
     }
 }
+
+/// The `none` witness: a per-family family holding nothing but its detached
+/// part. An ingestion finishing while the clear journals must not add a
+/// table the witness did not account for — a crash before the edit would
+/// reopen with that table and with the parts deleted.
+#[test]
+fn an_ingestion_cannot_slip_under_a_none_witness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let db = DB::open(options(dir, false)).unwrap();
+    let cf = db.create_column_family("default", cfg()).unwrap();
+    db.put(&cf, b"p/1", b"old", ZERO).unwrap();
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.detach_part(&cf, "p").unwrap();
+    assert!(cf.table_metadata().iter().all(|l| l.is_empty()), "the witness is none");
+    let mut ingestion = db.start_ingestion(&cf).unwrap();
+    ingestion.write(b"z1", b"ingested", ZERO).unwrap();
+    let db = Arc::new(db);
+    let (at_tx, at_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let clearer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.clear_column_family_observed("default", &|at| {
+                if at == ClearPoint::Journaled {
+                    at_tx.send(()).unwrap();
+                    go_rx.lock().unwrap().recv().unwrap();
+                }
+            })
+            .map(|_| ())
+        })
+    };
+    at_rx.recv().unwrap();
+    assert!(
+        detached_names(dir) == vec!["detached.clearing-none".to_string()],
+        "{:?}",
+        detached_names(dir)
+    );
+    let finisher = std::thread::spawn(move || ingestion.finish().map(|_| ()));
+    std::thread::sleep(Duration::from_millis(300));
+    // While the clear is parked with its journal made, the catalog holds no
+    // table: had the ingestion committed, a crash now would reopen with it.
+    let held = ondadb::manifest_edit::recover_catalog(dir)
+        .unwrap()
+        .cfs
+        .iter()
+        .find(|c| c.name == "default")
+        .map(|c| c.sstables.len())
+        .unwrap();
+    go_tx.send(()).unwrap();
+    clearer.join().unwrap().unwrap();
+    assert_eq!(held, 0, "an ingested table reached the catalog under a none witness");
+    assert_eq!(finisher.join().unwrap().map_err(|e| e.kind()), Err("not_found"));
+}
+
+/// After a clear failed with its edit's durability unknown, a second clear
+/// is refused by the poison before it resolves anything: the journal is the
+/// next open's.
+#[test]
+fn a_retried_clear_leaves_a_journal_of_unknown_durability() {
+    use ondadb::util::fault;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (db, _) = detached_family(dir, true);
+    let _ = db.clear_column_family_observed("default", &|at| {
+        if at == ClearPoint::Journaled {
+            fault::fail_nth(fault::Call::Sync, 1);
+        }
+    });
+    fault::clear();
+    let journal = detached_names(dir);
+    assert!(journal.len() == 1 && journal[0].starts_with("detached.clearing-"), "{journal:?}");
+    assert!(db.clear_column_family("default").is_err(), "a poisoned database cleared");
+    assert_eq!(detached_names(dir), journal, "the retry touched the journal");
+}
+
+/// A detach waiting on the clear's range lock when the clear fails with its
+/// durability unknown must not link `detached/<p>` beside the left journal:
+/// the poison refuses it once it has the lock.
+#[test]
+fn a_detach_waiting_on_a_failed_clear_is_refused() {
+    use ondadb::util::fault;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let db = DB::open(options(dir, false)).unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS)
+        .unwrap();
+    let rules = ColumnFamilyConfig {
+        partition_rules: vec![
+            PartitionRule { prefix: b"p/".to_vec(), name: "p".into() },
+            PartitionRule { prefix: b"r/".to_vec(), name: "r".into() },
+        ],
+        ..cfg()
+    };
+    let cf = db.create_column_family("default", rules).unwrap();
+    for k in ["p/1", "r/1"] {
+        db.put(&cf, k.as_bytes(), b"old", ZERO).unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.detach_part(&cf, "p").unwrap();
+    let db = Arc::new(db);
+    let (at_tx, at_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let clearer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.clear_column_family_observed("default", &|at| {
+                if at == ClearPoint::Journaled {
+                    at_tx.send(()).unwrap();
+                    go_rx.lock().unwrap().recv().unwrap();
+                    fault::fail_nth(fault::Call::Sync, 1);
+                }
+            })
+            .map(|_| ())
+        })
+    };
+    at_rx.recv().unwrap();
+    let detacher = {
+        let (db, cf) = (db.clone(), cf.clone());
+        std::thread::spawn(move || db.detach_part(&cf, "r").map(|_| ()))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    go_tx.send(()).unwrap();
+    assert!(clearer.join().unwrap().is_err(), "the clear's edit was to fail");
+    assert!(detacher.join().unwrap().is_err(), "a detach ran after the failed clear");
+    let names = detached_names(dir);
+    assert!(names.len() == 1 && names[0].starts_with("detached.clearing-"), "{names:?}");
+}

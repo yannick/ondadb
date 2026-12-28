@@ -136,7 +136,12 @@ fn attach_stamp(
 /// family retired here, and one that got the lock first finished before the
 /// witness was picked. Otherwise a detach could recreate `detached` beside
 /// the journal, or a detach or attach change the tables the witness names.
-pub(crate) fn refuse_retiring(cf: &ColumnFamily) -> Result<()> {
+pub(crate) fn refuse_retiring(db: &crate::db::DbInner, cf: &ColumnFamily) -> Result<()> {
+    // A clear that failed with its edit's durability unknown fail-stopped
+    // the database and left its journal; it also ended the family's
+    // retirement before it released the lock this operation waited on, so
+    // the poison is what refuses it then.
+    db.poison.check()?;
     if cf.is_dropped() {
         return Err(OndaError::NotFound);
     }
@@ -680,7 +685,7 @@ impl DB {
         // the family continues.
         let _pause = self.inner.pause_deletions();
         let _range = lock_partition_span(cf, partition);
-        refuse_retiring(cf)?;
+        refuse_retiring(&self.inner, cf)?;
 
         let mut handles = cf.bottom_partition_handles(partition);
         if handles.is_empty() {
@@ -852,7 +857,7 @@ impl DB {
         // attach is a rare administrative operation, so this costs no steady-
         // state concurrency — and it is what `compact_mu` already did here.
         let _range = cf.range_locks.acquire_blocking(KeyRange::all());
-        refuse_retiring(cf)?;
+        refuse_retiring(&self.inner, cf)?;
 
         let dir = dir.as_ref();
         // Debris of a detach that never committed: its part is still
@@ -1160,7 +1165,7 @@ impl DB {
         }
         // Whole keyspace, for the same reason as `attach_part`.
         let _range = cf.range_locks.acquire_blocking(KeyRange::all());
-        refuse_retiring(cf)?;
+        refuse_retiring(&self.inner, cf)?;
 
         // An object mounted twice would be two catalogued tables over the
         // same bytes, each holding every entry (spec § P.8): refused, whether
