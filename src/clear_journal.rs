@@ -144,6 +144,19 @@ impl ClearJournal {
         }
     }
 
+    /// The edit failed with its durability unknown (the database fail-stopped):
+    /// the journal stays as it is, for the next read-write open to resolve
+    /// from the catalog it finds.
+    pub(crate) fn leave(self) {
+        if let Some(journal) = self.path {
+            crate::util::log_warn(&format!(
+                "{}: a clear failed with its catalog change possibly durable; the next \
+                 read-write open resolves its detached parts",
+                journal.display()
+            ));
+        }
+    }
+
     /// Step 4: the catalog change is durable, so the parts go. A failure is
     /// logged, never returned: the clear has happened, and the next
     /// read-write open removes what is left.

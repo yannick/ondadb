@@ -229,3 +229,169 @@ fn a_clear_takes_the_detached_part() {
         db.close().unwrap();
     }
 }
+/// A family `default` with partition `p` detached and `k1` in a table.
+fn detached_family(dir: &Path, edits: bool) -> (DB, Arc<ColumnFamily>) {
+    let db = DB::open(options(dir, false)).unwrap();
+    if edits {
+        db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS)
+            .unwrap();
+    }
+    let cf = db.create_column_family("default", cfg()).unwrap();
+    for k in ["p/1", "p/2", "k1"] {
+        db.put(&cf, k.as_bytes(), b"old", ZERO).unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.detach_part(&cf, "p").unwrap();
+    (db, cf)
+}
+
+/// A detach or an attach that starts while a clear has moved `detached` aside
+/// waits for the clear and then finds the family gone: neither puts a part
+/// beside the cleared family or into it. (Without the clear's range lock and the
+/// detach's re-check it ran through, and the cleared family kept
+/// `detached/q`.)
+#[test]
+fn a_detach_racing_a_clear_waits_and_finds_the_family_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let db = DB::open(options(dir, false)).unwrap();
+    let rules = ColumnFamilyConfig {
+        partition_rules: vec![
+            PartitionRule { prefix: b"p/".to_vec(), name: "p".into() },
+            PartitionRule { prefix: b"q/".to_vec(), name: "q".into() },
+            PartitionRule { prefix: b"r/".to_vec(), name: "r".into() },
+        ],
+        ..cfg()
+    };
+    let cf = db.create_column_family("default", rules).unwrap();
+    for k in ["p/1", "q/1", "r/1"] {
+        db.put(&cf, k.as_bytes(), b"old", ZERO).unwrap();
+    }
+    db.flush_memtable(&cf).unwrap();
+    db.compact(&cf).unwrap();
+    db.detach_part(&cf, "p").unwrap();
+    // A part to attach, outside the family directory.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let q = db.detach_part(&cf, "q").unwrap();
+    let part_dir = elsewhere.path().join("q");
+    std::fs::rename(&q.dir, &part_dir).unwrap();
+    let db = Arc::new(db);
+
+    let (at_journal_tx, at_journal_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let clearer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.clear_column_family_observed("default", &|at| {
+                if at == ClearPoint::Journaled {
+                    at_journal_tx.send(()).unwrap();
+                    go_rx.lock().unwrap().recv().unwrap();
+                }
+            })
+            .map(|_| ())
+        })
+    };
+    at_journal_rx.recv().unwrap();
+    let detacher = {
+        let (db, cf) = (db.clone(), cf.clone());
+        std::thread::spawn(move || db.detach_part(&cf, "r").map(|_| ()))
+    };
+    let attacher = {
+        let (db, cf, part_dir) = (db.clone(), cf.clone(), part_dir.clone());
+        std::thread::spawn(move || db.attach_part(&cf, &part_dir))
+    };
+    // Time for the detach to run through, had nothing held it.
+    std::thread::sleep(Duration::from_millis(300));
+    go_tx.send(()).unwrap();
+    clearer.join().unwrap().unwrap();
+    let detached = detacher.join().unwrap();
+    assert_eq!(detached.map_err(|e| e.kind()), Err("not_found"), "the detach ran on a cleared family");
+    let attached = attacher.join().unwrap();
+    assert_eq!(attached.map_err(|e| e.kind()), Err("not_found"), "the attach ran on a cleared family");
+    assert!(part_dir.join(".").exists(), "a refused attach keeps its directory");
+    assert_eq!(detached_names(dir), Vec::<String>::new(), "parts beside the cleared family");
+}
+
+/// A clear whose edit's fsync fails has fail-stopped the database with the
+/// edit possibly on disk: its journal stays, and the next open resolves it
+/// by the id the catalog holds, to whichever of the two states the disk
+/// holds. (Undoing it at once brought the parts back beside a family the
+/// disk may say is cleared.)
+#[test]
+fn a_clear_whose_edit_may_be_durable_leaves_its_journal() {
+    use ondadb::util::fault;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (db, cf) = detached_family(dir, true);
+    db.put(&cf, b"k2", b"old", ZERO).unwrap();
+    let err = db
+        .clear_column_family_observed("default", &|at| {
+            if at == ClearPoint::Journaled {
+                // The next fsync on this thread is the edit's.
+                fault::fail_nth(fault::Call::Sync, 1);
+            }
+        })
+        .map(|_| ())
+        .unwrap_err();
+    fault::clear();
+    assert!(db.poisoned().is_some(), "{err}");
+    let names = detached_names(dir);
+    assert!(
+        names.len() == 1 && names[0].starts_with("detached.clearing-"),
+        "the journal was undone: {names:?}"
+    );
+    drop(db);
+    let db = DB::open(options(dir, false)).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    let cleared = get(&db, &cf, "k1").is_none();
+    let want: Vec<String> = if cleared { vec![] } else { vec!["detached".into()] };
+    assert_eq!(detached_names(dir), want, "cleared: {cleared}");
+}
+
+/// A journal a committed clear could not remove is resolved before the next
+/// clear, which changes the id: left in place, a reopen after it would read
+/// the journal as an uncommitted clear's and bring the parts back.
+/// A journal a committed clear could not remove is resolved before the next
+/// clear: beside that clear's own journal it would be two in one family,
+/// which a reopen after a crash refuses.
+#[test]
+fn a_leftover_journal_is_resolved_before_the_next_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (db, cf) = detached_family(dir, false);
+    // What a committed clear whose removal failed leaves: a journal whose
+    // witness the catalog no longer holds (no table 1 here).
+    assert!(cf.table_metadata().iter().flatten().all(|t| t.id != 1));
+    let left = dir.join("cf-default").join("detached.clearing-t1").join("q");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("1.klog"), b"stale").unwrap();
+    // The next clear, crashed once its own journal exists.
+    let (src, dst) = (dir.to_path_buf(), image.path().to_path_buf());
+    let _ = db.clear_column_family_observed("default", &|at| {
+        if at == ClearPoint::Journaled {
+            copy_tree(&src, &dst);
+        }
+    });
+    drop(db);
+    let _ = std::fs::remove_file(dst.join("LOCK"));
+    let db = DB::open(options(&dst, false)).expect("the crash image must reopen");
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(get(&db, &cf, "k1").as_deref(), Some(&b"old"[..]), "the clear had not committed");
+    assert_eq!(detached_names(&dst), vec!["detached".to_string()]);
+    assert!(!dst.join("cf-default").join("detached").join("q").exists(), "the stale part came back");
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap().flatten() {
+        let to = dst.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &to);
+        } else {
+            std::fs::copy(e.path(), &to).unwrap();
+        }
+    }
+}

@@ -4494,6 +4494,13 @@ impl DB {
             .ok_or(OndaError::NotFound)?;
         let cfg = old.effective_config();
         let cmp = comparator_for(&self.inner.opts, name, &cfg.comparator_name)?;
+        // A journal a previous clear left (its removal failed) is resolved
+        // first, as an open would: beside this clear's own it would be two
+        // journals in one family, which a reopen refuses.
+        let family_dir = std::path::Path::new(old.dir());
+        let tables: std::collections::HashSet<u64> =
+            old.snapshot_ssts().iter().map(|meta| meta.id).collect();
+        crate::clear_journal::resolve(family_dir, old.id(), |id| tables.contains(&id))?;
         // Empty the family's own WAL before the edit. Its segments live in the
         // directory the publish step wipes, *after* the edit is durable; a
         // crash in between used to leave them for the reopen to replay into
@@ -4575,11 +4582,18 @@ impl DB {
             crate::db::cf_park::note_retire_waiting(&old);
             std::thread::sleep(Duration::from_millis(1));
         };
-        let witness = crate::clear_journal::Witness::of(
-            self.inner.unified.is_some(),
-            old.id(),
-            old.snapshot_ssts().iter().map(|meta| meta.id).max(),
-        );
+        // Read under `manifest_mu`: without the edit log a transaction
+        // publishes its tables before the snapshot that makes them durable,
+        // inside that lock, so a table read here outside it could be one a
+        // crash takes back (and `t<it>` would then read as committed).
+        let witness = {
+            let _catalog = self.inner.manifest_mu.lock();
+            crate::clear_journal::Witness::of(
+                self.inner.unified.is_some(),
+                old.id(),
+                old.snapshot_ssts().iter().map(|meta| meta.id).max(),
+            )
+        };
         observe(ClearPoint::Journaling);
         let journal = match crate::clear_journal::ClearJournal::begin(
             std::path::Path::new(old.dir()),
@@ -4615,7 +4629,15 @@ impl DB {
             *rebuilt.lock() = Some(made);
         };
         if let Err(e) = self.inner.catalog_txn_built(built, publish, |_| {}) {
-            journal.undo();
+            // Undone only when the edit is known not to be durable. A failed
+            // append or fsync fail-stops the database, and the edit may have
+            // reached the disk all the same: the journal then stays for the
+            // next open to resolve from the catalog.
+            if self.inner.poison.check().is_ok() {
+                journal.undo();
+            } else {
+                journal.leave();
+            }
             old.abort_retire();
             return Err(e);
         }

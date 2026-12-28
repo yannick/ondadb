@@ -27,7 +27,10 @@ entries below cite).
   leaves either the cleared family with its parts gone or the untouched
   family with its parts intact (`tests/clear_detached_crash.rs`, a
   child-process kill at every boundary, both layouts, with and without the
-  edit log).
+  edit log). No detach or attach runs on the family from the
+  witness to the edit, a failed edit whose durability is unknown
+  leaves its journal for the open, and a clear first resolves a journal an
+  earlier clear failed to remove.
 
 - **A directory wavesdb wrote could be read with deleted keys back.** wavesdb
   in compat mode before 0.24 kept a compaction's range fragment whole in one

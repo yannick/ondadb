@@ -1621,7 +1621,16 @@ removes the journal when the catalog no longer holds the witness (or it is
 `none`) and renames it back to `detached` otherwise. Two journals in one
 family, a journal beside a live `detached` that it would restore, or a
 witness of none of the three forms is `Corruption`. A read-only open never
-touches it. wavesdb writes and resolves the same names by the same rule.
+touches it. wavesdb writes and resolves the same names by the same rule. A detach, attach or attach-by-ref that waited for the clear's range lock
+finds the family retiring and is refused (`NotFound`); compaction, FIFO
+eviction, excise and part moves take range locks the clear holds. Ingestion
+is not excluded: it only adds tables, so it cannot remove the witness, and
+the witness is read under `manifest_mu`, where every table in the levels is
+durable (without the edit log a table is published ahead of its snapshot,
+but inside that lock), so it never names one a crash takes back. A failed edit renames the journal back only when the
+edit is known not to be durable (the database is not poisoned); otherwise the
+next open resolves it. A clear first resolves a journal an earlier clear
+failed to remove.
 
 ### Frozen part
 
