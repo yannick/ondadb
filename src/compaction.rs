@@ -3289,6 +3289,20 @@ fn compact_inputs_inner(
     // `CAP_PERIODIC_AGE` was enabled and installed after it takes its age
     // there (`DbInner::stamp_for_install`), and the handles published are the
     // ones the edit describes.
+    // Fail closed, in release builds too: an output whose span meets a
+    // table of its level the job did not take would leave the level
+    // overlapping, where a point read consults only the table to a key's
+    // left for covering fragments. Nothing is installed, and the outputs go.
+    if target > 0 {
+        if let Err(error) = check_outputs_disjoint(cf, &cmp, target, &inputs, &new_handles) {
+            for meta in &outputs {
+                let klog = cf.klog_path(meta.id);
+                db.remove_sst_file(&klog, meta.klog_size);
+                db.remove_sst_file(&crate::sst::vlog_path_for(&klog), meta.vlog_size);
+            }
+            return Err(error);
+        }
+    }
     let new_handles = std::cell::RefCell::new(new_handles);
     #[cfg(debug_assertions)]
     crate::db::cf_park::park_if_armed(cf, crate::db::cf_park::Point::CompactionBeforeInstall);
@@ -3328,6 +3342,42 @@ fn compact_inputs_inner(
     // Step 5: obsolete inputs are retired only after the edit's fsync.
     retire_tables(db, cf, &inputs);
     Ok(())
+}
+
+/// Whether the outputs of a job into `target` meet no table of that level
+/// outside the job's inputs. A target table a picker left out, or an
+/// output that kept a fragment past the job span, would make the level
+/// overlap durably; this refuses the install instead, as the job's
+/// `Corruption` error, rather than rely on a debug assertion. Concurrent jobs hold disjoint range locks, so a table
+/// one of them installs in between cannot meet these outputs either.
+fn check_outputs_disjoint(
+    cf: &Arc<ColumnFamily>,
+    cmp: &ComparatorRef,
+    target: usize,
+    inputs: &[Arc<SstHandle>],
+    outputs: &[Arc<SstHandle>],
+) -> Result<()> {
+    let input_ids: std::collections::HashSet<u64> = inputs.iter().map(|t| t.meta.id).collect();
+    let output_ids: std::collections::HashSet<u64> = outputs.iter().map(|t| t.meta.id).collect();
+    let mut level: Vec<Arc<SstHandle>> = cf.with_levels(|levels| {
+        levels
+            .get(target)
+            .map(|tables| tables.iter().filter(|t| !input_ids.contains(&t.meta.id)).cloned().collect())
+            .unwrap_or_default()
+    });
+    level.extend(outputs.iter().cloned());
+    match overlapping_runs(cmp, &level)
+        .into_iter()
+        .find(|run| run.iter().any(|t| output_ids.contains(&t.meta.id)))
+    {
+        None => Ok(()),
+        Some(run) => Err(crate::error::OndaError::Corruption(format!(
+            "column family {:?}: a compaction into level {target} would leave tables whose \
+             spans overlap (ids {:?}); not installed",
+            cf.name(),
+            run.iter().map(|t| t.meta.id).collect::<Vec<_>>()
+        ))),
+    }
 }
 
 /// Outputs across every span, concatenated in span order, must be sorted and
