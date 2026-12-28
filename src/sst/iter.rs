@@ -853,7 +853,9 @@ impl SstIterator {
         if !e.has_vlog() || self.r.normalizes_blocks() {
             return None;
         }
-        Some(e.vlog_off + super::VLOG_FRAME_HDR_LEN as u64)
+        // Saturating: the offset comes from file bytes, and a crafted one
+        // must fail the length check, not overflow.
+        Some(e.vlog_off.saturating_add(super::VLOG_FRAME_HDR_LEN as u64))
     }
 
     /// Append the current value to `out` without an intermediate allocation.
