@@ -1194,6 +1194,19 @@ unified id (F5′). `abort_retire` clears `writes_closed` too. Test:
 `tests/engine_regressions.rs`
 (`clear_killed_after_its_edit_does_not_replay_the_old_wal`).
 
+**A clear removes the old incarnation's files after `catalog_txn_built`
+returns.** Its publish step unregisters the old family and registers the new
+one in the same directory, the new WAL starting one generation above the
+old one's newest (`ColumnFamily::create_at`); the old tables (through
+`retire_table_files`) and WAL segments go in
+`DbInner::remove_incarnation_files`, once the transaction is durable. Without
+the edit log the transaction publishes *before* it writes the snapshot, and
+the publish step used to wipe the directory: a crash between the wipe and the
+snapshot left a catalog naming tables that were gone, and the open failed.
+Every other publish step leaves file removal to its caller after the
+transaction returns (drop, detach, compaction inputs, FIFO, excise). Test:
+`clear_killed_after_its_wipe_reopens_empty`, with and without the edit log.
+
 ### Flush publication order
 
 Flush workers (`num_flush_threads`, default 4) write sealed memtables in

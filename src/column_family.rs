@@ -1164,6 +1164,11 @@ impl ColumnFamily {
         format!("{}/wal-{}.log", self.dir, gen)
     }
 
+    /// The generation of the active WAL segment.
+    pub(crate) fn wal_gen(&self) -> u64 {
+        self.state.read().wal_gen
+    }
+
     pub(crate) fn klog_path(&self, id: u64) -> String {
         format!("{}/{}.klog", self.dir, id)
     }
@@ -1261,9 +1266,25 @@ impl ColumnFamily {
         cmp: ComparatorRef,
         unified_id: u64,
     ) -> Result<Arc<ColumnFamily>> {
+        Self::create_at(ctx, name, dir, opts, cmp, unified_id, 0)
+    }
+
+    /// [`create`](Self::create) with the first WAL segment at generation
+    /// `first_gen`: a clear re-creates the family in the directory the old
+    /// incarnation still occupies until its catalog change is durable, so the
+    /// new segments start above the old ones and never collide with them.
+    pub(crate) fn create_at(
+        ctx: Arc<CfCtx>,
+        name: String,
+        dir: String,
+        opts: ColumnFamilyConfig,
+        cmp: ComparatorRef,
+        unified_id: u64,
+        first_gen: u64,
+    ) -> Result<Arc<ColumnFamily>> {
         std::fs::create_dir_all(&dir)?;
         let mem = Memtable::new(cmp.clone());
-        let wal0 = format!("{dir}/wal-0.log");
+        let wal0 = format!("{dir}/wal-{first_gen}.log");
         let wal = if ctx.read_only {
             None
         } else {
@@ -1271,7 +1292,7 @@ impl ColumnFamily {
                 &wal0,
                 opts.sync_mode,
                 opts.sync_interval,
-                crate::wal::SegmentId::per_cf(0),
+                crate::wal::SegmentId::per_cf(first_gen),
                 ctx.wal_write_buffer_size,
                 ctx.one_wal_stream,
             )?;
@@ -1295,7 +1316,7 @@ impl ColumnFamily {
             state: RwLock::new(CfState {
                 mem,
                 wal,
-                wal_gen: 0,
+                wal_gen: first_gen,
                 pending_wals: vec![wal0],
                 imm: Vec::new(),
                 levels: vec![Vec::new()],

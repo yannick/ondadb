@@ -2499,6 +2499,38 @@ impl DbInner {
     /// before that, so one that names this family's tables paused before this
     /// drop could start, and one that pauses after this check cuts after the
     /// drop and does not name the family at all.
+    /// Remove what a cleared family's old incarnation left in the directory
+    /// it shares with the new one: its tables, through `retire_table_files`
+    /// (invariant 6: tier-aware, and deferred while a checkpoint or backup
+    /// has deletions paused), and its WAL segments, every generation below
+    /// `first_gen`, where the new incarnation's start. Called only after the
+    /// clear's catalog change is durable; a crash before or during it leaves
+    /// tables the catalog no longer names, which the open sweeps, and
+    /// segments the clear's flush emptied.
+    pub(crate) fn remove_incarnation_files(&self, old: &ColumnFamily, first_gen: u64) {
+        for meta in old.snapshot_ssts() {
+            self.retire_table_files(old, &meta);
+        }
+        let Ok(entries) = std::fs::read_dir(old.dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(gen) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("wal-"))
+                .and_then(|n| n.split('.').next())
+                .and_then(|g| g.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if gen < first_gen {
+                // A WAL segment (or one of its stripes), never catalogued.
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     fn remove_family_files(&self, cf: &ColumnFamily, name: &str) {
         let tables = cf.snapshot_ssts();
         cf.close_resources();
@@ -4144,18 +4176,17 @@ impl DB {
     ///
     /// [`DbInner::choose_unified_id`]: crate::db::DbInner::choose_unified_id
     pub fn clear_column_family(&self, name: &str) -> Result<Arc<ColumnFamily>> {
-        self.clear_column_family_observed(name, &|| {})
+        self.clear_column_family_observed(name, &|_| {})
     }
 
-    /// [`clear_column_family`](Self::clear_column_family) with `after_edit`
-    /// called once the clear's catalog edit is durable and before anything
-    /// of the old family is unlinked: the boundary a crash test kills the
-    /// process at. A test lever, hence `doc(hidden)`.
+    /// [`clear_column_family`](Self::clear_column_family) reporting each
+    /// [`ClearPoint`] to `observe` as it is reached: the boundaries a crash
+    /// test kills the process at. A test lever, hence `doc(hidden)`.
     #[doc(hidden)]
     pub fn clear_column_family_observed(
         &self,
         name: &str,
-        after_edit: &dyn Fn(),
+        observe: &dyn Fn(ClearPoint),
     ) -> Result<Arc<ColumnFamily>> {
         if self.inner.opts.read_only {
             return Err(OndaError::ReadOnly("database is read-only".into()));
@@ -4215,24 +4246,35 @@ impl DB {
             ops.extend(unified_id_op(name, unified_id));
             Ok(VersionEdit::new(ops))
         };
-        // The wipe-and-recreate runs *inside* the publish step so the registry
-        // never shows a gap: a concurrent `get_column_family` sees either the
-        // full old family or the empty new one, which is this method's contract.
-        // `ColumnFamily::create` is the one fallible thing here; its error is
-        // carried out rather than swallowed, and the durable edit already says
-        // the family exists and is empty, so a reopen agrees with the catalog.
+        // The re-create runs *inside* the publish step so the registry never
+        // shows a gap: a concurrent `get_column_family` sees either the full
+        // old family or the empty new one, which is this method's contract.
+        // The new incarnation shares the old one's directory, its WAL starting
+        // one generation above the old one's newest. The old incarnation's
+        // files are removed only once `catalog_txn_built` has returned `Ok` —
+        // after the durable edit, and, without the edit log, after the durable
+        // snapshot, which that path writes *after* publishing (invariant 1).
+        // Removing them in here made a crash between the wipe and the snapshot
+        // leave a catalog naming tables that were gone. `ColumnFamily::create_at`
+        // is the one fallible thing here; its error is carried out rather than
+        // swallowed, and the catalog already says the family exists and is
+        // empty, so a reopen agrees with it.
+        let first_gen = old.wal_gen() + 1;
         let rebuilt: Mutex<Option<Result<Arc<ColumnFamily>>>> = Mutex::new(None);
         let publish = |p: &Publish| {
-            after_edit();
+            observe(ClearPoint::Publishing);
             self.inner.unregister_cf(name, p);
-            self.inner.remove_family_files(&old, name);
-            let made = ColumnFamily::create(
+            // The old WAL handle closes; its segments stay until the catalog
+            // change is durable (they hold nothing: the family was flushed).
+            old.close_resources();
+            let made = ColumnFamily::create_at(
                 self.inner.ctx.clone(),
                 name.to_string(),
                 self.inner.cf_dir(name),
                 cfg,
                 cmp,
                 unified_id,
+                first_gen,
             );
             if let Ok(cf) = &made {
                 self.inner.register_cf(cf, p);
@@ -4243,6 +4285,8 @@ impl DB {
             old.abort_retire();
             return Err(e);
         }
+        self.inner.remove_incarnation_files(&old, first_gen);
+        observe(ClearPoint::Wiped);
         let cf = rebuilt
             .lock()
             .take()
@@ -6881,4 +6925,15 @@ mod tests {
         assert_eq!(db.inner.manifest_persist_count() - before, 0);
         db.close().unwrap();
     }
+}
+
+/// A boundary of [`DB::clear_column_family_observed`], reported as it is
+/// reached. A test lever, hence `doc(hidden)`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearPoint {
+    /// The catalog change is made, nothing of the old family removed yet.
+    Publishing,
+    /// The old family's directory is gone.
+    Wiped,
 }

@@ -258,6 +258,19 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   Test: `engine_regressions::clear_killed_after_its_edit_does_not_replay_the_old_wal`,
   which kills a child process at that boundary
   (`DB::clear_column_family_observed`, doc-hidden).
+- **A clear killed after its directory wipe, in a database without the
+  manifest edit log, no longer leaves a database that refuses to open.**
+  Without `CAP_MANIFEST_EDITS` a catalog transaction publishes before it
+  writes the snapshot, and the clear's publish step removed the family's
+  directory: a crash in between left a catalog naming tables that were gone,
+  and the open failed with `NotFound`. The new incarnation now takes the
+  directory beside the old one (its WAL a generation above the old one's), and
+  the old tables and WAL segments are removed only after the transaction
+  returned — after the snapshot or the edit is durable. The other
+  transactions that remove files (drop, detach, compaction inputs, FIFO
+  eviction, excise) already removed them after the transaction returned.
+  Test: `engine_regressions::clear_killed_after_its_wipe_reopens_empty`, with
+  and without the edit log.
 
 ## 0.23.7 — 2026-12-27
 

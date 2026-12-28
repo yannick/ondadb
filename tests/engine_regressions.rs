@@ -204,17 +204,25 @@ fn crash_helper() {
             }
             db.sync_wal().unwrap();
         }
-        // Killed at the clear's riskiest boundary: its catalog edit is
-        // durable, nothing of the old family has been unlinked. The old
-        // family has tables and an unflushed WAL tail; a second family has
-        // both too and must come back whole.
-        "clear_after_edit" | "clear_after_edit_unified" => {
+        // Killed inside a clear, at `clear:<point>:<layout>:<catalog>`: the
+        // boundary (`publishing`: catalog change made, nothing removed;
+        // `wiped`: the old directory gone), the layout (`percf`, `unified`)
+        // and the catalog (`edits`, or `snapshot` without the edit log). The
+        // old family has tables and an unflushed WAL tail; a second family
+        // has both too and must come back whole.
+        m if m.starts_with("clear:") => {
+            let mut parts = m.split(':').skip(1);
+            let point = match parts.next() {
+                Some("publishing") => ondadb::ClearPoint::Publishing,
+                _ => ondadb::ClearPoint::Wiped,
+            };
             let mut o = Options::new(dir.to_str().unwrap());
-            o.unified_memtable = mode.ends_with("_unified");
+            o.unified_memtable = parts.next() == Some("unified");
             let db = DB::open(o).unwrap();
-            // With the edit log the publish step, where the hook runs, follows
-            // the durable edit; without it the snapshot is written after.
-            db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS).unwrap();
+            if parts.next() == Some("edits") {
+                db.enable_format_capabilities(ondadb::format::CAP_MANIFEST_EDITS)
+                    .unwrap();
+            }
             let cf = db.create_column_family("default", ColumnFamilyConfig::default()).unwrap();
             let other = db.create_column_family("other", ColumnFamilyConfig::default()).unwrap();
             for i in 0..200u64 {
@@ -228,7 +236,11 @@ fn crash_helper() {
             }
             db.sync_wal().unwrap();
             // The process dies inside the clear: no wipe, no close, no drop.
-            let _ = db.clear_column_family_observed("default", &|| std::process::exit(0));
+            let _ = db.clear_column_family_observed("default", &|at| {
+                if at == point {
+                    std::process::exit(0);
+                }
+            });
             unreachable!("the clear returned past its crash point");
         }
         // Die with flushes mid-flight and a WAL backlog.
@@ -454,10 +466,11 @@ fn clear_killed_after_its_edit(mode: &str) {
     run_crash(dir.path(), mode);
     let opts = || {
         let mut o = Options::new(dir.path().to_str().unwrap());
-        o.unified_memtable = mode.ends_with("_unified");
+        o.unified_memtable = mode.contains(":unified:");
         o
     };
-    let db = DB::open(opts()).unwrap();
+    let db = DB::open(opts())
+        .unwrap_or_else(|e| panic!("{mode}: the crash image does not open: {e:?}"));
     let cf = db.get_column_family("default").expect("the cleared family exists");
     let other = db.get_column_family("other").unwrap();
     for i in 0..300u64 {
@@ -479,12 +492,28 @@ fn clear_killed_after_its_edit(mode: &str) {
 
 #[test]
 fn clear_killed_after_its_edit_does_not_replay_the_old_wal() {
-    clear_killed_after_its_edit("clear_after_edit");
+    clear_killed_after_its_edit("clear:publishing:percf:edits");
 }
 
 #[test]
 fn clear_killed_after_its_edit_unified() {
-    clear_killed_after_its_edit("clear_after_edit_unified");
+    clear_killed_after_its_edit("clear:publishing:unified:edits");
+}
+
+/// The same kill after the directory wipe, with and without the edit log.
+/// Without the log the catalog is the snapshot the transaction writes, and a
+/// publish step that wiped the directory before that write left a catalog
+/// naming tables that were gone.
+#[test]
+fn clear_killed_after_its_wipe_reopens_empty() {
+    for mode in [
+        "clear:wiped:percf:snapshot",
+        "clear:wiped:unified:snapshot",
+        "clear:wiped:percf:edits",
+        "clear:wiped:unified:edits",
+    ] {
+        clear_killed_after_its_edit(mode);
+    }
 }
 
 // --------------------------------------------------------- CF lifecycle races
