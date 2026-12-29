@@ -1072,6 +1072,12 @@ pub struct ColumnFamily {
     /// exclude each other through [`range_locks`](Self::range_locks) instead,
     /// so two jobs on disjoint key ranges run concurrently.
     pub(crate) compact_mu: Mutex<()>,
+    /// Held shared by an ingestion across its catalog transaction and
+    /// exclusively by a clear from before it picks its witness through its
+    /// edit: no ingested table enters a family whose clear names `t<id>`
+    /// (spec `epoch1.md` § A clear's detached parts). Not the range lock,
+    /// which would queue every ingestion behind compactions.
+    pub(crate) ingest_gate: parking_lot::RwLock<()>,
     /// Key ranges currently being rewritten in this CF. The single exclusion
     /// mechanism shared by compaction (non-blocking) and the parts/tiers
     /// operations (blocking) — see [`crate::range_lock`].
@@ -1335,6 +1341,7 @@ impl ColumnFamily {
             pending_flushes: AtomicUsize::new(0),
             compacting: AtomicBool::new(false),
             compact_mu: Mutex::new(()),
+            ingest_gate: parking_lot::RwLock::new(()),
             range_locks: crate::range_lock::RangeLocks::new(cmp.clone()),
             compact_cursor: Mutex::new(std::collections::HashMap::new()),
             compaction_debt: AtomicU64::new(0),
@@ -1546,6 +1553,7 @@ impl ColumnFamily {
             pending_flushes: AtomicUsize::new(0),
             compacting: AtomicBool::new(false),
             compact_mu: Mutex::new(()),
+            ingest_gate: parking_lot::RwLock::new(()),
             range_locks: crate::range_lock::RangeLocks::new(cmp.clone()),
             compact_cursor: Mutex::new(std::collections::HashMap::new()),
             compaction_debt: AtomicU64::new(0),

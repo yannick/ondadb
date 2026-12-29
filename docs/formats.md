@@ -1602,6 +1602,43 @@ attach); an empty one counts as absent; any other existing one is refused with
 `Exists`. No open, sweep, checkpoint or backup walks into `detached/`. Attach
 takes exactly the entries named `<id>.klog` (decimal, no leading zero).
 
+**A clear's journal** (`clear_journal.rs`; spec `epoch1.md` § A clear's
+detached parts). A clear takes the family's detached parts with it, but only
+once its catalog change is durable. So, with the family flushed and quiesced
+(no commit, no flush, and `compact_mu` and the whole range lock held, so no
+compaction or part operation), it picks a witness its own edit changes, and
+renames `detached` to `detached.clearing-<witness>`:
+- `u<id>` in the unified layout, `<id>` the family's unified id in decimal,
+  which the edit replaces (a cleared family never keeps it);
+- `t<id>` in the per-family layout when the family holds tables, `<id>` the
+  highest table id, which the edit's `RemoveTables` removes;
+- `none` in the per-family layout when it holds no table: the catalog is then
+  the same before and after the edit.
+
+It fsyncs the family directory (a failure of that fsync fail-stops the
+database and leaves the journal for the next open), makes its edit durable, and only then removes
+the journal and fsyncs again. A read-write open, before it serves anything,
+removes the journal when the catalog no longer holds the witness (or it is
+`none`) and renames it back to `detached` otherwise. Two journals in one
+family, a journal beside a live `detached` that it would restore, or a
+witness of none of the three forms is `Corruption`. A read-only open never
+touches it. wavesdb writes and resolves the same names by the same rule. A detach, attach or attach-by-ref that waited for the clear's range lock
+finds the family retiring and is refused (`NotFound`); compaction, FIFO
+eviction, excise and part moves take range locks the clear holds. An ingestion
+holds the family's `ingest_gate` shared across its catalog transaction and
+the clear holds it exclusively, so none installs a table from the witness to
+the edit, and one that waited finds the family retiring (`NotFound`); the
+gate, not the range lock, so ingestions never queue behind compactions. The
+witness is also read under `manifest_mu`, where every table in the levels is
+durable (without the edit log a table is published ahead of its snapshot,
+but inside that lock). A failed edit renames the journal back only when the
+edit is known not to be durable (the database is not poisoned); otherwise the
+next open resolves it. A poisoned database refuses a further clear before it
+resolves anything, and refuses the witness itself (a transaction that failed
+after publishing left tables the disk may not hold); a detach, attach or
+ingestion that waited on a failed clear is refused by the poison too. A clear first resolves a journal an earlier clear
+failed to remove.
+
 ### Frozen part
 
 A database directory laid out as a checkpoint, written in this order: an empty

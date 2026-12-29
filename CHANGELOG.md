@@ -11,6 +11,27 @@ entries below cite).
 
 ### Fixed
 
+- **A clear interrupted by a crash left the family's detached parts behind.**
+  A clear removed `detached/` only after its catalog change was durable,
+  and nothing at the next open removed a leftover, so a crash in between left
+  the parts attachable to the cleared family and in the way of its next
+  detach of the same partition (a complete `detached/<p>` is never
+  overwritten). It also removed a `detached/` the new incarnation could have
+  started meanwhile. A clear now moves `detached` aside to
+  `detached.clearing-<witness>` before its edit and removes it after, where
+  the witness is something its edit changes: `u<old unified id>` in the
+  unified layout, `t<highest table id>` in the per-family layout, or `none`
+  for a per-family family holding no table. A read-write open removes the
+  journal when the catalog no longer holds the witness (the clear committed)
+  and renames it back otherwise (it did not), so a crash anywhere
+  leaves either the cleared family with its parts gone or the untouched
+  family with its parts intact (`tests/clear_detached_crash.rs`, a
+  child-process kill at every boundary, both layouts, with and without the
+  edit log). No detach, attach or ingestion runs on the family from
+  the witness to the edit, a failed edit whose durability is unknown
+  leaves its journal for the open, and a clear first resolves a journal an
+  earlier clear failed to remove.
+
 - **A directory wavesdb wrote could be read with deleted keys back.** wavesdb
   in compat mode before 0.24 kept a compaction's range fragment whole in one
   output while later tables of the level lay inside its span; a point read

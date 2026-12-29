@@ -2718,8 +2718,9 @@ impl DbInner {
     /// it shares with the new one: its tables, through `retire_table_files`
     /// (invariant 6: tier-aware, and deferred while a checkpoint or backup
     /// has deletions paused), and its WAL segments, every generation below
-    /// `first_gen`, where the new incarnation's start, and its `detached/`
-    /// parts, as a drop removes them. Called only after the
+    /// `first_gen`, where the new incarnation's start. Its `detached/` parts
+    /// were journaled aside before the edit and go with the journal
+    /// (`ClearJournal::finish`). Called only after the
     /// clear's catalog change is durable; a crash before or during it leaves
     /// tables the catalog no longer names, which the open sweeps, and
     /// segments the clear's flush emptied.
@@ -2745,11 +2746,6 @@ impl DbInner {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        // A clear, like a drop, takes the family's detached parts with it
-        // (yolodb-format `spec/semantics.md` § Clearing a family). They are
-        // second links of tables the catalog no longer names, so a checkpoint
-        // that pinned those tables keeps its own; directly, as the drop does.
-        let _ = std::fs::remove_dir_all(std::path::Path::new(old.dir()).join("detached"));
     }
 
     fn remove_family_files(&self, cf: &ColumnFamily, name: &str) {
@@ -3725,6 +3721,7 @@ fn finish_open(
     // The sweep must run after recovery and before workers, so no move races
     // the manifest-as-source-of-truth cleanup.
     sweep_move_orphans(inner, manifest);
+    resolve_clear_journals(inner)?;
     // Before any read or write is served and before a worker could compact.
     repair_overlapping_levels(inner)?;
     spawn_workers(inner, receivers.flush, receivers.compact);
@@ -3765,6 +3762,22 @@ fn refuse_overlapping_levels(inner: &Arc<DbInner>) -> Result<()> {
             };
             return Err(OndaError::Corruption(format!("{message}; {remedy}")));
         }
+    }
+    Ok(())
+}
+
+/// Finish or undo each clear a crash interrupted (`clear_journal::resolve`):
+/// a family's `detached.clearing-<witness>` goes when the catalog no longer
+/// holds the witness (the clear's edit removed it) and becomes `detached`
+/// again otherwise. Before anything is served, so no detach meets a journal.
+fn resolve_clear_journals(inner: &Arc<DbInner>) -> Result<()> {
+    let cfs: Vec<Arc<ColumnFamily>> = inner.cfs.read().values().cloned().collect();
+    for cf in &cfs {
+        let tables: std::collections::HashSet<u64> =
+            cf.snapshot_ssts().iter().map(|meta| meta.id).collect();
+        crate::clear_journal::resolve(std::path::Path::new(cf.dir()), cf.id(), |id| {
+            tables.contains(&id)
+        })?;
     }
     Ok(())
 }
@@ -4481,6 +4494,16 @@ impl DB {
             .ok_or(OndaError::NotFound)?;
         let cfg = old.effective_config();
         let cmp = comparator_for(&self.inner.opts, name, &cfg.comparator_name)?;
+        // A journal a previous clear left (its removal failed) is resolved
+        // first, as an open would: beside this clear's own it would be two
+        // journals in one family, which a reopen refuses.
+        // Never after a failed edit of unknown durability: its journal is the
+        // next open's to resolve, from the catalog the disk then holds.
+        self.inner.poison.check()?;
+        let family_dir = std::path::Path::new(old.dir());
+        let tables: std::collections::HashSet<u64> =
+            old.snapshot_ssts().iter().map(|meta| meta.id).collect();
+        crate::clear_journal::resolve(family_dir, old.id(), |id| tables.contains(&id))?;
         // Empty the family's own WAL before the edit. Its segments live in the
         // directory the publish step wipes, *after* the edit is durable; a
         // crash in between used to leave them for the reopen to replay into
@@ -4539,6 +4562,77 @@ impl DB {
         // is the one fallible thing here; its error is carried out rather than
         // swallowed, and the catalog already says the family exists and is
         // empty, so a reopen agrees with it.
+        // The detached parts go with the clear, but only once its catalog
+        // change is durable, so they are moved aside first, under a name
+        // carrying a witness the edit changes (`clear_journal`): a reopen
+        // after a crash anywhere from here on decides from the catalog alone
+        // whether the clear committed. The witness must still be what the
+        // edit removes when the edit is built, so from here to the edit no
+        // compaction rewrites the family's tables and no part operation runs
+        // on it (detach, attach: they take range locks); the family already
+        // takes no commit and has no flush in flight.
+        // Both locks are taken together or not at all, so the clear waits for
+        // a compaction or part operation already running (it holds one of
+        // them, and may hold the other) rather than holding one while the
+        // other's holder needs it; it waits as `begin_retire` waits.
+        let (_no_compaction, _no_parts) = loop {
+            if let Some(mu) = old.compact_mu.try_lock() {
+                if let Some(range) = old.range_locks.try_acquire(crate::range_lock::KeyRange::all()) {
+                    break (mu, range);
+                }
+            }
+            #[cfg(debug_assertions)]
+            crate::db::cf_park::note_retire_waiting(&old);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        // And no ingestion: one holds the gate shared across its catalog
+        // transaction (and takes no lock the clear holds), so this waits for
+        // one in flight, and a later one finds the family retired.
+        let _no_ingest = old.ingest_gate.write();
+        // Read under `manifest_mu`: without the edit log a transaction
+        // publishes its tables before the snapshot that makes them durable,
+        // inside that lock, so a table read here outside it could be one a
+        // crash takes back (and `t<it>` would then read as committed).
+        let witness = {
+            let _catalog = self.inner.manifest_mu.lock();
+            // A transaction that failed after publishing (without the edit
+            // log, a snapshot write) left tables in the levels the disk may
+            // not hold, and poisoned the database: no witness from those.
+            if let Err(e) = self.inner.poison.check() {
+                drop(_catalog);
+                old.abort_retire();
+                return Err(e);
+            }
+            crate::clear_journal::Witness::of(
+                self.inner.unified.is_some(),
+                old.id(),
+                old.snapshot_ssts().iter().map(|meta| meta.id).max(),
+            )
+        };
+        observe(ClearPoint::Journaling);
+        let journal = match crate::clear_journal::ClearJournal::begin(
+            std::path::Path::new(old.dir()),
+            witness,
+        ) {
+            Ok(journal) => journal,
+            Err(crate::clear_journal::BeginError::NotMoved(e)) => {
+                old.abort_retire();
+                return Err(e);
+            }
+            Err(crate::clear_journal::BeginError::Moved(e)) => {
+                // The journal exists and may or may not be durable: the
+                // database must not run on beside it (a detach could
+                // recreate `detached`, a compaction remove `t<id>`).
+                // Fail-stop, and leave it for the next open to resolve.
+                self.inner.fail_stop(format!(
+                    "clear of {name:?}: the family directory could not be synced after its \
+                     detached parts were moved aside: {e}"
+                ));
+                old.abort_retire();
+                return Err(e);
+            }
+        };
+        observe(ClearPoint::Journaled);
         let first_gen = old.wal_gen() + 1;
         let rebuilt: Mutex<Option<Result<Arc<ColumnFamily>>>> = Mutex::new(None);
         let publish = |p: &Publish| {
@@ -4562,11 +4656,21 @@ impl DB {
             *rebuilt.lock() = Some(made);
         };
         if let Err(e) = self.inner.catalog_txn_built(built, publish, |_| {}) {
+            // Undone only when the edit is known not to be durable. A failed
+            // append or fsync fail-stops the database, and the edit may have
+            // reached the disk all the same: the journal then stays for the
+            // next open to resolve from the catalog.
+            if self.inner.poison.check().is_ok() {
+                journal.undo();
+            } else {
+                journal.leave();
+            }
             old.abort_retire();
             return Err(e);
         }
         observe(ClearPoint::Durable);
         self.inner.remove_incarnation_files(&old, first_gen);
+        journal.finish();
         observe(ClearPoint::Wiped);
         let cf = rebuilt
             .lock()
@@ -7242,6 +7346,11 @@ mod tests {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearPoint {
+    /// The checks passed and the new id is chosen; the family's `detached`
+    /// is about to be moved aside (`clear_journal`). Nothing has changed.
+    Journaling,
+    /// `detached` is the journal, durably; the catalog change is not made.
+    Journaled,
     /// The publish step begins: with the edit log the catalog change is
     /// durable; without it the snapshot is written after this step.
     Publishing,
