@@ -566,3 +566,36 @@ fn a_detach_waiting_on_a_failed_clear_is_refused() {
     let names = detached_names(dir);
     assert!(names.len() == 1 && names[0].starts_with("detached.clearing-"), "{names:?}");
 }
+
+/// The directory fsync after the rename fails: the journal exists with its
+/// durability unknown. The clear fail-stops the database and leaves the
+/// journal, rather than running on beside it (where a detach could recreate
+/// `detached`, or a compaction remove the witness), and the next open
+/// resolves it: here the catalog still holds the witness, so the parts come
+/// back.
+#[test]
+fn a_failed_fsync_after_the_rename_fail_stops_and_leaves_the_journal() {
+    use ondadb::util::fault;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (db, cf) = detached_family(dir, true);
+    let err = db
+        .clear_column_family_observed("default", &|at| {
+            if at == ClearPoint::Journaling {
+                // The next fsync on this thread is the family directory's.
+                fault::fail_nth(fault::Call::Sync, 1);
+            }
+        })
+        .map(|_| ())
+        .unwrap_err();
+    fault::clear();
+    assert!(db.poisoned().is_some(), "the clear ran on beside its journal: {err}");
+    let names = detached_names(dir);
+    assert!(names.len() == 1 && names[0].starts_with("detached.clearing-t"), "{names:?}");
+    assert!(db.detach_part(&cf, "p").is_err());
+    drop(db);
+    let db = DB::open(options(dir, false)).unwrap();
+    let cf = db.get_column_family("default").unwrap();
+    assert_eq!(get(&db, &cf, "k1").as_deref(), Some(&b"old"[..]));
+    assert_eq!(detached_names(dir), vec!["detached".to_string()]);
+}

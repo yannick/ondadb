@@ -1615,7 +1615,8 @@ renames `detached` to `detached.clearing-<witness>`:
 - `none` in the per-family layout when it holds no table: the catalog is then
   the same before and after the edit.
 
-It fsyncs the family directory, makes its edit durable, and only then removes
+It fsyncs the family directory (a failure of that fsync fail-stops the
+database and leaves the journal for the next open), makes its edit durable, and only then removes
 the journal and fsyncs again. A read-write open, before it serves anything,
 removes the journal when the catalog no longer holds the witness (or it is
 `none`) and renames it back to `detached` otherwise. Two journals in one

@@ -92,6 +92,13 @@ pub(crate) fn name(witness: Witness) -> String {
     format!("{PREFIX}{}", witness.token())
 }
 
+/// Why [`ClearJournal::begin`] failed: before `detached` was moved, or after.
+#[derive(Debug)]
+pub(crate) enum BeginError {
+    NotMoved(OndaError),
+    Moved(OndaError),
+}
+
 /// A clear's `detached` directory, moved aside until its catalog change is
 /// durable. `path` is `None` when the family had no detached parts.
 pub(crate) struct ClearJournal {
@@ -102,23 +109,32 @@ pub(crate) struct ClearJournal {
 impl ClearJournal {
     /// Step 2: move `<family_dir>/detached` to the journal for `witness`,
     /// durably. Nothing is moved when there is no `detached`.
-    pub(crate) fn begin(family_dir: &Path, witness: Witness) -> Result<ClearJournal> {
+    ///
+    /// An error before the rename leaves everything as it was
+    /// (`BeginError::NotMoved`). One after it (the directory fsync) leaves
+    /// the journal in place with its durability unknown
+    /// (`BeginError::Moved`): renaming it back could be just as undurable, so
+    /// the caller fail-stops and the next open resolves it from the catalog.
+    pub(crate) fn begin(family_dir: &Path, witness: Witness) -> std::result::Result<ClearJournal, BeginError> {
         let detached = family_dir.join("detached");
         let path = match std::fs::symlink_metadata(&detached) {
             Ok(meta) if meta.is_dir() => {
                 let journal = family_dir.join(name(witness));
-                std::fs::rename(&detached, &journal)?;
-                crate::util::sync_dir(family_dir)?;
+                std::fs::rename(&detached, &journal).map_err(|e| BeginError::NotMoved(e.into()))?;
+                crate::util::fault::check(crate::util::fault::Call::Sync)
+                    .map_err(OndaError::from)
+                    .and_then(|()| crate::util::sync_dir(family_dir))
+                    .map_err(BeginError::Moved)?;
                 Some(journal)
             }
             Ok(_) => {
-                return Err(OndaError::Corruption(format!(
+                return Err(BeginError::NotMoved(OndaError::Corruption(format!(
                     "{} exists and is not a directory",
                     detached.display()
-                )))
+                ))))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(BeginError::NotMoved(e.into())),
         };
         Ok(ClearJournal {
             family_dir: family_dir.to_path_buf(),

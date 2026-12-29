@@ -4615,7 +4615,19 @@ impl DB {
             witness,
         ) {
             Ok(journal) => journal,
-            Err(e) => {
+            Err(crate::clear_journal::BeginError::NotMoved(e)) => {
+                old.abort_retire();
+                return Err(e);
+            }
+            Err(crate::clear_journal::BeginError::Moved(e)) => {
+                // The journal exists and may or may not be durable: the
+                // database must not run on beside it (a detach could
+                // recreate `detached`, a compaction remove `t<id>`).
+                // Fail-stop, and leave it for the next open to resolve.
+                self.inner.fail_stop(format!(
+                    "clear of {name:?}: the family directory could not be synced after its \
+                     detached parts were moved aside: {e}"
+                ));
                 old.abort_retire();
                 return Err(e);
             }
