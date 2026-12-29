@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 — 2026-12-29
 
 The 0.24 line: yoloDB 0.24 rows P, Q and V2, group commit, the clear fixes
 (a crash inside a clear keeps neither its old data nor its detached parts),
