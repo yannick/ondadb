@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+The 0.24 line: yoloDB 0.24 rows P, Q and V2, group commit, the clear fixes
+(a crash inside a clear keeps neither its old data nor its detached parts),
+range fragments kept inside their outputs and partitions, the open-time
+repair of a level that is not span-disjoint, prepared ids kept spent across
+a reopen, and two data-loss fixes for parts moved away and back. What an
+application must check before it upgrades — every part digest
+changes, two new one-way capability bits, new public struct fields, attach
+and checkpoint behaviour — is in `UPGRADE.md` § Upgrading to 0.24.
+
+### Parts and checkpoints (yoloDB 0.24 rows P and Q)
+
 yoloDB 0.24 rows P (parts) and Q (object-store checkpoints), ondaDB side
 (yolodb-format `spec/epoch1.md` § Parts, tiers and partitions (0.24) and
 § Object-store checkpoints (0.24), `spec/semantics.md` § Partitions and parts
@@ -9,50 +20,7 @@ and § Copies; rationale and decisions D-P1–D-P4, D-Q1 in
 `spec/proposals/0.24-parts-checkpoints-values.md`, whose § numbers the
 entries below cite).
 
-### Fixed
-
-- **A clear interrupted by a crash left the family's detached parts behind.**
-  A clear removed `detached/` only after its catalog change was durable,
-  and nothing at the next open removed a leftover, so a crash in between left
-  the parts attachable to the cleared family and in the way of its next
-  detach of the same partition (a complete `detached/<p>` is never
-  overwritten). It also removed a `detached/` the new incarnation could have
-  started meanwhile. A clear now moves `detached` aside to
-  `detached.clearing-<witness>` before its edit and removes it after, where
-  the witness is something its edit changes: `u<old unified id>` in the
-  unified layout, `t<highest table id>` in the per-family layout, or `none`
-  for a per-family family holding no table. A read-write open removes the
-  journal when the catalog no longer holds the witness (the clear committed)
-  and renames it back otherwise (it did not), so a crash anywhere
-  leaves either the cleared family with its parts gone or the untouched
-  family with its parts intact (`tests/clear_detached_crash.rs`, a
-  child-process kill at every boundary, both layouts, with and without the
-  edit log). No detach, attach or ingestion runs on the family from
-  the witness to the edit, a failed edit whose durability is unknown
-  leaves its journal for the open, and a clear first resolves a journal an
-  earlier clear failed to remove.
-
-- **A directory wavesdb wrote could be read with deleted keys back.** wavesdb
-  in compat mode before 0.24 kept a compaction's range fragment whole in one
-  output while later tables of the level lay inside its span; a point read
-  looks for a covering fragment only in the table to the key's left, so the
-  keys under the rest of the fragment came back. Every open now checks that
-  each level >= 1 is span-disjoint, from the catalog alone: a read-only open
-  refuses a directory that is not as `Corruption`, and a read-write open
-  repairs it first, compacting each overlapping run into its own level at
-  retention floor 0, which drops nothing (`tests/span_overlap_repair.rs`,
-  over a directory wavesdb `adce57c` wrote). A directory of wavesdb's own
-  bodies opens read-only only, so one with such a level is refused until
-  wavesdb itself repairs it. A run holding a foreign mount, which is never
-  rewritten, keeps the mount and moves its other tables to L0. A table with
-  no points now ends its span at its last fragment end, exclusive, even where
-  its `max_key` equals that end, so such a table beside one starting there is
-  not taken for an overlap. ondaDB before 0.20.1 could leave such a level too
-  (two overlapping tables from its stale-compaction race), in 0.9 directories
-  as well: the format upgrade reads its source and verifies its rebuild
-  without the refusal, and the read-write open after the swap repairs it
-  (`upgrade::tests::a_09_directory_with_an_overlapping_level_upgrades_and_is_repaired`);
-  a read-only open of a 0.9 directory refuses it and names the upgrade.
+#### Fixed
 
 - **Data loss: a part moved away and back while a deletion was still queued
   lost its files.** A table keeps its id across a part move and every tier
@@ -76,45 +44,6 @@ entries below cite).
   runs; claims stay bounded) and `tests/parts.rs`
   `move_back_while_the_paced_delete_worker_is_behind` (a gated deletion
   worker).
-
-- **A prepared transaction id stays spent across a reopen while a decision
-  naming it is on disk.** A decision's generation can outlive its prepare's
-  (a later undecided prepare keeps it), and after a reopen nothing
-  remembered the id: `Txn::prepare` accepted it again, and the next recovery
-  paired the new, undecided prepare with the old decision. Below the replay
-  floor that installed nothing, so an acknowledged prepare vanished and a
-  later `commit_prepared` was answered as a retry of the old one. Recovery
-  now marks such ids, and the ids of every pair it finds, retiring until
-  the generations naming them are unlinked; the prepare is refused with
-  `Exists` (`tests/prepared_orphan_reuse.rs`, a child-process crash test;
-  `prepared::tests::an_orphan_decision_holds_its_id_until_its_generation_goes`).
-  Recovery also no longer pairs a prepare with a decision in an older
-  generation than its own, which is never its decision: a directory an older
-  binary left with a reused id recovers the new prepare undecided, with its
-  own writeset (`tests/fixtures/prepared-reused-id/`, written by `6f300a6`).
-  A pair's earlier decisions and any decision older than its id's prepare
-  keep the id spent until their generations go.
-
-- **A retried `commit_prepared` of an aborted transaction, or `abort_prepared`
-  of a committed one, now fails with `Conflict`** instead of answering `Ok`.
-  The retiring set remembers each id's outcome, in the process that decided
-  and after a reopen; the same verb again is still `Ok`
-  (`a_retry_is_answered_by_the_outcome_across_a_reopen`).
-
-- **The WAL-generation sweep is linear in its tombstones.** It runs under
-  `wal_gens` from `commit_prepared` and `abort_prepared`, which hold
-  `commit_mu`; finding the retirable generation and the ids a retirement
-  frees rescanned every tombstone per tombstone, so 100,000 resolved pairs
-  took 21 s to sweep in a debug build and stalled every writer
-  (`prepared::tests::the_sweep_is_linear_in_its_tombstones`).
-
-- **A point read could return a version a range delete had removed.** A
-  compaction's first output owned its fragments from the job span's lower
-  edge, so it kept pieces below its first point key; a point read looks for a
-  covering fragment only in the table to the key's left, which below a
-  level's first table is none, and it returned the older version underneath
-  while a scan hid the key. Those pieces now go to a fragments-only table of
-  their own (`compaction::tests::a_non_bottom_output_keeps_no_fragment_below_its_first_key`).
 
 - **`export_part` failed on a part of wavesdb's own bodies with separated
   values.** A read-only open of a wavesdb directory exported such a part by
@@ -208,7 +137,7 @@ entries below cite).
   partition** — both ends in it and no boundary between them (spec § P.7).
   It stamped by `min_key` alone, mis-stamping a table a boundary falls inside.
 
-### Changed
+#### Changed
 
 - **The part digest changed (decision D-P1).** `export_part` now computes the
   yoloDB part digest (spec § P.4), the same in ondaDB and wavesdb for the
@@ -248,12 +177,13 @@ entries below cite).
 - D-P4 is ondaDB's existing behaviour: a family whose derived partition scheme
   is not registered opens, and compaction and part operations refuse.
 
-yoloDB 0.24 row V2 (dictionaries and compression groups in per-table value
-files), ondaDB side (yolodb-format `spec/epoch1.md` § vlog layout, § Value-file
-dictionaries, § Value-file groups; rationale in
-`spec/proposals/0.24-parts-checkpoints-values.md` § V2):
+### Value-file dictionaries and groups (yoloDB 0.24 row V2)
 
-### Added
+The ondaDB side of row V2 (yolodb-format `spec/epoch1.md` § vlog layout, § Value-file
+dictionaries, § Value-file groups; rationale in
+`spec/proposals/0.24-parts-checkpoints-values.md` § V2).
+
+#### Added
 
 - **Dictionaries and compression groups in per-table value files** (yoloDB
   0.24, divergence row V2; `docs/formats.md` § Value-file dictionaries,
@@ -294,7 +224,7 @@ dictionaries, § Value-file groups; rationale in
     (`tests/epoch1_vlog_corpus.rs`); every row of the spec's error table has a
     test (`tests/vlog_extras.rs`).
 
-### Changed
+#### Changed
 
 - `KNOWN_CAPS` is `0x78FF` (was `0x18FF`); `format::KNOWN_CAPS_0_23` keeps the
   old mask. `sst_footer::TABLE_CAPS` is `0x600F`.
@@ -317,9 +247,11 @@ dictionaries, § Value-file groups; rationale in
   slice of a cached value (or tripping an assertion on a cached group). A
   cached value of the wrong length is `Corruption`, not a `debug_assert`.
 
-Group commit for contended writers (#62), engine-internal (no format change):
+### Group commit (#62)
 
-### Changed
+Engine-internal; no format change.
+
+#### Changed
 
 - **Contended commits are grouped: one `commit_mu` critical section and one
   WAL write for many commits (#62).** Every commit has applied under
@@ -378,11 +310,14 @@ Group commit for contended writers (#62), engine-internal (no format change):
     `txn::tests::a_group_refuses_conflicts_with_its_own_earlier_members_alone`
     and `group_commit::tests`. `tests/surrealkv_suite.rs`'s
     `zero_length_wal_replays_as_empty` now pins the single stream.
+  - A release build no longer warns about an unused import in `wal.rs` (#79).
+
+### Clearing a family
 
 A per-family clear flushes the family before its catalog edit (yolodb-format
-`spec/semantics.md` § Clearing a family), engine-internal (no format change):
+`spec/semantics.md` § Clearing a family). Engine-internal; no format change.
 
-### Fixed
+#### Fixed
 
 - **A clear killed between its catalog edit and its directory wipe no longer
   brings the cleared data back.** In the per-family layout the family's own
@@ -419,6 +354,129 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   and without the edit log.
   As before, a clear removes the family's `detached/` parts, as a drop does
   (test: `parts::clear_removes_the_detached_part_directory`).
+- **A clear interrupted by a crash no longer leaves the family's detached
+  parts behind** (#94; yolodb-format `spec/epoch1.md` § A clear's detached
+  parts, #50 and #52). A clear removed `detached/` only after its catalog
+  change was durable, and nothing at the next open removed a leftover, so a
+  crash in between left the parts attachable to the cleared family and in
+  the way of its next detach of the same partition (a complete
+  `detached/<p>` is never overwritten). It also removed a `detached/` the new incarnation
+  could have started meanwhile. A clear now renames `detached` to
+  `detached.clearing-<witness>` before its edit and removes the journal
+  after it. The witness is something the edit changes, in canonical decimal:
+  `u<old unified id>` in the unified layout, `t<highest table id>` in the
+  per-family layout, `none` for a per-family family holding no table. A
+  read-write open removes the journal when the catalog no longer holds the
+  witness and renames it back otherwise; two journals, an uncommitted
+  journal beside a live `detached`, or a malformed witness is `Corruption`;
+  a read-only open touches nothing. From the witness to the edit no
+  compaction, detach, attach, attach-by-ref or ingestion runs on the family:
+  one that waited finds it retiring and is refused with `NotFound`.
+  A failed edit whose durability is unknown leaves its journal for the
+  open, and a clear first resolves a journal an earlier clear failed to
+  remove.
+  wavesdb writes and resolves the same names (wavesdb #117), so either
+  engine settles a journal the other left. Test:
+  `tests/clear_detached_crash.rs` (a child-process kill at every boundary,
+  both layouts, with and without the edit log). A drop has the same window;
+  it leaves only an unowned directory, and is a known gap.
+
+#### Added
+
+- **`ClearPoint::Durable`** (doc-hidden test lever of
+  `DB::clear_column_family_observed`) is now reported once a clear's catalog
+  change is durable, in either catalog form, and before anything of the old
+  incarnation is removed: the boundary yolodb-format's harness crashes a
+  writer at. `Publishing` is that boundary only with the edit log. Covered by
+  `engine_regressions::clear_killed_after_its_wipe_reopens_empty`.
+
+### Range deletes and compaction
+
+Engine-internal; no format change. yolodb-format `spec/epoch1.md` states the
+rule (#47): a level ≥ 1 is span-disjoint, range fragments included.
+
+#### Fixed
+
+- **A directory wavesdb wrote could be read with deleted keys back.** wavesdb
+  in compat mode before 0.24 kept a compaction's range fragment whole in one
+  output while later tables of the level lay inside its span; a point read
+  looks for a covering fragment only in the table to the key's left, so the
+  keys under the rest of the fragment came back. Every open now checks that
+  each level >= 1 is span-disjoint, from the catalog alone: a read-only open
+  refuses a directory that is not as `Corruption`, and a read-write open
+  repairs it first, compacting each overlapping run into its own level at
+  retention floor 0, which drops nothing (`tests/span_overlap_repair.rs`,
+  over a directory wavesdb `adce57c` wrote). A directory of wavesdb's own
+  bodies opens read-only only, so one with such a level is refused until
+  wavesdb itself repairs it. A run holding a foreign mount, which is never
+  rewritten, keeps the mount and moves its other tables to L0. A table with
+  no points now ends its span at its last fragment end, exclusive, even where
+  its `max_key` equals that end, so such a table beside one starting there is
+  not taken for an overlap. ondaDB before 0.20.1 could leave such a level too
+  (two overlapping tables from its stale-compaction race), in 0.9 directories
+  as well: the format upgrade reads its source and verifies its rebuild
+  without the refusal, and the read-write open after the swap repairs it
+  (`upgrade::tests::a_09_directory_with_an_overlapping_level_upgrades_and_is_repaired`);
+  a read-only open of a 0.9 directory refuses it and names the upgrade.
+
+- **A point read could return a version a range delete had removed.** A
+  compaction's first output owned its fragments from the job span's lower
+  edge, so it kept pieces below its first point key; a point read looks for a
+  covering fragment only in the table to the key's left, which below a
+  level's first table is none, and it returned the older version underneath
+  while a scan hid the key. Those pieces now go to a fragments-only table of
+  their own (`compaction::tests::a_non_bottom_output_keeps_no_fragment_below_its_first_key`).
+
+#### Added
+
+- **Every compaction checks its install** (#91, #92): a job whose outputs
+  would meet a table of their level ≥ 1 that it did not take, fragments
+  included, fails with `Corruption` before anything is installed, and its
+  outputs are removed. This runs in release builds too, not only as a
+  `debug_assert`.
+
+### Prepared transactions
+
+Engine-internal; no format change. Recovery of a directory an older binary
+left with a reused prepare id is pinned by `tests/fixtures/prepared-reused-id/`.
+
+#### Fixed
+
+- **A prepared transaction id stays spent across a reopen while a decision
+  naming it is on disk.** A decision's generation can outlive its prepare's
+  (a later undecided prepare keeps it), and after a reopen nothing
+  remembered the id: `Txn::prepare` accepted it again, and the next recovery
+  paired the new, undecided prepare with the old decision. Below the replay
+  floor that installed nothing, so an acknowledged prepare vanished and a
+  later `commit_prepared` was answered as a retry of the old one. Recovery
+  now marks such ids, and the ids of every pair it finds, retiring until
+  the generations naming them are unlinked; the prepare is refused with
+  `Exists` (`tests/prepared_orphan_reuse.rs`, a child-process crash test;
+  `prepared::tests::an_orphan_decision_holds_its_id_until_its_generation_goes`).
+  Recovery also no longer pairs a prepare with a decision in an older
+  generation than its own, which is never its decision: a directory an older
+  binary left with a reused id recovers the new prepare undecided, with its
+  own writeset (`tests/fixtures/prepared-reused-id/`, written by `6f300a6`).
+  A pair's earlier decisions and any decision older than its id's prepare
+  keep the id spent until their generations go.
+
+- **A retried `commit_prepared` of an aborted transaction, or `abort_prepared`
+  of a committed one, now fails with `Conflict`** instead of answering `Ok`.
+  The retiring set remembers each id's outcome, in the process that decided
+  and after a reopen; the same verb again is still `Ok`
+  (`a_retry_is_answered_by_the_outcome_across_a_reopen`).
+
+- **The WAL-generation sweep is linear in its tombstones.** It runs under
+  `wal_gens` from `commit_prepared` and `abort_prepared`, which hold
+  `commit_mu`; finding the retirable generation and the ids a retirement
+  frees rescanned every tombstone per tombstone, so 100,000 resolved pairs
+  took 21 s to sweep in a debug build and stalled every writer
+  (`prepared::tests::the_sweep_is_linear_in_its_tombstones`).
+
+### Reading wavesdb directories
+
+#### Fixed
+
 - **A read-only open of a native wavesdb directory no longer refuses a
   decision whose prepare frame is gone.** wavesdb retires a prepare's WAL
   generation before its decision's, so a later undecided prepare, or a crash
@@ -431,15 +489,6 @@ A per-family clear flushes the family before its catalog edit (yolodb-format
   `wavesdb_epoch1_fixtures::an_orphan_decision_is_a_no_op` (the
   `unified-prepared` fixture with a later generation of an orphan commit and
   abort, read-only open and scan) and `waves08::wal::tests::an_orphan_decision_is_a_no_op`.
-
-### Added
-
-- **`ClearPoint::Durable`** (doc-hidden test lever of
-  `DB::clear_column_family_observed`) is now reported once a clear's catalog
-  change is durable, in either catalog form, and before anything of the old
-  incarnation is removed: the boundary yolodb-format's harness crashes a
-  writer at. `Publishing` is that boundary only with the edit log. Covered by
-  `engine_regressions::clear_killed_after_its_wipe_reopens_empty`.
 
 ## 0.23.7 — 2026-12-27
 
