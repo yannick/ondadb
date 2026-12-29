@@ -822,13 +822,22 @@ impl UnifiedStore {
     ///
     /// Returns the decision's generation, for the pin bookkeeping, also on
     /// failure (`0` when the store has no WAL).
-    pub(crate) fn commit_decision(
-        self: &Arc<Self>,
+    ///
+    /// The slot is the caller's, taken **before** the registry lock and held
+    /// until the pair's tombstone is recorded (`DB::commit_prepared`,
+    /// `DB::abort_prepared`): taking one waits out the immutable-count stall,
+    /// which only a flush ends, and a flush's sweep takes the registry lock —
+    /// waiting with it held deadlocked the two. And while the slot is held
+    /// the decision's generation cannot be sealed, so no flush can unlink it
+    /// before the tombstone that orders it after its prepare exists. The
+    /// caller rotates after releasing it ([`rotate_if_full`](Self::rotate_if_full)).
+    pub(crate) fn decide_in(
+        &self,
+        _slot: &WriterSlot<'_>,
         id: &[u8; 16],
         commit: Option<(u64, u64)>,
         items: &[(u64, wal::RecordRef<'_>)],
     ) -> (Result<()>, u64) {
-        self.enter_writer();
         let (wal, gen, mem) = {
             let s = self.state.read();
             (s.wal.clone(), s.wal_gen, s.mem.clone())
@@ -851,11 +860,16 @@ impl UnifiedStore {
                 }
             }
         }
-        self.exit_writer();
-        if res.is_ok() && mem.approx_size() >= self.write_buffer_size as i64 {
+        (res, gen)
+    }
+
+    /// Rotate if the active memtable is full: what a writer does after
+    /// releasing its slot.
+    pub(crate) fn rotate_if_full(self: &Arc<Self>) {
+        let full = self.state.read().mem.approx_size() >= self.write_buffer_size as i64;
+        if full {
             let _ = self.rotate(false);
         }
-        (res, gen)
     }
 
     /// Resolve `user_key` for column family `id`.

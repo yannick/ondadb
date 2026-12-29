@@ -191,3 +191,147 @@ fn a_decisions_unlink_follows_a_fsync_covering_its_prepares() {
     assert!(!Path::new(&path).join("unified-wal-1.log").exists());
     db.close().unwrap();
 }
+
+/// A database with `X` prepared in generation 0 and flushed past it, so
+/// generation 0 is withheld by `X` alone.
+fn with_a_withheld_prepare(o: Options) -> (DB, std::sync::Arc<ondadb::ColumnFamily>) {
+    let db = DB::open(o).unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_TXN_DECISIONS)
+        .unwrap();
+    let a = db
+        .create_column_family("a", ColumnFamilyConfig::default())
+        .unwrap();
+    let mut t = db.begin();
+    t.put(&a, b"x", b"committed", Duration::ZERO).unwrap();
+    t.prepare(&[1u8; 16]).unwrap();
+    db.put(&a, b"k0", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&a).unwrap();
+    (db, a)
+}
+
+/// `X` must come back committed from `image`, not undecided.
+fn committed_in(image: &Path) {
+    let img = DB::open(opts(image.to_str().unwrap())).unwrap();
+    let ia = img.get_column_family("a").unwrap();
+    let undecided: Vec<[u8; 16]> = img.list_prepared().iter().map(|p| p.id).collect();
+    assert!(
+        !undecided.contains(&[1u8; 16]),
+        "X, committed and flushed, came back undecided"
+    );
+    assert_eq!(img.get(&ia, b"x").unwrap(), b"committed");
+    img.close().unwrap();
+}
+
+/// `commit_prepared` waited out the immutable-count stall holding the
+/// registry lock, and the flush that would end the stall needed that lock
+/// for its sweep before it could leave the queue: both waited for good, and
+/// every commit behind `commit_mu`. The slot is now taken before the lock.
+#[test]
+fn a_commit_prepared_and_a_flush_do_not_deadlock_on_the_stall() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let path = path.to_str().unwrap().to_string();
+    let (db, a) = with_a_withheld_prepare(Options {
+        unified_memtable_stall_threshold: 1,
+        ..opts(&path)
+    });
+    db.put(&a, b"k1", b"v", Duration::ZERO).unwrap();
+    // One flush in flight: its memtable is queued, so writers stall.
+    let (entered, release) =
+        ondadb::db::cf_park::arm(&a, ondadb::db::cf_park::Point::FlushBeforeWrite);
+    let flusher = {
+        let (db, a) = (db.clone(), a.clone());
+        std::thread::spawn(move || db.flush_memtable(&a).unwrap())
+    };
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the flush parked before writing");
+    let (done_tx, done) = std::sync::mpsc::channel();
+    {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(db.commit_prepared(&[1u8; 16]));
+        });
+    }
+    // Let the commit reach the stall, then the flush its sweep.
+    std::thread::sleep(Duration::from_millis(300));
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(30))
+        .expect("commit_prepared and the flush deadlocked")
+        .unwrap();
+    flusher.join().unwrap();
+    ondadb::db::cf_park::disarm(&a);
+    assert_eq!(db.get(&a, b"x").unwrap(), b"committed");
+    db.close().unwrap();
+}
+
+/// A failed unlink confirmed nothing before: the error was discarded, the
+/// prepare's generation counted gone, and its decision's went next — the
+/// prepare frame on disk without its decision.
+#[test]
+fn a_failed_unlink_confirms_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let path = path.to_str().unwrap().to_string();
+    let (db, a) = with_a_withheld_prepare(opts(&path));
+    db.commit_prepared(&[1u8; 16]).unwrap();
+    db.put(&a, b"k1", b"v", Duration::ZERO).unwrap();
+    ondadb::db::sweep_unlink_fault::arm(
+        &format!("{path}/unified-wal-0.log"),
+        std::io::ErrorKind::PermissionDenied,
+    );
+    // Frees generation 0, whose unlink fails; generation 1, X's decision,
+    // must stay.
+    db.flush_memtable(&a).unwrap();
+    assert!(
+        Path::new(&path).join("unified-wal-1.log").exists(),
+        "the decision's generation was unlinked although its prepare's unlink failed"
+    );
+    // And the id stays spent.
+    let mut t = db.begin();
+    t.put(&a, b"y", b"v", Duration::ZERO).unwrap();
+    assert!(t.prepare(&[1u8; 16]).is_err(), "X's id was freed with its frames on disk");
+    let image = dir.path().join("image");
+    crash_image(Path::new(&path), &image);
+    db.close().unwrap();
+    committed_in(&image);
+}
+
+/// The decision's writer slot was released before the pair's tombstone was
+/// recorded: in between, a flush could seal and flush the decision's
+/// generation and, nothing ordering it after the prepare's yet, unlink it.
+/// The tombstone is now recorded under the slot, so the generation cannot be
+/// sealed until it exists.
+#[test]
+fn a_decisions_generation_waits_for_its_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let path = path.to_str().unwrap().to_string();
+    let (db, a) = with_a_withheld_prepare(opts(&path));
+    db.put(&a, b"k1", b"v", Duration::ZERO).unwrap();
+    let (entered, release) = ondadb::db::decision_pause::arm([1u8; 16]);
+    let committer = {
+        let db = db.clone();
+        std::thread::spawn(move || db.commit_prepared(&[1u8; 16]).unwrap())
+    };
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the commit parked after its decision");
+    // A flush of the decision's generation, racing the tombstone.
+    let flusher = {
+        let (db, a) = (db.clone(), a.clone());
+        std::thread::spawn(move || db.flush_memtable(&a).unwrap())
+    };
+    let decision = Path::new(&path).join("unified-wal-1.log");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while decision.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let image = dir.path().join("image");
+    crash_image(Path::new(&path), &image);
+    release.send(()).unwrap();
+    committer.join().unwrap();
+    flusher.join().unwrap();
+    db.close().unwrap();
+    committed_in(&image);
+}

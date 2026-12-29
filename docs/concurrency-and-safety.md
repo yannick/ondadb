@@ -174,7 +174,7 @@ the two unexamined candidates.
 |---|---|---|
 | `DbInner::commit_queue` (Mutex, plus one Mutex+Condvar per waiting commit) | the group-commit queue (issue #62, `group_commit.rs`): pending jobs (leadership and the count of committers inside are atomics beside it) | one push, one take of a batch, or one leadership hand-off. A **leaf**: nothing is acquired under it, it is never taken with `commit_mu` held, and the leader takes `commit_mu` only after releasing it. A follower waits on its own slot holding no engine lock (only what its transaction already held — its snapshot pin, its 3.3 point locks — exactly as it held them while waiting for `commit_mu` before) |
 | `DbInner::commit_mu` | **every** commit, at every isolation level (3.2 phase rule 5); before that, only Snapshot/Serializable validation + apply and any commit containing a range delete (1.2) | reservation check → conflict check → apply → publish → span-marker insert; for a group-commit leader, all of that for every commit of its group, checks first, then one WAL write for the group (§ Group commit). In `commit_prepared` it additionally spans the **decision fsync**. A checkpoint's cut (`DbInner::cut_for_snapshot`) holds it across the seal of every memtable — one WAL segment close per memtable that holds writes, never the flushes — see § Checkpoint cut |
-| `DbInner::prepared` (Mutex) | the prepared-transaction reservation registry (3.2) | one hash probe on the commit path; the whole of `Txn::prepare`'s validate-and-register; the whole of `commit_prepared`/`abort_prepared` including their decision fsync. Taken **inside** `commit_mu`, never outside it on a write path, and never while `wal_gens` is held (`wal_gens` may be taken inside it) |
+| `DbInner::prepared` (Mutex) | the prepared-transaction reservation registry (3.2) | one hash probe on the commit path; the whole of `Txn::prepare`'s validate-and-register; the whole of `commit_prepared`/`abort_prepared` including their decision fsync. Taken **inside** `commit_mu`, never outside it on a write path, and never while `wal_gens` is held (`wal_gens` may be taken inside it). `commit_prepared` and `abort_prepared` take a unified writer slot first and hold it across: no path waits for a writer slot while holding it |
 | `DbInner::txn_locks` (Mutex + per-entry Condvars) | point locks held by pessimistic transactions (3.3) | one acquire, one release, or one mass wake. A **leaf** on the acquisition path: `acquire` parks holding nothing else, and a parked waiter holds the table mutex only between wake-ups. The one nesting is `commit_mu` → `txn_locks` (`Txn::prepare`'s lock-to-reservation conversion, and `commit`'s early returns, which call `release` under the guard); **never** the reverse |
 | `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: nothing is taken inside it. Taken alone, or inside `prepared` (a resolve recording its tombstone, a sweep confirming unlinks); the unlinking and the directory fsync happen with neither held |
 | `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for a range commit's (blocking) capacity reservation; a grouped point commit's reservation is the non-blocking `try_reserve`, taken by the leader under `commit_mu` |
@@ -231,7 +231,16 @@ naming it are on disk:
 
 - `commit_prepared` and `abort_prepared` record the pair's tombstone
   (`WalGenState::resolved`) before releasing `prepared`, so from the moment the
-  entry leaves the registry a tombstone names the id;
+  entry leaves the registry a tombstone names the id. Both take a **writer
+  slot before `prepared`** and hold it until the tombstone is recorded
+  (`UnifiedStore::decide_in`): taking a slot waits out the immutable-count
+  stall, which only a finishing flush ends, and a flush's sweep takes
+  `prepared` before its memtable leaves the queue — waiting for the slot
+  under `prepared` deadlocked the two, and every commit behind `commit_mu`.
+  Holding the slot to the tombstone keeps the decision's generation from
+  being sealed until something orders it after its prepare's; released
+  first, a flush could unlink the decision's generation while the prepare's
+  stayed, and the next open found the transaction undecided;
 - recovery marks an id retiring and records its pair under both;
 - `sweep_wal_gens` confirms its unlinks and releases the ids that frees under
   both, skipping an id still registered. Released between the two, an id
@@ -306,7 +315,7 @@ empty span (`start >= end` under the comparator) reserves nothing, as it
 deletes nothing.
 
 `commit_prepared` installs record `i` at `first + i` through
-`UnifiedStore::commit_decision` — a range delete by `Memtable::add_range`, a
+`UnifiedStore::decide_in` — a range delete by `Memtable::add_range`, a
 point by `put_batch` — and inserts no span-index markers: it calls
 `SpanIndex::note_overflow(first + n - 1)`, which makes every Snapshot or
 Serializable writer that read below the block conflict, for points and ranges
@@ -416,9 +425,10 @@ next round. So no sweep, on this thread or another, hands out a decision's
 generation while its prepare's is only about to be unlinked, and no decision's
 unlink is issued before the prepare's is durable: a power cut keeps any subset
 of the unlinks since the last fsync, and without the fsync between them it
-could keep the decision's and lose the prepare's. A failed fsync confirms
-nothing; the generations stay in flight and what waits on them stays on disk
-until the next open. Rule (b) counts an in-flight decision generation as
+could keep the decision's and lose the prepare's. A failed unlink (anything
+but a missing file, `wal::try_remove_wal_files`) or a failed fsync confirms
+nothing of its round; the generations stay in flight and what waits on them
+stays on disk until the next open. Rule (b) counts an in-flight decision generation as
 flushed. `tests/wal_sweep_race.rs` records the order of unlinks and fsyncs
 (`db::sweep_trace`).
 
@@ -461,7 +471,7 @@ wavesdb logs). Three rules keep it sound:
   minimum over every *other* unflushed memtable, never the flushed one's newest
   generation + 1; the publish closure stores it, before a snapshot written in
   the same critical section reads it.
-- **One writer slot per commit decision.** `UnifiedStore::commit_decision`
+- **One writer slot per commit decision.** `UnifiedStore::decide_in`
   appends the decision, fsyncs it and inserts the records under one
   `active_writers` slot. Split across a rotation, the records would sit in the
   next memtable while the floor passed the decision's generation.

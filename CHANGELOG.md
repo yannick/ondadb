@@ -17,6 +17,22 @@
   (`a_decisions_unlink_follows_a_fsync_covering_its_prepares`) and guards the
   two-phase handout against concurrent sweeps.
 
+- **A failed WAL unlink no longer counts as done.** The sweep discarded
+  every unlink error, so an `EIO` or `EPERM` on a prepare's generation let its
+  decision's generation go next and the id be freed, with the prepare frame
+  still on disk: the next open found the transaction undecided. Any error but
+  a missing file now leaves the whole round unconfirmed until the next open
+  (`wal::try_remove_wal_files`; `a_failed_unlink_confirms_nothing`).
+
+- **A flush could unlink a decision's WAL generation before its prepare's.**
+  `commit_prepared` released the decision's writer slot before recording the
+  pair that orders the two generations, and `abort_prepared` wrote its
+  decision under no slot at all, so a flush in between could seal, flush and
+  unlink the decision's generation while the prepare's stayed: undecided
+  after a reopen. Both now hold a writer slot from before the decision to
+  the record, taken before the registry lock
+  (`a_decisions_generation_waits_for_its_tombstone`).
+
 - **A live prepare's id could be freed for reuse** while its frames were on
   disk. With an id an older binary had reused, a sweep retiring the old
   decision released the id after `commit_prepared` of the live prepare had

@@ -358,7 +358,10 @@ decided under the same `commit_mu`, so the rule-5 probe answers "is this key
 inside a reserved span" and "does this span touch a reservation" for every
 commit path. Three rules bind a change here: a prepare holds a **writer slot**
 from its append to the pin of its generation (`UnifiedStore::writer_slot` —
-rotation takes no `commit_mu`); a drop or clear decides "no prepare names this
+rotation takes no `commit_mu`), and a decision holds one, taken **before** the
+registry lock, from before its append to its tombstone
+(`UnifiedStore::decide_in`; a slot waits out the stall a flush's sweep must
+end, and a flush's sweep takes the registry lock); a drop or clear decides "no prepare names this
 family" and marks it retiring under `commit_mu`
 (`DbInner::retire_unless_prepared`), where `Txn::prepare` refuses a retiring
 family, in the lock order `cf_lifecycle_mu` → `commit_mu` → `manifest_mu`;
@@ -375,7 +378,7 @@ generation of any *other* unflushed memtable (computed under `manifest_mu`,
 because flushes finish out of order), and below it replay reads control
 records only. Two rules follow for the write path: a flush's edit is the only
 place the floor moves, and a commit decision and its memtable insert share
-one writer slot (`UnifiedStore::commit_decision`) — split across a rotation,
+one writer slot (`UnifiedStore::decide_in`) — split across a rotation,
 the floor would pass the decision while its records sat in an unflushed
 memtable. An open appends at `max(newest segment + 1, wal_floor)`, never
 below the floor: a checkpoint or backup carries the floor but no segment.
