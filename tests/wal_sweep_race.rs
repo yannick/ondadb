@@ -1,24 +1,34 @@
-//! Two WAL-generation sweeps must not reorder a prepare's generation and its
-//! decision's on disk.
+//! The WAL-generation sweep must never let a decision's generation reach the
+//! disk as unlinked before its prepare's (issue #95).
 //!
-//! A sweep used to mark the generations it handed out as gone before its
-//! caller had unlinked them, outside the lock. A second sweep — the flush
-//! worker's beside `commit_prepared`'s or `abort_prepared`'s — then found the
-//! decision's generation retirable and unlinked it while the prepare's was
-//! still on disk; a crash in between left a prepare frame with no decision,
-//! which replay registers again as undecided: a transaction that had committed
-//! and flushed, open to a second commit. Now a generation counts as gone only
-//! once its unlink is durable and confirmed (`WalGenState::confirm_unlinked`).
+//! A crash — or a power cut, which keeps any subset of the unlinks since the
+//! last directory fsync — that leaves the prepare frame without its decision
+//! makes replay register the transaction again as undecided: one that had
+//! committed and flushed, open to a second commit.
 //!
-//! The interleaving is forced with `ondadb::db::sweep_pause` (debug builds),
-//! and the crash is an image of the directory taken while the first sweep is
-//! parked between handing out the prepare's generation and unlinking it.
+//! - `a_decisions_unlink_follows_a_fsync_covering_its_prepares` is the power
+//!   cut. A sweep used to unlink a pair's two generations one after the other
+//!   with no fsync, so the decision's removal could be durable while the
+//!   prepare's was not. It records the order of unlinks and directory fsyncs
+//!   (`ondadb::db::sweep_trace`) and requires every decision's unlink to come
+//!   after a fsync covering its prepare's.
+//! - `a_concurrent_sweep_never_unlinks_a_decision_before_its_prepare` is the
+//!   crash. A sweep used to mark the generations it handed out as gone before
+//!   it had unlinked them, so a second sweep could unlink the decision's while
+//!   the prepare's was still there. That interleaving is not reachable today
+//!   — flush sweeps never overlap (`await_flush_turn`), and a decision's own
+//!   sweep frees nothing new — so this guards the two-phase sweep
+//!   (`WalGenState::confirm_unlinked`) against a change that makes it
+//!   reachable. It parks a sweep with `ondadb::db::sweep_pause` between
+//!   handing out the prepare's generation and unlinking it, and takes an
+//!   image of the directory there.
 
 #![cfg(debug_assertions)]
 
 use std::path::Path;
 use std::time::Duration;
 
+use ondadb::db::sweep_trace::{self, Event};
 use ondadb::{ColumnFamilyConfig, Options, DB};
 
 fn opts(path: &str) -> Options {
@@ -123,5 +133,61 @@ fn a_concurrent_sweep_never_unlinks_a_decision_before_its_prepare() {
     );
     assert_eq!(img.get(&ia, b"x").unwrap(), b"committed");
     img.close().unwrap();
+    db.close().unwrap();
+}
+
+/// Whether `events` unlink `decision` only after a fsync that follows the
+/// unlink of `prepare`.
+fn ordered(events: &[Event], prepare: u64, decision: u64) -> bool {
+    let at = |e: Event| events.iter().position(|x| *x == e);
+    let (Some(p), Some(d)) = (at(Event::Unlink(prepare)), at(Event::Unlink(decision))) else {
+        return false;
+    };
+    events[p..d].contains(&Event::SyncDir)
+}
+
+#[test]
+fn a_decisions_unlink_follows_a_fsync_covering_its_prepares() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let path = path.to_str().unwrap().to_string();
+    let db = DB::open(opts(&path)).unwrap();
+    db.enable_format_capabilities(ondadb::format::CAP_TXN_DECISIONS)
+        .unwrap();
+    let a = db
+        .create_column_family("a", ColumnFamilyConfig::default())
+        .unwrap();
+    sweep_trace::arm(&path);
+
+    // X prepared in generation 0, which its flush withholds.
+    let mut t = db.begin();
+    t.put(&a, b"x", b"committed", Duration::ZERO).unwrap();
+    t.prepare(&[1u8; 16]).unwrap();
+    db.put(&a, b"k0", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&a).unwrap();
+    // X committed in generation 1. Its flush frees generation 0 and, once 0
+    // is gone, generation 1: one sweep retires both.
+    db.commit_prepared(&[1u8; 16]).unwrap();
+    db.put(&a, b"k1", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&a).unwrap();
+    // Y the same way, aborted: generation 2 its prepare, 3 its decision.
+    let mut t = db.begin();
+    t.put(&a, b"y", b"v", Duration::ZERO).unwrap();
+    t.prepare(&[2u8; 16]).unwrap();
+    db.put(&a, b"k2", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&a).unwrap();
+    db.abort_prepared(&[2u8; 16]).unwrap();
+    db.put(&a, b"k3", b"v", Duration::ZERO).unwrap();
+    db.flush_memtable(&a).unwrap();
+
+    let events = sweep_trace::take(&path);
+    for (prepare, decision) in [(0, 1), (2, 3)] {
+        assert!(
+            ordered(&events, prepare, decision),
+            "generation {decision} (a decision) was unlinked without a directory fsync \
+             after generation {prepare} (its prepare): {events:?}"
+        );
+    }
+    assert!(!Path::new(&path).join("unified-wal-1.log").exists());
     db.close().unwrap();
 }

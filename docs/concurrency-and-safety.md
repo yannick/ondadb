@@ -174,9 +174,9 @@ the two unexamined candidates.
 |---|---|---|
 | `DbInner::commit_queue` (Mutex, plus one Mutex+Condvar per waiting commit) | the group-commit queue (issue #62, `group_commit.rs`): pending jobs (leadership and the count of committers inside are atomics beside it) | one push, one take of a batch, or one leadership hand-off. A **leaf**: nothing is acquired under it, it is never taken with `commit_mu` held, and the leader takes `commit_mu` only after releasing it. A follower waits on its own slot holding no engine lock (only what its transaction already held — its snapshot pin, its 3.3 point locks — exactly as it held them while waiting for `commit_mu` before) |
 | `DbInner::commit_mu` | **every** commit, at every isolation level (3.2 phase rule 5); before that, only Snapshot/Serializable validation + apply and any commit containing a range delete (1.2) | reservation check → conflict check → apply → publish → span-marker insert; for a group-commit leader, all of that for every commit of its group, checks first, then one WAL write for the group (§ Group commit). In `commit_prepared` it additionally spans the **decision fsync**. A checkpoint's cut (`DbInner::cut_for_snapshot`) holds it across the seal of every memtable — one WAL segment close per memtable that holds writes, never the flushes — see § Checkpoint cut |
-| `DbInner::prepared` (Mutex) | the prepared-transaction reservation registry (3.2) | one hash probe on the commit path; the whole of `Txn::prepare`'s validate-and-register; the whole of `commit_prepared`/`abort_prepared` including their decision fsync. Taken **inside** `commit_mu`, never outside it on a write path, and never while `wal_gens` is held |
+| `DbInner::prepared` (Mutex) | the prepared-transaction reservation registry (3.2) | one hash probe on the commit path; the whole of `Txn::prepare`'s validate-and-register; the whole of `commit_prepared`/`abort_prepared` including their decision fsync. Taken **inside** `commit_mu`, never outside it on a write path, and never while `wal_gens` is held (`wal_gens` may be taken inside it) |
 | `DbInner::txn_locks` (Mutex + per-entry Condvars) | point locks held by pessimistic transactions (3.3) | one acquire, one release, or one mass wake. A **leaf** on the acquisition path: `acquire` parks holding nothing else, and a parked waiter holds the table mutex only between wake-ups. The one nesting is `commit_mu` → `txn_locks` (`Txn::prepare`'s lock-to-reservation conversion, and `commit`'s early returns, which call `release` under the guard); **never** the reverse |
-| `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: flush workers take it holding nothing, and the unlinking itself happens after it is dropped |
+| `DbInner::wal_gens` (Mutex) | unified WAL generation pins and the retirement sweep (3.2) | one pin, one release, or one sweep. A **leaf**: nothing is taken inside it. Taken alone, or inside `prepared` (a resolve recording its tombstone, a sweep confirming unlinks); the unlinking and the directory fsync happen with neither held |
 | `DbInner::span_index` (Mutex+Condvar) | committed-span markers (1.2) | one check, one insert, or one prune; **never held across IO**. Also taken alone, ahead of `commit_mu`, for a range commit's (blocking) capacity reservation; a grouped point commit's reservation is the non-blocking `try_reserve`, taken by the leader under `commit_mu` |
 | `ManagedState::discard_mu` (Mutex, `managed.rs`) | the discard floor's check-then-persist | the whole of `DB::set_discard_seq`: the monotonicity checks, the WAL sync that makes the last commit durable (`sync_admitted`), the live-reader check that turns readers away, the `catalog_txn_built` that makes the floor durable, and the store that exposes it. Taken holding nothing; **before** each family's and the unified store's `rot` → `state` (read) → the WAL stripe mutexes (the sync, one log at a time, all released before the next step), **before** `snapshots` (one critical section) and **before** `manifest_mu`, never after any of them. No commit, read or compaction path takes it — they read the floor as an atomic |
 | `DbInner::cf_lifecycle_mu` (2.2) | the catalog-shape changes that validate before they publish: CF create / create-many / drop / clear, partition-rule add/remove, `alter_column_family` | validation → `catalog_txn` → publish. Taken **before** `manifest_mu`, never after. Also held by a checkpoint or backup from before its cut until the memtables it sealed are flushed (`DB::plan_snapshot`), so no family is created, dropped or cleared in between; it is then taken **before** `commit_mu`, and no commit path takes it |
@@ -223,9 +223,22 @@ commit runs hooks after dropping `commit_mu`, and so does `commit_prepared`.
 
 ### Prepared transactions: the registry and the pins (3.2)
 
-Two pieces of state, two locks, and they **never nest**. No path holds one while
-acquiring the other; `sweep_wal_gens` takes `wal_gens`, drops it, and only then
-takes `prepared` to release retired ids.
+Two pieces of state, two locks, nested only one way: **`prepared` → `wal_gens`**,
+never the reverse. Three paths nest them, all for one reason — an id's
+retiring mark (in `prepared`) and the tombstones that keep it spent (in
+`wal_gens`) must change together, or an id is free for an instant while frames
+naming it are on disk:
+
+- `commit_prepared` and `abort_prepared` record the pair's tombstone
+  (`WalGenState::resolved`) before releasing `prepared`, so from the moment the
+  entry leaves the registry a tombstone names the id;
+- recovery marks an id retiring and records its pair under both;
+- `sweep_wal_gens` confirms its unlinks and releases the ids that frees under
+  both, skipping an id still registered. Released between the two, an id
+  whose older tombstone (an old binary's reused id) retired could be resolved
+  in between, its new retiring mark then dropped by the sweep's `forget`: a
+  retry answered `NotFound` and a new prepare reused the id with the old
+  frames on disk, which the next open refused as `Corruption`.
 
 **`DbInner::prepared` — the reservation registry.** `Txn::prepare` validates at
 the transaction's own isolation level, checks the registry for overlap (keys
@@ -393,8 +406,29 @@ only went once `D` had flushed, i.e. once the applied records were durable in
 L0. The `prepare_gen != G` exclusion keeps the predicate from being circular
 when a pair shares one generation; those two retire atomically with the file.
 
-The sweep runs after every flush, every resolve and every abort, and returns its
-unlink list **in order**, which the caller then performs outside the lock.
+The sweep runs after every flush, every resolve and every abort, in rounds of
+two phases (issue #95). `WalGenState::sweep` hands out the generations that
+may go now and marks them *in flight*; the caller unlinks them outside the
+lock, **fsyncs the directory**, and only then reports them with
+`confirm_unlinked`, which is when their tombstones count them gone. What that
+frees — a decision's generation waiting on its prepare's — comes out of the
+next round. So no sweep, on this thread or another, hands out a decision's
+generation while its prepare's is only about to be unlinked, and no decision's
+unlink is issued before the prepare's is durable: a power cut keeps any subset
+of the unlinks since the last fsync, and without the fsync between them it
+could keep the decision's and lose the prepare's. A failed fsync confirms
+nothing; the generations stay in flight and what waits on them stays on disk
+until the next open. Rule (b) counts an in-flight decision generation as
+flushed. `tests/wal_sweep_race.rs` records the order of unlinks and fsyncs
+(`db::sweep_trace`).
+
+The sweep runs under `commit_mu` on the resolve paths, so it never scans every
+tombstone per generation: conditions (a)-(c) are per-generation counters kept
+current by the events that move them (a pin, a resolve, a flush, a
+confirmation), tombstones are indexed by both generations, and only the
+generations an event touched are re-checked. A sweep is linear in the
+generations and tombstones it retires
+(`prepared::tests::the_sweep_is_linear_in_generations_and_tombstones`).
 
 A resolved pair's id stays *retiring* — unusable for a new prepare — until both
 its generations are unlinked. Reusing it earlier would put two prepare frames

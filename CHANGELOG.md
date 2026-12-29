@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A power cut could bring a decided prepared transaction back undecided**
+  (issue #95). The sweep unlinked a prepare's WAL generation and then its
+  decision's with no directory fsync between them, so the second removal
+  could reach the disk without the first: a prepare frame without its
+  decision, which the next open registered as undecided. The sweep now runs
+  in rounds — hand out, unlink, fsync the directory, confirm — and a
+  generation counts as gone only once confirmed, so a decision's generation is
+  unlinked only after its prepare's unlink is durable, by this thread or any
+  other sweep. A failed fsync confirms nothing (the files stay until the next
+  open). `tests/wal_sweep_race.rs` records the order of unlinks and fsyncs
+  (`a_decisions_unlink_follows_a_fsync_covering_its_prepares`) and guards the
+  two-phase handout against concurrent sweeps.
+
+- **A live prepare's id could be freed for reuse** while its frames were on
+  disk. With an id an older binary had reused, a sweep retiring the old
+  decision released the id after `commit_prepared` of the live prepare had
+  marked it retiring, so a retry was answered `NotFound` and a new prepare
+  under the id was accepted, which the next open refused as `Corruption`. A
+  resolve now records its tombstone before releasing the registry, and the
+  sweep releases ids under the registry lock, skipping registered ones
+  (`docs/concurrency-and-safety.md` § Prepared transactions: the registry and
+  the pins).
+
+- **The WAL-generation sweep is linear in the generations and tombstones it
+  retires**, which 0.24.0 claimed but did not deliver: it still rebuilt its
+  conditions from every tombstone per retired generation, so a chain of
+  50,000 generations — each the decision of one pair and the prepare of the
+  next — did not finish in five minutes, under `commit_mu`. Each retirement
+  condition is now a per-generation counter, tombstones are indexed by both
+  generations, and only the generations an event touched are re-checked.
+  `prepared::tests::the_sweep_is_linear_in_generations_and_tombstones`
+  replaces 0.24.0's `the_sweep_is_linear_in_its_tombstones`.
+
 ## 0.24.0 — 2026-12-29
 
 The 0.24 line: yoloDB 0.24 rows P, Q and V2, group commit, the clear fixes
