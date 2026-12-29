@@ -1201,6 +1201,25 @@ pub fn remove_wal_files(base: impl AsRef<Path>) {
     }
 }
 
+/// Remove every stripe file of the segment based at `base`, attempting each,
+/// and return the first failure other than a missing file — a segment has
+/// fewer stripes than the maximum, or was unlinked already. For a caller
+/// whose ordering depends on the files being gone (the WAL-generation sweep);
+/// [`remove_wal_files`] is for the ones a leftover file cannot hurt.
+pub(crate) fn try_remove_wal_files(base: impl AsRef<Path>) -> std::io::Result<()> {
+    let mut first = None;
+    for k in 0..WAL_STRIPES {
+        match std::fs::remove_file(stripe_path(base.as_ref(), k)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 /// fsync every stripe file of the **closed** segment based at `base`: one
 /// that a rotation sealed, or that an open found and replayed. Nothing
 /// appends to such a segment again, so this is by path and needs no handle.

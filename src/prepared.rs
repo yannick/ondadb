@@ -552,6 +552,11 @@ struct Tombstone {
     decision_gen: u64,
     prepare_deleted: bool,
     decision_deleted: bool,
+    /// Whether this tombstone is counted in `block_b[prepare_gen]`: its
+    /// decision's generation has not flushed yet. It is cleared once, when
+    /// that generation flushes (a flushed generation stays flushed or in
+    /// flight until it is gone).
+    holds_prepare: bool,
 }
 
 /// WAL generation pins and the retirement sweep.
@@ -569,6 +574,16 @@ struct Tombstone {
 /// unlinking `P` leaves a decision for an unknown id, which recovery treats as
 /// a no-op — safe, because `P` only went once `D` was flushed, i.e. once the
 /// applied records were durable in L0.
+///
+/// **Cost.** The sweep runs under `wal_gens` from `commit_prepared` and
+/// `abort_prepared`, which hold `commit_mu`, so no step may scan every
+/// tombstone per generation. Each of the three retirement conditions is a
+/// per-generation counter (`live`, `block_b`, `block_c`) kept current by the
+/// events that move it, and each tombstone is indexed by both of its
+/// generations; a generation whose counters may have reached zero is queued
+/// in `dirty`. Every generation is checked once per event that touched it and
+/// every tombstone is touched a bounded number of times, so a whole sweep is
+/// linear in the generations and tombstones it retires.
 #[derive(Debug, Default)]
 pub(crate) struct WalGenState {
     /// Generations whose flush has persisted the catalog but whose files are
@@ -577,7 +592,42 @@ pub(crate) struct WalGenState {
     /// Unresolved prepares per generation. A multiset: several prepares may
     /// share a generation, and each holds it independently.
     live: BTreeMap<u64, usize>,
-    tombs: Vec<Tombstone>,
+    /// Tombstones by a key that is never reused.
+    tombs: HashMap<u64, Tombstone>,
+    next_tomb: u64,
+    /// Tombstone keys by prepare generation and by decision generation. A key
+    /// whose tombstone completed may linger in the other generation's list;
+    /// both lists go when their generation is confirmed gone.
+    by_prepare: HashMap<u64, Vec<u64>>,
+    by_decision: HashMap<u64, Vec<u64>>,
+    /// Condition (b) per prepare generation: tombstones whose decision's
+    /// generation has not flushed.
+    block_b: HashMap<u64, usize>,
+    /// Condition (c) per decision generation: tombstones whose prepare's
+    /// generation, a different one, is not gone.
+    block_c: HashMap<u64, usize>,
+    /// Tombstones per id: an id is free for reuse once none names it.
+    named: HashMap<[u8; 16], usize>,
+    /// Generations to re-check at the next sweep.
+    dirty: std::collections::BTreeSet<u64>,
+    /// Generations [`sweep`](Self::sweep) handed out whose unlink is not yet
+    /// confirmed ([`confirm_unlinked`](Self::confirm_unlinked)). Their
+    /// tombstones still count them present: a decision's generation must not
+    /// be handed out while its prepare's is only *about* to be unlinked —
+    /// another thread's sweep would otherwise unlink the decision first, and
+    /// a crash between the two would leave a prepare with no decision.
+    unlinking: std::collections::BTreeSet<u64>,
+}
+
+fn decrement<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: K) {
+    if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(key) {
+        *e.get_mut() -= 1;
+        if *e.get() == 0 {
+            e.remove();
+        }
+    } else {
+        debug_assert!(false, "counter decremented below zero");
+    }
 }
 
 impl WalGenState {
@@ -613,6 +663,7 @@ impl WalGenState {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     self.live.remove(&prepare_gen);
+                    self.dirty.insert(prepare_gen);
                 }
             }
             None => debug_assert!(false, "resolved generation {prepare_gen} was never pinned"),
@@ -626,13 +677,7 @@ impl WalGenState {
     /// registered and never pinned, but its two generations still have to
     /// retire in the right order.
     pub fn record_pair(&mut self, id: [u8; 16], prepare_gen: u64, decision_gen: u64) {
-        self.tombs.push(Tombstone {
-            id,
-            prepare_gen,
-            decision_gen,
-            prepare_deleted: false,
-            decision_deleted: false,
-        });
+        self.insert_tomb(id, prepare_gen, decision_gen, false);
     }
 
     /// Record a decision whose prepare frame recovery did not find: its
@@ -640,18 +685,65 @@ impl WalGenState {
     /// allows. Only the decision's generation is left to go; the id is
     /// reported retired once it has.
     pub fn record_orphan(&mut self, id: [u8; 16], decision_gen: u64) {
-        self.tombs.push(Tombstone {
-            id,
-            prepare_gen: decision_gen,
-            decision_gen,
-            prepare_deleted: true,
-            decision_deleted: false,
-        });
+        self.insert_tomb(id, decision_gen, decision_gen, true);
+    }
+
+    fn insert_tomb(&mut self, id: [u8; 16], prepare_gen: u64, decision_gen: u64, prepare_deleted: bool) {
+        let key = self.next_tomb;
+        self.next_tomb += 1;
+        // (b) a prepare's generation waits until its decision is flushed —
+        // otherwise a crash would leave the phantom prepare this whole
+        // mechanism exists to prevent. A decision's generation being unlinked
+        // right now counts as flushed.
+        let holds_prepare = !prepare_deleted
+            && !self.flushed.contains_key(&decision_gen)
+            && !self.unlinking.contains(&decision_gen);
+        if holds_prepare {
+            *self.block_b.entry(prepare_gen).or_insert(0) += 1;
+        }
+        // (c) a decision generation waits for its prepare. The
+        // `prepare_gen != decision_gen` exclusion is what keeps the predicate
+        // from being circular when the pair shares one generation: those two
+        // retire atomically with the file.
+        if prepare_gen != decision_gen && !prepare_deleted {
+            *self.block_c.entry(decision_gen).or_insert(0) += 1;
+        }
+        self.tombs.insert(
+            key,
+            Tombstone {
+                id,
+                prepare_gen,
+                decision_gen,
+                prepare_deleted,
+                decision_deleted: false,
+                holds_prepare,
+            },
+        );
+        self.by_prepare.entry(prepare_gen).or_default().push(key);
+        // Under its decision generation too when the two are one: that
+        // generation flushing is still what clears (b) for it.
+        self.by_decision.entry(decision_gen).or_default().push(key);
+        *self.named.entry(id).or_insert(0) += 1;
+        self.dirty.insert(prepare_gen);
+        self.dirty.insert(decision_gen);
     }
 
     /// Mark a flushed generation's files as withheld, pending the sweep.
     pub fn mark_flushed(&mut self, gen: u64, path: String) {
-        self.flushed.insert(gen, path);
+        if self.flushed.insert(gen, path).is_some() {
+            return;
+        }
+        self.dirty.insert(gen);
+        // Every prepare whose decision lives here stops waiting on (b).
+        for key in self.by_decision.get(&gen).into_iter().flatten() {
+            if let Some(t) = self.tombs.get_mut(key) {
+                if t.holds_prepare {
+                    t.holds_prepare = false;
+                    decrement(&mut self.block_b, t.prepare_gen);
+                    self.dirty.insert(t.prepare_gen);
+                }
+            }
+        }
     }
 
     /// Whether `gen`'s files are currently withheld by a pin.
@@ -664,84 +756,113 @@ impl WalGenState {
         self.flushed.len()
     }
 
-    /// Run the retirement fixpoint, returning the paths to unlink **in unlink
-    /// order** and the ids whose pairs are now fully retired.
+    /// Hand out every generation that may be unlinked now, **in unlink
+    /// order**, and mark it in flight.
     ///
-    /// The caller does the unlinking outside the lock; the order is the
-    /// contract, so it is returned rather than left to the caller's iteration.
-    pub fn sweep(&mut self) -> (Vec<String>, Vec<[u8; 16]>) {
-        let mut unlink = Vec::new();
-        let mut done = Vec::new();
-        while let Some(gen) = self.next_retirable() {
-            // `next_retirable` only ever names a key of `flushed`, so the
-            // removal cannot miss; `expect` states that rather than silently
-            // ending the fixpoint early on a bug.
-            let path = self
-                .flushed
-                .remove(&gen)
-                .expect("next_retirable names a withheld generation");
-            unlink.push(path);
-            // One pass: mark what this generation held, and move the pairs
-            // it completes out of the list.
-            let tombs = std::mem::take(&mut self.tombs);
-            self.tombs.reserve(tombs.len());
-            for mut t in tombs {
-                if t.prepare_gen == gen {
-                    t.prepare_deleted = true;
-                }
-                if t.decision_gen == gen {
-                    t.decision_deleted = true;
-                }
-                if t.prepare_deleted && t.decision_deleted {
-                    done.push(t.id);
-                } else {
-                    self.tombs.push(t);
-                }
+    /// The caller unlinks them outside the lock — the order is the contract,
+    /// so it is returned rather than left to the caller's iteration — makes
+    /// the unlinks durable, and only then reports them with
+    /// [`confirm_unlinked`](Self::confirm_unlinked). Until then a tombstone
+    /// still counts its generation present, so no sweep, on this thread or
+    /// another, hands out a decision's generation before its prepare's is
+    /// gone from disk; the generations the confirmation frees come out of
+    /// the next sweep (`DbInner::sweep_wal_gens` loops). Handing a
+    /// generation out changes no other generation's conditions, so one pass
+    /// over the queued generations finds them all.
+    pub fn sweep(&mut self) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        for gen in std::mem::take(&mut self.dirty) {
+            if self.retirable(gen) {
+                let path = self.flushed.remove(&gen).expect("retirable checked flushed");
+                self.unlinking.insert(gen);
+                out.push((gen, path));
             }
         }
-        // An id is free once no tombstone names it: a retried decision, or an
-        // orphan's decisions in several generations, leave one each. Linear in
-        // the tombstones — this runs under `wal_gens` from `commit_prepared`
-        // and `abort_prepared`, which hold `commit_mu`.
-        if !done.is_empty() {
-            let named: std::collections::HashSet<[u8; 16]> =
-                self.tombs.iter().map(|t| t.id).collect();
-            done.sort_unstable();
-            done.dedup();
-            done.retain(|id| !named.contains(id));
-        }
-        (unlink, done)
+        out
     }
 
-    /// The lowest withheld generation every retirement condition holds for.
-    ///
-    /// The generations conditions (b) and (c) block are collected in one pass
-    /// over the tombstones, so a call is linear in them, not their product
-    /// with the withheld generations.
-    fn next_retirable(&self) -> Option<u64> {
-        let mut blocked = std::collections::HashSet::new();
-        for t in &self.tombs {
-            // (b) a prepare's generation waits until its decision is flushed
-            // or already gone — otherwise a crash would leave the phantom
-            // prepare this whole mechanism exists to prevent.
-            if !t.prepare_deleted
-                && !t.decision_deleted
-                && !self.flushed.contains_key(&t.decision_gen)
-            {
-                blocked.insert(t.prepare_gen);
+    /// Record that `gens`, handed out by [`sweep`](Self::sweep), are unlinked
+    /// and the unlinks durable, and return the ids no tombstone names any
+    /// more: free for reuse.
+    pub fn confirm_unlinked(&mut self, gens: &[u64]) -> Vec<[u8; 16]> {
+        let mut freed = Vec::new();
+        for &g in gens {
+            if !self.unlinking.remove(&g) {
+                debug_assert!(false, "generation {g} confirmed but never handed out");
+                continue;
             }
-            // (c) a decision generation waits for its prepare. The
-            // `prepare_gen != decision_gen` exclusion is what keeps the
-            // predicate from being circular when the pair shares one
-            // generation: those two retire atomically with the file.
-            if t.prepare_gen != t.decision_gen && !t.prepare_deleted {
-                blocked.insert(t.decision_gen);
+            for key in self.by_prepare.remove(&g).unwrap_or_default() {
+                let Some(t) = self.tombs.get_mut(&key) else { continue };
+                if !t.prepare_deleted {
+                    t.prepare_deleted = true;
+                    if t.holds_prepare {
+                        // Unreachable — a held prepare is not retirable — but
+                        // keep the counter exact.
+                        t.holds_prepare = false;
+                        decrement(&mut self.block_b, g);
+                    }
+                    if t.prepare_gen != t.decision_gen {
+                        decrement(&mut self.block_c, t.decision_gen);
+                        self.dirty.insert(t.decision_gen);
+                    }
+                }
+                if t.prepare_gen == t.decision_gen {
+                    t.decision_deleted = true;
+                }
+                self.complete_if_done(key, &mut freed);
+            }
+            for key in self.by_decision.remove(&g).unwrap_or_default() {
+                if let Some(t) = self.tombs.get_mut(&key) {
+                    t.decision_deleted = true;
+                    self.complete_if_done(key, &mut freed);
+                }
             }
         }
-        self.flushed.keys().copied().find(|g| {
-            // (a) no unresolved prepare lives here.
-            self.live.get(g).copied().unwrap_or(0) == 0 && !blocked.contains(g)
-        })
+        freed.sort_unstable();
+        freed.dedup();
+        freed
+    }
+
+    fn complete_if_done(&mut self, key: u64, freed: &mut Vec<[u8; 16]>) {
+        let Some(t) = self.tombs.get(&key) else { return };
+        if !(t.prepare_deleted && t.decision_deleted) {
+            return;
+        }
+        let id = t.id;
+        self.tombs.remove(&key);
+        // An id is free once no tombstone names it: a retried decision, or an
+        // orphan's decisions in several generations, leave one each.
+        decrement(&mut self.named, id);
+        if !self.named.contains_key(&id) {
+            freed.push(id);
+        }
+    }
+
+
+    /// Sweep, unlink and confirm until nothing more retires — what
+    /// `DbInner::sweep_wal_gens` does, without the filesystem. Tests only.
+    #[cfg(test)]
+    pub fn sweep_all(&mut self) -> (Vec<String>, Vec<[u8; 16]>) {
+        let (mut unlink, mut retired) = (Vec::new(), Vec::new());
+        loop {
+            let batch = self.sweep();
+            if batch.is_empty() {
+                return (unlink, retired);
+            }
+            let gens: Vec<u64> = batch.iter().map(|(g, _)| *g).collect();
+            unlink.extend(batch.into_iter().map(|(_, p)| p));
+            retired.extend(self.confirm_unlinked(&gens));
+        }
+    }
+
+    /// Whether every retirement condition holds for `gen`: it is flushed
+    /// and withheld, (a) no unresolved prepare lives in it, and conditions
+    /// (b) and (c) (see [`insert_tomb`](Self::insert_tomb)) block it nowhere.
+    fn retirable(&self, gen: u64) -> bool {
+        self.flushed.contains_key(&gen)
+            && !self.live.contains_key(&gen)
+            && !self.block_b.contains_key(&gen)
+            && !self.block_c.contains_key(&gen)
     }
 }
 
@@ -1142,16 +1263,16 @@ mod tests {
         let mut g = WalGenState::default();
         g.pin(3);
         g.mark_flushed(3, "unified-wal-3.log".into());
-        assert!(g.sweep().0.is_empty(), "an unresolved prepare pins gen 3");
+        assert!(g.sweep_all().0.is_empty(), "an unresolved prepare pins gen 3");
 
         g.resolved([9u8; 16], 3, 5);
         assert!(
-            g.sweep().0.is_empty(),
+            g.sweep_all().0.is_empty(),
             "gen 3 waits for the decision's generation to flush"
         );
 
         g.mark_flushed(5, "unified-wal-5.log".into());
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         assert_eq!(
             unlink,
             vec!["unified-wal-3.log", "unified-wal-5.log"],
@@ -1174,12 +1295,12 @@ mod tests {
         g.pin(6); // a later undecided prepare keeps 6
         g.mark_flushed(5, "unified-wal-5.log".into());
         g.mark_flushed(6, "unified-wal-6.log".into());
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         assert_eq!(unlink, vec!["unified-wal-5.log"]);
         assert!(retired.is_empty(), "the decision in 6 still names the id");
 
         g.resolved([8u8; 16], 6, 6);
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         assert_eq!(unlink, vec!["unified-wal-6.log"]);
         assert_eq!(retired.len(), 2);
         assert!(retired.contains(&[7u8; 16]) && retired.contains(&[8u8; 16]));
@@ -1195,7 +1316,7 @@ mod tests {
         g.pin(4);
         g.resolved([1u8; 16], 4, 4);
         g.mark_flushed(4, "unified-wal-4.log".into());
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         assert_eq!(unlink, vec!["unified-wal-4.log"]);
         assert_eq!(retired, vec![[1u8; 16]]);
     }
@@ -1208,9 +1329,9 @@ mod tests {
         g.pin(2);
         g.mark_flushed(2, "unified-wal-2.log".into());
         g.resolved([1u8; 16], 2, 2);
-        assert!(g.sweep().0.is_empty(), "the second prepare still pins gen 2");
+        assert!(g.sweep_all().0.is_empty(), "the second prepare still pins gen 2");
         g.resolved([2u8; 16], 2, 2);
-        assert_eq!(g.sweep().0, vec!["unified-wal-2.log"]);
+        assert_eq!(g.sweep_all().0, vec!["unified-wal-2.log"]);
     }
 
     /// Recovery resolves prepares it never pinned. Doing that through
@@ -1227,11 +1348,11 @@ mod tests {
         g.record_pair([2u8; 16], 0, 0);
         g.mark_flushed(0, "unified-wal-0.log".into());
         assert!(
-            g.sweep().0.is_empty(),
+            g.sweep_all().0.is_empty(),
             "generation 0 still holds an unresolved prepare"
         );
         g.resolved([1u8; 16], 0, 0);
-        assert_eq!(g.sweep().0, vec!["unified-wal-0.log"]);
+        assert_eq!(g.sweep_all().0, vec!["unified-wal-0.log"]);
     }
 
     /// Unpinned generations retire immediately — the ordinary flush path must
@@ -1242,7 +1363,7 @@ mod tests {
         g.mark_flushed(1, "unified-wal-1.log".into());
         g.mark_flushed(2, "unified-wal-2.log".into());
         assert_eq!(
-            g.sweep().0,
+            g.sweep_all().0,
             vec!["unified-wal-1.log", "unified-wal-2.log"]
         );
     }
@@ -1343,40 +1464,90 @@ mod tests {
         for gen in [3, 4, 6] {
             g.mark_flushed(gen, format!("unified-wal-{gen}.log"));
         }
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         assert_eq!(unlink, vec!["unified-wal-3.log", "unified-wal-6.log"]);
         assert!(retired.is_empty(), "the decision in 4 still names the id");
         g.resolved([9u8; 16], 4, 4);
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         assert_eq!(unlink, vec!["unified-wal-4.log"]);
         assert_eq!(retired, vec![[2u8; 16], [9u8; 16]]);
     }
 
-    /// The sweep is linear in its tombstones: it runs under `wal_gens` from
-    /// `commit_prepared` and `abort_prepared`, which hold `commit_mu`, so a
-    /// generation of 2PC traffic must not stall every writer on a quadratic
-    /// pass. 100k pairs retire in well under the bound (a quadratic pass took
-    /// minutes).
+    /// A generation a sweep handed out still counts present until its unlink
+    /// is confirmed: a second sweep in between — another thread's — must not
+    /// hand out the decision's generation of a prepare whose generation is
+    /// only about to go, or the decision could be unlinked first and a crash
+    /// leave the prepare without it.
     #[test]
-    fn the_sweep_is_linear_in_its_tombstones() {
-        const N: u32 = 100_000;
+    fn a_decision_generation_waits_for_its_prepares_unlink_to_be_confirmed() {
         let mut g = WalGenState::default();
-        for i in 0..N {
+        g.record_pair([1u8; 16], 3, 5);
+        g.mark_flushed(5, "unified-wal-5.log".into());
+        g.mark_flushed(3, "unified-wal-3.log".into());
+        // The first sweep hands out the prepare's generation alone.
+        let first = g.sweep();
+        assert_eq!(first, vec![(3, "unified-wal-3.log".to_string())]);
+        // Before it is confirmed, a concurrent sweep finds nothing.
+        assert!(g.sweep().is_empty(), "the decision's generation was handed out before its prepare's was gone");
+        // Confirmed, the decision's generation goes, and with it the id.
+        assert!(g.confirm_unlinked(&[3]).is_empty());
+        assert_eq!(g.sweep(), vec![(5, "unified-wal-5.log".to_string())]);
+        assert_eq!(g.confirm_unlinked(&[5]), vec![[1u8; 16]]);
+        assert_eq!(g.withheld(), 0);
+    }
+
+    /// The sweep is linear in the generations and tombstones it retires: it
+    /// runs under `wal_gens` from `commit_prepared` and `abort_prepared`,
+    /// which hold `commit_mu`, so a backlog of 2PC traffic must not stall
+    /// every writer on a quadratic pass. Two shapes: many pairs on two
+    /// generations, and a chain of generations — each the decision of one
+    /// pair and the prepare of the next — that retires one generation per
+    /// round. Rebuilding the conditions from every tombstone per generation
+    /// takes minutes on the chain.
+    #[test]
+    fn the_sweep_is_linear_in_generations_and_tombstones() {
+        let id_of = |i: u64| {
             let mut id = [0u8; 16];
-            id[..4].copy_from_slice(&i.to_le_bytes());
-            g.record_pair(id, 1, 2);
+            id[..8].copy_from_slice(&i.to_le_bytes());
+            id
+        };
+        let bound = std::time::Duration::from_secs(3);
+
+        const WIDE: u64 = 100_000;
+        let mut g = WalGenState::default();
+        for i in 0..WIDE {
+            g.record_pair(id_of(i), 1, 2);
         }
         g.mark_flushed(1, "unified-wal-1.log".into());
         g.mark_flushed(2, "unified-wal-2.log".into());
         let start = std::time::Instant::now();
-        let (unlink, retired) = g.sweep();
+        let (unlink, retired) = g.sweep_all();
         let took = start.elapsed();
-        assert_eq!(unlink.len(), 2);
-        assert_eq!(retired.len(), N as usize);
-        assert!(
-            took < std::time::Duration::from_secs(3),
-            "sweeping {N} tombstones took {took:?}"
-        );
+        assert_eq!(unlink, ["unified-wal-1.log", "unified-wal-2.log"]);
+        assert_eq!(retired.len(), WIDE as usize);
+        assert!(took < bound, "sweeping {WIDE} pairs took {took:?}");
+
+        // Generation i holds the prepare of pair i and the decision of pair
+        // i - 1, with a few pairs per link.
+        const CHAIN: u64 = 50_000;
+        const PER: u64 = 4;
+        let mut g = WalGenState::default();
+        for i in 0..CHAIN {
+            for k in 0..PER {
+                g.record_pair(id_of(i * PER + k), i, i + 1);
+            }
+        }
+        for i in 0..=CHAIN {
+            g.mark_flushed(i, format!("unified-wal-{i}.log"));
+        }
+        let start = std::time::Instant::now();
+        let (unlink, retired) = g.sweep_all();
+        let took = start.elapsed();
+        let expected: Vec<String> = (0..=CHAIN).map(|i| format!("unified-wal-{i}.log")).collect();
+        assert_eq!(unlink, expected, "a prepare's generation always goes first");
+        assert_eq!(retired.len(), (CHAIN * PER) as usize);
+        assert_eq!(g.withheld(), 0);
+        assert!(took < bound, "sweeping a {CHAIN}-generation chain took {took:?}");
     }
 
     /// The retiring set keeps each id's outcome, so a retry is answered by

@@ -814,6 +814,152 @@ pub mod commit_park {
     }
 }
 
+/// Test-only rendezvous on the WAL-generation sweep: parks a sweep that has
+/// handed out a generation, before it unlinks it — the window in which a
+/// concurrent sweep must not hand out what waits on that generation
+/// (`tests/wal_sweep_race.rs`). Keyed by the generation's path, which
+/// is unique per test directory. Debug builds only, armed explicitly, fires
+/// once per arm.
+#[cfg(debug_assertions)]
+pub mod sweep_pause {
+    use std::sync::mpsc::{Receiver, SyncSender};
+
+    type Armed = (String, SyncSender<()>, Receiver<()>);
+
+    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
+
+    /// Arm a pause on the sweep that hands out the generation at `path`.
+    /// Returns `(entered, release)`: `entered.recv()` blocks until that sweep
+    /// is parked, `release.send(())` lets it unlink.
+    #[doc(hidden)]
+    pub fn arm(path: &str) -> (Receiver<()>, SyncSender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        ARMED.lock().push((path.to_string(), entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn pause_if_armed(batch: &[(u64, String)]) {
+        let hit = {
+            let mut armed = ARMED.lock();
+            let at = armed
+                .iter()
+                .position(|(p, _, _)| batch.iter().any(|(_, b)| b == p));
+            at.map(|i| armed.remove(i))
+        };
+        if let Some((_, entered, release)) = hit {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
+}
+
+/// Test-only record of what the WAL-generation sweep did to a directory, in
+/// order: each generation it unlinked and each directory fsync that made the
+/// unlinks before it durable. A power cut keeps any subset of the unlinks
+/// since the last fsync, so this order is what decides which crash images
+/// exist (`tests/wal_sweep_race.rs`). Keyed by directory; debug builds only,
+/// recorded only for an armed directory.
+#[cfg(debug_assertions)]
+pub mod sweep_trace {
+    use std::collections::HashMap;
+
+    /// One durable-order event of a sweep.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        /// A generation's files were unlinked.
+        Unlink(u64),
+        /// The directory was fsynced.
+        SyncDir,
+    }
+
+    static LOG: parking_lot::Mutex<Option<HashMap<String, Vec<Event>>>> =
+        parking_lot::Mutex::new(None);
+
+    /// Start recording the sweeps of the database directory `dir`.
+    #[doc(hidden)]
+    pub fn arm(dir: &str) {
+        LOG.lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(dir.to_string(), Vec::new());
+    }
+
+    /// What was recorded for `dir` since [`arm`], and stop recording it.
+    #[doc(hidden)]
+    pub fn take(dir: &str) -> Vec<Event> {
+        LOG.lock()
+            .as_mut()
+            .and_then(|m| m.remove(dir))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record(dir: &std::path::Path, event: Event) {
+        if let Some(m) = LOG.lock().as_mut() {
+            if let Some(log) = m.get_mut(dir.to_string_lossy().as_ref()) {
+                log.push(event);
+            }
+        }
+    }
+}
+
+/// Test-only rendezvous in `DB::commit_prepared`: parks the commit of prepared
+/// id `id` once its decision is durable and before the pair's tombstone is
+/// recorded — the window in which nothing yet orders the decision's
+/// generation after the prepare's (`tests/wal_sweep_race.rs`). Debug builds
+/// only, armed explicitly, fires once per arm.
+#[cfg(debug_assertions)]
+pub mod decision_pause {
+    use std::sync::mpsc::{Receiver, SyncSender};
+
+    type Armed = ([u8; 16], SyncSender<()>, Receiver<()>);
+
+    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
+
+    /// Arm a pause on the commit of `id`. Returns `(entered, release)`.
+    #[doc(hidden)]
+    pub fn arm(id: [u8; 16]) -> (Receiver<()>, SyncSender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        ARMED.lock().push((id, entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn pause_if_armed(id: &[u8; 16]) {
+        let hit = {
+            let mut armed = ARMED.lock();
+            let at = armed.iter().position(|(i, _, _)| i == id);
+            at.map(|i| armed.remove(i))
+        };
+        if let Some((_, entered, release)) = hit {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
+}
+
+/// Test-only unlink failure for the WAL-generation sweep: the next attempt to
+/// remove the generation at `path` fails with the armed error and leaves its
+/// files in place, as an `EIO` or `EPERM` would (`tests/wal_sweep_race.rs`).
+/// Keyed by path; debug builds only, fires once per arm.
+#[cfg(debug_assertions)]
+pub mod sweep_unlink_fault {
+    static ARMED: parking_lot::Mutex<Vec<(String, std::io::ErrorKind)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    /// Make the next sweep's unlink of the generation at `path` fail.
+    #[doc(hidden)]
+    pub fn arm(path: &str, kind: std::io::ErrorKind) {
+        ARMED.lock().push((path.to_string(), kind));
+    }
+
+    pub(crate) fn take(path: &str) -> Option<std::io::Error> {
+        let mut armed = ARMED.lock();
+        let at = armed.iter().position(|(p, _)| p == path)?;
+        let (_, kind) = armed.remove(at);
+        Some(std::io::Error::new(kind, "injected unlink failure"))
+    }
+}
+
 /// Test-only rendezvous on a column family's background paths, used to hold a
 /// rotation or a flush **in flight** across `drop_column_family` /
 /// `clear_column_family` (`tests/drop_rotation.rs`).
@@ -1382,17 +1528,101 @@ impl DbInner {
     /// flush is unlinked as soon as its pin clears rather than waiting for the
     /// next flush to come round.
     pub(crate) fn sweep_wal_gens(&self) {
-        let (unlink, retired) = self.wal_gens.lock().sweep();
-        // Unlink outside the lock: a flush worker must never wait on a `Drop`
-        // path's filesystem calls.
-        for path in unlink {
-            crate::wal::remove_wal_files(path);
-        }
-        if !retired.is_empty() {
-            let mut reg = self.prepared.lock();
-            for id in retired {
-                reg.forget(&id);
+        // Rounds: a generation counts as gone only once its unlink is durable
+        // and confirmed (`WalGenState::confirm_unlinked`), so a decision's
+        // generation, which waits for its prepare's, comes out of a later
+        // round — of this sweep or of another thread's. Handing both out at
+        // once, marked gone before either was unlinked, let a concurrent
+        // sweep (a flush worker beside `commit_prepared`) unlink the
+        // decision's first; a crash between the two then left a prepare with
+        // no decision, which replay brings back undecided.
+        loop {
+            let batch = self.wal_gens.lock().sweep();
+            if batch.is_empty() {
+                return;
             }
+            #[cfg(debug_assertions)]
+            crate::db::sweep_pause::pause_if_armed(&batch);
+            // Unlink outside the lock: a flush worker must never wait on a
+            // `Drop` path's filesystem calls.
+            //
+            // A generation whose unlink failed is still on disk, so none of
+            // the round is confirmed: confirming it would let its decision's
+            // generation go next, and the prepare frame would outlive its
+            // decision. The round's generations stay in flight, and what waits
+            // on them stays on disk until the next open sweeps again.
+            let mut failed = None;
+            for (_gen, path) in &batch {
+                #[cfg(debug_assertions)]
+                let removed = match crate::db::sweep_unlink_fault::take(path) {
+                    Some(e) => Err(e),
+                    None => crate::wal::try_remove_wal_files(path),
+                };
+                #[cfg(not(debug_assertions))]
+                let removed = crate::wal::try_remove_wal_files(path);
+                match removed {
+                    Ok(()) => {
+                        #[cfg(debug_assertions)]
+                        if let Some(dir) = std::path::Path::new(path).parent() {
+                            crate::db::sweep_trace::record(
+                                dir,
+                                crate::db::sweep_trace::Event::Unlink(*_gen),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        failed.get_or_insert((path.clone(), e));
+                    }
+                }
+            }
+            if let Some((path, e)) = failed {
+                crate::util::log_warn(&format!(
+                    "wal: unlinking retired generation {path} failed: {e}; \
+                     its round stays unconfirmed until the next open"
+                ));
+                return;
+            }
+            // Durable before it is confirmed: what the confirmation frees
+            // may be unlinked next, and must not reach the disk first.
+            if let Some(dir) = batch
+                .first()
+                .and_then(|(_, p)| std::path::Path::new(p).parent())
+            {
+                let synced = crate::util::sync_dir(dir);
+                #[cfg(debug_assertions)]
+                if synced.is_ok() {
+                    crate::db::sweep_trace::record(dir, crate::db::sweep_trace::Event::SyncDir);
+                }
+                if let Err(e) = synced {
+                    // Not confirmed: the generations stay in flight, and what
+                    // waits on them stays on disk — safe, and retried by
+                    // nothing until the next open.
+                    crate::util::log_warn(&format!(
+                        "wal: syncing {} after unlinking retired generations failed: {e}",
+                        dir.display()
+                    ));
+                    return;
+                }
+            }
+            let gens: Vec<u64> = batch.iter().map(|(g, _)| *g).collect();
+            // `prepared` before `wal_gens`, both held from the confirmation
+            // to the last `forget`: an id the confirmation frees can be
+            // resolved again in between — the old binary's reused id is
+            // registered while an older decision naming it retires — and
+            // `commit_prepared` marks it retiring under `prepared` and
+            // records its new tombstone before releasing it. Under both
+            // locks the id is either still registered (skipped here) or
+            // named by that tombstone (not freed by the confirmation); never
+            // released between the two, which let a retry answer `NotFound`
+            // and a new prepare reuse the id with the old frames on disk.
+            let mut reg = self.prepared.lock();
+            let retired = self.wal_gens.lock().confirm_unlinked(&gens);
+            for id in retired {
+                if reg.get(&id).is_none() {
+                    reg.forget(&id);
+                }
+            }
+            drop(reg);
         }
     }
 
@@ -1484,7 +1714,7 @@ impl DbInner {
                     }
                     // Below the replay floor the decision's generation was
                     // flushed, and its records went into that generation's
-                    // memtable with it (`UnifiedStore::commit_decision`), so
+                    // memtable with it (`UnifiedStore::decide_in`), so
                     // they are in a table — or were, before compaction changed
                     // them. Installing them again is the resurrection the floor
                     // exists to prevent.
@@ -1497,14 +1727,19 @@ impl DbInner {
                     // generation — and that generation would then be unlinked
                     // with a live prepare still in it. The id is spent until
                     // both are (`mark_retiring`), as after a live resolve.
-                    self.prepared.lock().mark_retiring(p.id, true);
+                    // Both under `prepared`, as `commit_prepared` does.
+                    let mut reg = self.prepared.lock();
+                    reg.mark_retiring(p.id, true);
                     self.wal_gens.lock().record_pair(p.id, p.gen, decision_gen);
+                    drop(reg);
                 }
                 Some((None, decision_gen)) => {
                     // Aborted before the crash: nothing to register and no gap
                     // to close, since no sequence was ever reserved.
-                    self.prepared.lock().mark_retiring(p.id, false);
+                    let mut reg = self.prepared.lock();
+                    reg.mark_retiring(p.id, false);
                     self.wal_gens.lock().record_pair(p.id, p.gen, decision_gen);
+                    drop(reg);
                 }
                 None => {
                     // Without a floor every generation replayed whole. One older
@@ -3306,7 +3541,8 @@ fn build_db_inner(
 /// error. Every early return in here is a return the caller must still publish
 /// behind, which is exactly why they are not returns in the caller.
 fn commit_prepared_durably(
-    unified: &Arc<crate::unified::UnifiedStore>,
+    unified: &crate::unified::UnifiedStore,
+    slot: &crate::unified::WriterSlot<'_>,
     entry: &crate::prepared::PreparedEntry,
     id: &[u8; 16],
     start: u64,
@@ -3335,10 +3571,10 @@ fn commit_prepared_durably(
     // copy of the writeset would leave recovery reconciling a decision against
     // an ordinary frame. The decision is this batch's durable record, and it
     // shares one writer slot with the memtable insert, so both land in one
-    // generation (the replay floor's premise; see `commit_decision`). The
+    // generation (the replay floor's premise; see `UnifiedStore::decide_in`). The
     // handle is synced directly, per phase rule 2: a frame written just before
     // a rotation cannot be synced through the store's `sync_wal`.
-    unified.commit_decision(id, Some((start, n)), &items)
+    unified.decide_in(slot, id, Some((start, n)), &items)
 }
 
 /// Deliver commit hooks for a prepared commit, rebuilding the `CommitOp` values
@@ -5017,10 +5253,17 @@ impl DB {
         // The entry therefore stays registered until the decision is durable.
         // `list_prepared` blocks for the fsync's duration; every *commit*
         // already does, because `commit_mu` is held.
+        //
+        // The writer slot first, then the registry (see
+        // `UnifiedStore::decide_in`): taking the slot waits out the
+        // immutable-count stall, which ends only when a flush finishes, and
+        // a flush's sweep takes the registry lock.
+        let slot = unified.writer_slot();
         let mut reg = db.prepared.lock();
         let Some(entry) = reg.get(id) else {
             let outcome = reg.retired_outcome(id);
             drop(reg);
+            drop(slot);
             drop(guard);
             return retry_answer(id, outcome, true);
         };
@@ -5030,7 +5273,7 @@ impl DB {
         // empty range and freeze the gap-free cursor (invariant 5) rather than
         // advance it.
         let start = if n > 0 { db.reserve_seq(n) } else { 0 };
-        let (result, decision_gen) = commit_prepared_durably(&unified, entry, id, start, n);
+        let (result, decision_gen) = commit_prepared_durably(&unified, &slot, entry, id, start, n);
         if n > 0 {
             // UNCONDITIONAL, on every exit path after `reserve_seq` — decision
             // write failure, fsync failure, apply failure, poison. Skipping it
@@ -5065,13 +5308,23 @@ impl DB {
                 index.note_overflow(start + n - 1);
             }
         }
+        #[cfg(debug_assertions)]
+        crate::db::decision_pause::pause_if_armed(id);
         let entry = reg.resolve(id, true).expect("borrowed above");
         db.note_prepared_count(&reg);
-        drop(reg);
+        // The tombstone before `prepared` is released: from `resolve` on the
+        // id is only retiring, and a sweep confirming an older tombstone of
+        // the same id in between would free it (`sweep_wal_gens`). And
+        // before the slot is: until the tombstone exists nothing orders the
+        // decision's generation after the prepare's, and the slot is what
+        // keeps that generation from being sealed and flushed meanwhile.
         db.wal_gens
             .lock()
             .resolved(*id, entry.prepare_gen, decision_gen);
+        drop(reg);
+        drop(slot);
         drop(guard);
+        unified.rotate_if_full();
 
         // Hooks run outside `commit_mu`, matching `Txn::commit`. Dropping hook
         // delivery for prepared commits would be a silent regression, so the
@@ -5118,35 +5371,38 @@ impl DB {
         let guard = db.commit_mu.lock();
         // Fail-stop, checked again under the lock (see `commit_prepared`).
         db.poison.check()?;
+        // A writer slot, before the registry, for both of `commit_prepared`'s
+        // reasons (`UnifiedStore::decide_in`): the slot's stall wait must not
+        // run under the registry lock a flush's sweep takes, and the
+        // decision's generation must not be sealed, flushed and unlinked
+        // before the tombstone ordering it after its prepare is recorded.
+        let slot = unified.writer_slot();
         let mut reg = db.prepared.lock();
         if reg.get(id).is_none() {
             let outcome = reg.retired_outcome(id);
             drop(reg);
+            drop(slot);
             drop(guard);
             return retry_answer(id, outcome, false);
         }
-        let (wal, decision_gen) = unified.wal_handle();
-        let Some(wal) = wal else {
-            drop(reg);
-            drop(guard);
-            return Err(OndaError::InvalidDb("unified wal closed".into()));
-        };
         // Durable BEFORE the registration goes: an abort the WAL does not know
         // about would come back as an unresolved prepare on the next open.
-        let durable = wal
-            .append_decision(crate::wal::ENVELOPE_SCHEMA_UNIFIED, id, None)
-            .and_then(|()| wal.sync());
+        let (durable, decision_gen) = unified.decide_in(&slot, id, None, &[]);
         if let Err(error) = durable {
             drop(reg);
+            drop(slot);
             drop(guard);
             return Err(error);
         }
         let entry = reg.resolve(id, false).expect("checked present above");
         db.note_prepared_count(&reg);
-        drop(reg);
+        // The tombstone before `prepared` and the slot are released (see
+        // `commit_prepared`).
         db.wal_gens
             .lock()
             .resolved(*id, entry.prepare_gen, decision_gen);
+        drop(reg);
+        drop(slot);
         drop(guard);
         // The entry's arena and writes are dropped here, freeing the byte
         // budget. It is never recycled into `txn::BUF_POOL`: the aborting
@@ -5304,7 +5560,7 @@ impl DB {
     /// process this models is dead: nothing after the decision may reach the
     /// disk. Without it `Drop`'s final flush would make the catalog durable
     /// past the decision, raising the replay floor over a decision whose
-    /// records sit in no memtable — a state `UnifiedStore::commit_decision`
+    /// records sit in no memtable — a state `UnifiedStore::decide_in`
     /// rules out, since it inserts them under the decision's writer slot.
     #[doc(hidden)]
     pub fn commit_prepared_stop_after_decision_for_tests(&self, id: &[u8; 16]) -> Result<()> {
